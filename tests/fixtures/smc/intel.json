@@ -1,0 +1,17 @@
+{
+  "note": "Synthetic AppleSMC key table in the style of an Intel MacBook Pro; not a recorded hardware dump.",
+  "keys": [
+    { "key": "#KEY", "type": "ui32", "bytes": "000004d2" },
+    { "key": "FNum", "type": "ui8 ", "bytes": "02" },
+    { "key": "F1Ac", "type": "fpe2", "bytes": "2134" },
+    { "key": "F0Ac", "type": "fpe2", "bytes": "1f40" },
+    { "key": "F0Mn", "type": "fpe2", "bytes": "1770" },
+    { "key": "TC0P", "type": "sp78", "bytes": "3a80" },
+    { "key": "TC0D", "type": "sp78", "bytes": "3d40" },
+    { "key": "TG0P", "type": "sp78", "bytes": "3500" },
+    { "key": "TA0P", "type": "sp78", "bytes": "0000" },
+    { "key": "TH0P", "type": "sp78", "bytes": "8100" },
+    { "key": "TC0E", "type": "ioft", "bytes": "0000000000003a00" },
+    { "key": "TC0D", "type": "sp78", "bytes": "0000" }
+  ]
+}

@@ -1,0 +1,887 @@
+# VU1 operation
+
+## Build and install
+
+The crate `vu1ctl` builds the only binary: client commands, `vu1ctl daemon` and
+sensor streaming. Its library holds the hub serial layer (`vu1ctl::serial`), the
+daemon runtime, RPC and client (`vu1ctl::server`) and the application. Rust
+1.100.0 is pinned. Typekin is a Git dependency on `master`; `Cargo.lock` records
+its resolved revision. Checked construction and validation-aware deserialization
+stay active in release builds. No Python, web UI, database or asynchronous
+runtime is used.
+
+```sh
+rustup toolchain install 1.100.0 --profile minimal
+cargo +1.100.0 build --manifest-path vu1/Cargo.toml --release --locked
+install -Dm755 vu1/target/release/vu1ctl "$HOME/.local/bin/vu1ctl"
+install -Dm600 vu1/examples/config.toml "$HOME/.config/vu1/config.toml"
+mkdir -p "$HOME/.local/share/bash-completion/completions"
+vu1ctl completions bash > "$HOME/.local/share/bash-completion/completions/vu1ctl"
+```
+
+macOS (`install -D` is GNU-only; zsh is the default shell):
+
+```sh
+cargo +1.100.0 build --manifest-path vu1/Cargo.toml --release --locked
+mkdir -p "$HOME/.local/bin" "$HOME/.config/vu1" "$HOME/.zfunc"
+install -m755 vu1/target/release/vu1ctl "$HOME/.local/bin/vu1ctl"
+install -m600 vu1/examples/config.toml "$HOME/.config/vu1/config.toml"
+vu1ctl completions zsh > "$HOME/.zfunc/_vu1ctl"
+# ~/.zshrc: fpath=(~/.zfunc $fpath); autoload -Uz compinit; compinit
+```
+
+Linux and macOS system services: `vu1ctl install` writes a systemd unit or
+LaunchDaemon that runs `vu1ctl sensors run` directly on the hub, and nothing
+else; see [Linux and macOS system services](#linux-and-macos-system-services).
+
+Windows (PowerShell): `vu1ctl install`, from a terminal opened with "Run as
+administrator", copies the executable to `$env:ProgramFiles\vu1`, adds that to
+the machine `Path`, creates the configuration and registers and starts the
+services; see [Windows (SCM)](#windows-scm). Use the `vu1ctl-windows-x86_64.exe`
+of the CI `build:windows` job, or build it:
+
+```powershell
+cargo +1.100.0 build --manifest-path vu1/Cargo.toml --release --locked
+vu1\target\release\vu1ctl.exe install
+vu1ctl completions powershell >> $PROFILE   # in a new terminal
+```
+
+The CI `build` stage also produces `vu1ctl-linux-x86_64` and
+`vu1ctl-macos-universal` (Apple Silicon and Intel). Windows builds link the C
+runtime statically (`.cargo/config.toml`), so no Visual C++ redistributable is
+needed.
+
+The `justfile` recipes are bash-only (no `windows-shell`); on Windows run `just`
+from Git Bash. `just os-boundary` checks that OS-specific code stays in the `os`
+modules (`src/os/`, `src/serial/os/`, `src/server/os/`); `just check-targets`
+and `just clippy-targets` cross-check `x86_64-pc-windows-msvc` and
+`aarch64-apple-darwin` without a linker.
+
+`vu1ctl completions SHELL` prints live registration code for bash, zsh, fish,
+elvish or powershell. All five shells complete configured dial UIDs in every
+UID-taking position, as well as subcommands, flags and fixed values such as
+colors, presets and stream fields. UID suggestions come from the current
+`vu1.toml`, not from hardware: config edits appear on the next completion
+without regenerating the script. Suggestions do not restrict which valid UIDs
+the CLI accepts. The first `backlight` value also offers color names.
+
+UID completion uses `--sensors-config PATH` for dial commands and
+`sensors --config PATH` for sensor commands, matching the config each command
+uses. Otherwise it uses the default sensor config path. Missing or malformed
+files simply offer no UIDs; command, option and color completion still works.
+Completion never contacts a target or opens a log file.
+
+Keep `vu1ctl` on PATH. Source the generated script (for zsh, after `compinit`),
+or save it in the shell's completion directory as above. For shell startup:
+
+```sh
+# ~/.bashrc
+source <(vu1ctl completions bash)
+# ~/.zshrc, after autoload -Uz compinit; compinit
+source <(vu1ctl completions zsh)
+```
+
+```fish
+# ~/.config/fish/config.fish, or save in completions/vu1ctl.fish
+vu1ctl completions fish | source
+```
+
+```elvish
+eval (vu1ctl completions elvish | slurp)
+```
+
+```powershell
+vu1ctl completions powershell | Out-String | Invoke-Expression
+```
+
+These scripts invoke the binary on each completion. Bash and elvish display
+values; zsh, fish and PowerShell can also display descriptions. Regenerate saved
+scripts after upgrading the binary, because clap's dynamic completion protocol
+is not stable across dependency upgrades. Config edits alone do not require
+regeneration.
+
+Select the actual hub's serial path in the copied config. Prefer a stable
+`/dev/serial/by-id/` symlink. Missing/malformed configuration is a startup
+error, not a request to bind all interfaces. The process needs hardware
+permissions; no network credentials are required or accepted.
+
+The default build does **not** compile TLS dependencies. Enable TLS explicitly
+for remote TCP/HTTP or HTTPS clients:
+
+```sh
+cargo +1.100.0 build --manifest-path vu1/Cargo.toml --release --locked \
+    --features tls
+```
+
+Without that feature, HTTPS and configured TLS/remote TCP binds are rejected.
+With it, set absolute `tls_cert` and `tls_key` PEM paths. A non-loopback TCP
+bind requires TLS. Certificates must match the hostname and chain to a trusted
+root; clients validate the server certificate. Client certificates are not
+required. TLS protects traffic, not hardware authorization:
+**any peer that can connect can issue every operation on every dial**, including
+calibration, provisioning, power and reset. Keep listeners loopback-bound unless
+unrestricted remote hardware control is intentional.
+
+## Run
+
+```sh
+vu1ctl daemon --config "$HOME/.config/vu1/config.toml" \
+              --state-dir "$HOME/.local/state/vu1"
+vu1ctl dial list
+vu1ctl --json dial show 000102030405060708090a0b
+```
+
+User defaults follow `XDG_CONFIG_HOME` and `XDG_STATE_HOME`, falling back to
+`~/.config/vu1` and `~/.local/state/vu1`, on Linux and macOS; Windows resolves
+the known folders, so redirected profiles work:
+
+| | Config dir (`config.toml`, `vu1.toml`) | State dir |
+| --- | --- | --- |
+| Linux | `$XDG_CONFIG_HOME/vu1`, else `~/.config/vu1` | `$XDG_STATE_HOME/vu1`, else `~/.local/state/vu1` |
+| macOS | same as Linux | same as Linux |
+| Windows | `%APPDATA%\vu1` | `%LOCALAPPDATA%\vu1\state` |
+
+State never depends on the working directory. Each validated UID owns a
+`dials/<uid>.toml` metadata file and image repository entry. Metadata/image
+writes are serialized and atomically published per file, with fsync; there is no
+cross-file transaction. Exclusive state and serial ownership prevent competing
+daemons/direct clients from interfering. Do not edit state while the daemon owns
+it.
+
+Startup provisions the bus, discovers devices, merges persisted settings,
+applies easing and explicitly initializes zero needle/off backlight. Dials that
+lost power come back without a bus address; only provisioning reaches them, a
+rescan cannot. The hub's own dial is always online, so startup provisions even
+when dials are already listed; `startup_provision = false` turns this off.
+Provisioning may take up to `serial_operation_timeout_ms` (10 s by default);
+`vu1ctl daemon --provision-timeout-ms N` sets another bound, which
+`startup_timeout_ms` still caps. The daemon logs when provisioning starts, with
+that bound, and when it finishes, with how long it took. Direct mode startup
+performs discovery only and never changes unrelated state. SIGINT/SIGTERM
+(Ctrl+C, Ctrl+Break, console close, logoff and shutdown on Windows) stop network
+admission, bound worker cleanup and send shutdown zero/off writes on the serial
+owner; failed writes are errors, not successful physical shutdown claims.
+Windows gives a console whose window is closed about 5 s before it kills the
+process, so the zero/off writes may not finish; services are not affected (they
+stop through the SCM, see below).
+
+## Select one target
+
+| `--target` / `-t` | Mode |
+| --- | --- |
+| Omitted | TCP RPC at `localhost:5340` only |
+| `localhost:5340`, host/IP with optional port | TCP RPC; default port 5340 |
+| `[::1]:5340` or bracketed IPv6 without port | TCP RPC |
+| `http://localhost:5340` | HTTP commands and upgraded numeric streams |
+| `https://HOST:5340` | Validated TLS; requires `tls` feature |
+| `udp://localhost:5340` | Selected-dial streaming only |
+| Existing Unix socket path | Unix RPC (Linux, macOS; `unix_socket` is rejected on Windows) |
+| Existing serial/TTY character-device path or symlink | Direct embedded serial control (Linux, macOS) |
+| macOS `/dev/cu.*` | Direct serial; use `cu.*`, not `tty.*`, which blocks on DCD |
+| Windows `COM3` or `\\.\COM3` (case-insensitive) | Direct serial; `COMn` is never a hostname, `COM3:5340` is TCP |
+
+Regular files, directories, non-TTY devices, missing path-shaped targets,
+malformed addresses and invalid ports are usage errors. A failed connection
+never falls back to a different transport. Omitting the target never scans USB.
+Direct access fails port-busy while the daemon owns that port.
+
+`-a` / `--auto-serial` replaces `--target` with explicit discovery: it
+enumerates serial ports, selects the single attached VU1 hub (USB 0403:6015) and
+uses direct mode, e.g. `vu1ctl -a dial list`. No hub or several hubs is an
+error; select one with `-t PATH` instead. It cannot be combined with `-t`.
+
+## Commands and delivery
+
+```sh
+vu1ctl hub scan        # rescan addressed dials and list them
+vu1ctl hub provision   # address waiting dials, in rounds until none are added
+vu1ctl hub reset
+vu1ctl dial name UID 'CPU Load'
+vu1ctl dial identify UID red
+vu1ctl dial behavior UID responsive
+vu1ctl dial easing get UID
+vu1ctl dial easing set UID needle --step 5 --period-ms 50
+vu1ctl dial set UID 50 --wait
+vu1ctl dial backlight UID --red 255 --green 0 --blue 0 --wait
+vu1ctl backlight UID red          # backlight only; a name or R,G,B
+vu1ctl backlight yellow           # every online dial
+vu1ctl -p dial set UID 50         # also keep it for `sensors run`
+vu1ctl dial image set UID face.png --wait
+vu1ctl dial image get UID --output face.png
+vu1ctl dial image crc UID
+```
+
+Replace `UID` with the live dial's 24 hexadecimal characters. Names accept 3–30
+ASCII letters, digits, spaces, hyphens and underscores. Needle percentage is
+0–100; public RGB channels are 0–255. Invalid input is rejected before serial
+I/O, never silently clamped or replaced with zero. Images must be PNG/JPEG,
+200×144, within source/decode limits. Source CRC output includes existence; CRC
+zero is not evidence that a file is absent. Byte comparison prevents CRC
+collisions suppressing changed images. `--force` resends unchanged source bytes.
+
+Every command that takes a `UID` also takes `-g`/`--global` instead, which runs
+it for every online dial and reports each dial's outcome; a failure on any dial
+fails the command after every dial was tried. With `--global`, `dial set` takes
+just the percentage (`vu1ctl dial set -g 50`) and `dial image get` writes one
+file per dial, `FILE-UID.png`. `dial stream` and `dial set --stdin` need a UID.
+
+`vu1ctl backlight [UID] COLOR [--wait]` sets only the backlight: of one dial, or
+without a UID of every online dial, reporting each dial's outcome like `-g`.
+COLOR is a name, in any case, or `R,G,B` with each channel 0–255:
+
+| Name | R,G,B |
+| --- | --- |
+| `off`, `black` | 0,0,0 |
+| `white` | 255,255,255 |
+| `red` | 255,0,0 |
+| `green` | 0,255,0 |
+| `blue` | 0,0,255 |
+| `yellow` | 255,255,0 |
+| `cyan` | 0,255,255 |
+| `magenta` | 255,0,255 |
+| `orange` | 255,128,0 |
+| `purple` | 128,0,255 |
+
+The names also work for `sensors backlight --fixed`, `--fallback` and
+`--rule UP_TO=COLOR` (`--rule 60=green`); `vu1.toml` always stores the numbers.
+Shell completion offers them.
+
+**Keeping a setting with `-p`.** A dial forgets what it was sent once
+`sensors run` sends something else or the dial restarts. `-p`/`--persist`,
+before or after the command, also saves what the command sends to `vu1.toml`
+(`--sensors-config PATH` picks another file; `sensors` commands keep their own
+`--config`), where `sensors run` applies it, a running one within a tick:
+
+| Command | With `-p` and a UID | With `-p` and no UID / `-g` |
+| --- | --- | --- |
+| `backlight [UID] COLOR` | the dial's own `backlight = "fixed"` and `fixed` | `default_backlight` |
+| `dial backlight UID\|-g` | the same | `default_backlight` |
+| `dial set UID\|-g PERCENT` | the dial's own `value` | `default_value` |
+| `dial reset --value/--red/--green/--blue` | the value and/or colour it sends (not `--image`) | the same, as defaults |
+| `sensors …` | always write the file; `-p` changes nothing | the same |
+| anything else, including `dial set --stdin`, `dial stream`, `identify`, `image set` and `easing` | ignored | ignored |
+
+The result carries `"persisted": PATH` only when something was saved, so an
+ignored `-p` shows. The file is saved before anything is sent: an unreadable
+`vu1.toml` stops the command, and `dial set UID 50 -p` on a dial bound to a
+sensor, command or file fails with "dial UID is bound to …; unbind it first"
+without moving the needle. A default does not replace a dial's own setting:
+after `dial set -g 50 -p` every dial shows 50 now, but under `sensors run` a
+dial with its own `value` or an input goes back to that, and
+`backlight yellow -p` leaves dials with their own `backlight` (`"none"`
+included) to it.
+
+`--forget` removes what `-p` saves and sends nothing: `backlight --forget` and
+`dial set -g --forget` drop `default_backlight` and `default_value`,
+`backlight UID --forget` (or `dial backlight UID --forget`) sets that dial back
+to inheriting the default colour, and `dial set UID --forget` drops its `value`.
+A dial entry left with nothing of its own is removed. `--forget` takes no colour
+or percentage, and other commands, and `-p` with it, are usage errors.
+
+Needle, backlight and image writes return an admitted generation. `--wait` waits
+for delivered/superseded/failed or the client's deadline. A client timeout does
+not cancel a hardware operation. Raw writes, calibration, hardware metadata,
+RX-buffer and easing queries await validated serial replies. `server status`
+reports daemon/controller health. Composite identify/behavior operations report
+partial failure; separate firmware commands cannot be atomic.
+
+`dial reset UID` is software reapplication, **not a per-dial hardware reboot**.
+Only `hub reset` requests bus hardware reset. Failed reset does not clear
+confirmed state. Identify selects red/green/blue at full intensity with the
+needle at 50; off requests all channels and needle 0, without implicit
+restoration. Presets are responsive (20/50,20/50), balanced (5/50,10/50), smooth
+(1/50,5/50), in needle step/period and backlight step/period order.
+
+In direct mode, stored names, source-image get/CRC and daemon status are usage
+errors. `dial image set` sends the local file every time without daemon
+persistence. `dial reset` requires explicit `--value`, RGB options or `--image`;
+it cannot recover another process's desired state. One-shot writes always wait
+for delivery, so `--wait` is redundant.
+
+## Numeric telemetry
+
+```sh
+printf '0\n50\n100\n' | vu1ctl dial set UID --stdin
+printf '0\n50\n100\n' | vu1ctl dial stream UID --stdin --delimiter 255
+printf '0\n128\n255\n' | vu1ctl -t udp://localhost:5340 \
+    dial stream UID --stdin --field red --encoding decimal
+printf '0\n50\n100\n' | vu1ctl -t /dev/ttyUSB0 dial stream UID --stdin
+```
+
+Stdin is newline-separated validated numbers. Network streaming negotiates one
+UID/field once, then sends numbers with the agreed delimiter, not JSON per
+sample. Unsent samples coalesce. Reliable EOF drains the final admitted complete
+number within its delivery deadline; incomplete frames are not applied. Direct
+stdin retains serial ownership and waits for the latest pending generation.
+
+Needle defaults binary/255; RGB fields default decimal/255. Delimiters must
+represent the full selected numeric domain without collision. Overlong frames
+resynchronize; 1000 consecutive non-delimiter bytes close/evict a session.
+Liveness and hardware delivery are separate. Easing/calibration/reset/power-off,
+disappearance, unverifiable refresh and shutdown invalidate affected streams;
+name/image updates do not. Inspect stream status over the separate control path,
+never by expecting JSON embedded in a numeric stream.
+
+TCP/HTTP and UDP default to loopback port 5340; omitted `udp_bind` inherits the
+TCP address/port. UDP has no TLS and is best-effort, without sequencing or
+reliable per-sample ACK. Explicit non-loopback UDP exposure permits injection,
+spoofing and unrestricted control; `allow_remote_udp=true` is required and does
+not authenticate endpoints. Lost/reordered packets and finish replies leave
+uncertain sender-delivery outcomes. No TCP fallback occurs.
+
+## Hardware sensors
+
+`vu1ctl sensors` streams hardware sensor readings, command output or file
+content to dials: each bound dial's needle shows one reading scaled between a
+minimum and a maximum, and its backlight can follow colour rules. Every sensor
+source produces the same identifiers, `CHIP/SUBFEATURE` such as
+`k10temp-pci-00c3/temp1_input`. Each OS offers its own sources; the first one
+listed for it is its default:
+
+| `source` | OS | Reads | Notes |
+| --- | --- | --- | --- |
+| `sensors` (default) | Linux | `sensors -j` from lm-sensors | Matches `sensors` output, including `label`, `compute` and `ignore` from `/etc/sensors3.conf` and `/etc/sensors.d`; needs lm-sensors installed |
+| `hwmon` | Linux | `/sys/class/hwmon` directly | No lm-sensors needed, and each tick reads only the bound files; `sensors.conf` statements are not applied, so labels and some Super I/O voltages differ from `sensors` |
+| `smc` (default) | macOS | AppleSMC keys through IOKit, unprivileged; Intel and Apple Silicon | Chip `smc`, `temp<n>_input`/`fan<n>_input` numbered in sorted key order, label = key plus description (`TC0P CPU proximity`) |
+| `lhm` (default) | Windows | LibreHardwareMonitor's web server JSON at `lhm_url` (default `http://127.0.0.1:8085/data.json`) | Chip from the hardware id (`/amdcpu/0` → `lhm-amdcpu-0`), label = LHM sensor name |
+
+For `lhm`, run LibreHardwareMonitor and enable Options → Remote Web Server; keep
+it on loopback (it is unauthenticated). Native WMI thermal zones were rejected:
+admin-only and usually wrong. `sensors_command` and `sysfs_root` are accepted
+only on Linux and `lhm_url` only on Windows; setting them, or a `source`, that
+the OS does not offer is a configuration error naming what it accepts.
+
+```sh
+vu1ctl sensors list                # measurements; --all adds limits and alarms
+vu1ctl sensors --source hwmon list
+vu1ctl sensors init cpu-temp,gpu-temp,pump-speed,net-in,net-out  # vu1.toml order, then bus order
+vu1ctl sensors init cpu-temp,-,fan-speed=nct6687-isa-0a20/fan3_input,net-out=wlan0
+vu1ctl sensors presets            # each preset, its range and what it finds here
+vu1ctl sensors preset UID cpu-temp  # input, range, face and backlight in one go
+vu1ctl sensors preset UID net-out --interface wlan0  # transmit rate of wlan0
+vu1ctl sensors preset UID fan-speed --sensor nct6687-isa-0a20/fan3_input
+vu1ctl sensors bind UID k10temp-pci-00c3/temp1_input --min 30 --max 90
+vu1ctl sensors bind UID k10temp-pci-00c3/temp1_input  # range: first reading ± 10 %
+vu1ctl sensors bind UID --file /run/load --min 0 --max 16  # file holding a number
+vu1ctl sensors bind UID --filter .cpu.temp --command curl -s http://host/stats
+vu1ctl sensors backlight UID --rule 60=green --rule 85=orange --rule 100=red
+vu1ctl sensors face UID           # stock face picked from the sensor
+vu1ctl sensors face UID --title "NVME"  # blank face with own text
+vu1ctl sensors backlight -g --fixed 0,255,0  # every configured dial
+vu1ctl sensors backlight -g --inherit  # every configured dial takes default_backlight
+vu1ctl sensors face UID --danger-zone  # keep the stock end-of-scale wedge
+vu1ctl sensors layout --title-top 30 --arc-diameter 300  # every face
+vu1ctl sensors layout UID --unit-size 12x18              # this dial only
+vu1ctl sensors auto-range UID --window 30m --settle 5s
+vu1ctl sensors auto-range UID --start-around 10  # start at current ± 10
+vu1ctl sensors auto-range UID --aim 80           # after a zoom, needle near the end
+vu1ctl sensors poll-interval UID --every 2m  # read at most every 2 min
+vu1ctl sensors preview UID --output face.png  # inspect it offline
+vu1ctl sensors show                # dry run: readings, percents and colours
+vu1ctl sensors run                 # through the daemon at localhost:5340
+vu1ctl -a sensors run              # direct serial; the daemon must not run
+vu1ctl -a sensors run -n           # skip provisioning: only dials the hub lists
+vu1ctl sensors run --once          # one tick, waits for delivery
+vu1ctl run                        # short for `sensors run`, same options
+```
+
+In direct mode `sensors run` provisions while a configured dial is missing,
+which brings back dials that lost their bus address, and first logs how to skip
+it. `provision = false` in the configuration or `-n`/`--no-provision` skips it:
+only the dials the hub already lists are used. `--with-provision` always
+provisions at startup, even with `provision = false`, and leaves out that hint.
+Through a daemon all of these are ignored: the daemon provisions at its startup.
+Ctrl+C stops a provisioning as soon as the hub answers the command it is
+running; no further rounds are sent, and no transaction is cut short.
+
+The configuration lives in `$XDG_CONFIG_HOME/vu1/vu1.toml` or `--config PATH`;
+`examples/vu1.toml` documents every key. `init`, `bind`, `unbind`, `preset`,
+`backlight`, `face`, `layout`, `auto-range`, `poll-interval` and `-p`/`--forget`
+rewrite the file without its comments. Each rewrite first copies the file it
+replaces to `vu1.toml.bak` (mode 0600, replacing an older backup); a rewrite
+that would change nothing writes neither file, and a new file gets no backup. A
+running `sensors run` watches the file and applies every change within a tick:
+each dial gets only what now differs from what it last received (a new face only
+when its template, text, layout or range changes), automatic ranges carry on for
+dials whose input, range and auto-range settings are unchanged, and an invalid
+edit keeps the previous version active.
+
+**Defaults.** `default_backlight = { red, green, blue }` colours every dial
+whose entry has no `backlight` key, preset dials included, and `default_value`
+(0–100) is the needle of every dial with neither an input nor a `value` of its
+own. `backlight = "none"` keeps a dial's backlight alone, and a dial's own
+`value` or input wins over `default_value`; `value` cannot be combined with a
+sensor, command or file, and `bind` removes it. `bind` creates entries that
+inherit, and `sensors backlight --inherit` makes existing ones do so. Files
+saved before defaults existed carry `backlight = "none"` on every dial, so those
+dials ignore a new default until `vu1ctl sensors backlight -g --inherit`. `show`
+reports the defaults, and an inheriting dial's backlight mode as `inherit`.
+
+Online dials without a `[[dial]]` entry go dark (needle 0 %, backlight off) by
+default. `unconfigured = "defaults"` gives them `default_value` and
+`default_backlight` instead, and `unconfigured = "leave"` never touches them.
+
+**Presets.** `preset = "NAME"` in a `[[dial]]` (or
+`vu1ctl sensors preset UID NAME`) gives the dial an input, a range, a face and
+an auto-range start margin; `cpu-load` also turns auto-range on and sets its
+ceiling. Presets set no backlight, so their dials take `default_backlight`
+unless they set `backlight`. Every other key of the dial overrides one of them:
+`sensor`, `command`, `file` or `interface` the input, `min` and `max` each bound
+on its own, each `face` value on its own (`face = "none"` for no generated
+face), each `auto_range` value on its own (`auto_range = "none"` to turn the
+preset's off), and `auto_range.start_around` and `auto_range.ceiling` the margin
+and ceiling. Rewrites keep `preset` and write only what differs from it, so the
+commands above act as overrides; `bind` without `--min`/`--max` keeps a preset
+dial's range. `value` cannot be combined with a preset.
+
+**Init.** `sensors init PRESET,PRESET,…` sets up several dials at once: it lists
+the online dials through `-t`/`-a` (as `dial list` does) and gives the first
+item to the first of them, the second to the next and so on: dials with a
+`[[dial]]` entry in the order of their entries, then the others in bus order,
+the order the hub numbers the dials along its bus. Items are comma- or
+space-separated: a preset name; `PRESET=SENSOR` to read that sensor (needed by
+`fan-speed` and `temperature`, and by any preset that finds several);
+`net-in=IFACE` or `net-out=IFACE` for an interface; `-` to leave that dial as it
+is. Each dial gets what `sensors preset` gives it, and dials past the list keep
+their entries. Every item is checked on this machine first: a preset that finds
+no input or several, an unknown sensor, or more items than online dials saves
+nothing, and the error names each failing dial. The result lists each dial with
+its order and the input it now reads. A running `sensors run` picks the file up
+within a tick; otherwise start it.
+
+**Order.** The order of the `[[dial]]` entries in `vu1.toml` is the order of the
+dials. A dial's UID never changes, also across power cycles, so each entry keeps
+its dial wherever it stands. Rewrites keep the entries where they are and append
+new ones, so the first `init` writes the dials it sets up in bus order. To match
+the order to where the dials stand, find each dial with
+`vu1ctl dial identify UID red`, then move its `[[dial]]` block. `sensors show`
+lists the entries in file order. `vu1ctl dial list` reads
+`--sensors-config PATH` (default: `vu1.toml` in the config directory), lists the
+dials with an entry in file order, each with its place there as `order`, and
+puts the others last, by bus index.
+
+Preset faces are blank with drawn title and unit text. `--icons` on `init` or
+`preset` uses the stock face with its icon instead, for the presets that have
+one (`cpu-temp`, `cpu-load`, `gpu-temp`, `pump-speed` and `fan-speed`, the last
+two on the fan face); the file then records
+`face = { template = …, title = "", unit = "" }`.
+`sensors face UID --template …` switches a single dial either way.
+
+| Preset | Finds | Range | Face | Auto-range start |
+| --- | --- | --- | --- | --- |
+| `cpu-temp` | k10temp `Tdie`, else `Tctl`; zenpower likewise; coretemp `Package id`; `cpu_thermal`; `soc_thermal` | 30–90 °C | CPU TEMP, DEGREES C | ± 5 |
+| `cpu-load` | the CPU time counters of the OS: all logical CPUs together | 0–100 %, auto-range on | CPU LOAD, PERCENT | ± 4 |
+| `gpu-temp` | amdgpu `edge` of a card with a `junction` sensor; nouveau; `nvidia-smi` on PATH (first GPU); radeon; amdgpu `edge` (APU); xe `pkg` | 30–90 °C | GPU TEMP, DEGREES C | ± 5 |
+| `coolant-temp` | a temperature labelled coolant, liquid or water | 24–48 °C | COOLANT, DEGREES C | ± 5 |
+| `coolant-flow` | a fan-type reading labelled flow (aquacomputer drivers report dL/h) | 0–2400 | FLOW, DL/H | ± 200 |
+| `pump-speed` | a fan-type reading labelled pump | 0–4800 RPM | PUMP SPEED, RPM | ± 400 |
+| `fan-speed` | nothing: needs `sensor` | 0–2000 RPM | FAN SPEED, RPM | ± 400 |
+| `drive-temp` | NVMe `Composite`; drivetemp | 20–80 °C | DRIVE TEMP, DEGREES C | ± 5 |
+| `temperature` | nothing: needs `sensor` | 20–80 °C | no title, DEGREES C | ± 5 |
+| `net-in`, `net-out` | the interface of the IPv4 default route (lowest metric) | 0–1 Mbit/s | NET IN / NET OUT, MBIT/S | ± 0.5 |
+
+The search steps run in the order listed and the first one that matches anything
+decides: one match is the input, several (two sockets, two drives, two loops)
+are an error naming them, so set `sensor` to one. Of several fan-type matches,
+the only one turning wins, since an unconnected header reads 0 RPM. The input is
+looked up when a dial is first read (`run`, `show`, `preview`), kept until the
+configuration reloads, and looked up again every 30 s while it is not found;
+until then the dial shows ERROR with the reason. `sensors presets` runs every
+search, and `show` and `run --once` report the input found as e.g.
+`sensor k10temp-pci-00c3/temp1_input (preset cpu-temp)`.
+
+`net-in` and `net-out` read `rx_bytes` and `tx_bytes` under
+`<sysfs_root>/class/net/IFACE/statistics` and show the rate since the previous
+tick in Mbit/s (10^6 bit/s). The first read of a counter waits 250 ms for a
+second one, so a single `show` or `run --once` already has a rate; a counter
+that restarts (driver reload) stalls the dial for one tick. The default route
+comes from `/proc/net/route`, so IPv6-only hosts set `interface`.
+
+`cpu-load` shows the share of CPU time spent busy since the previous tick, over
+all logical CPUs together, so 100 % means every one of them busy whatever their
+number (`sensors presets` reports the count found). Busy is everything but idle
+and I/O wait: on Linux the `cpu` line of `/proc/stat`, on macOS the Mach host's
+`HOST_CPU_LOAD_INFO` ticks, on Windows `GetSystemTimes`. Like the network rates,
+the first read waits 250 ms for a second one (one wait covers both), and
+counters that go back stall the dial for one tick. Light loads barely move a
+0–100 % needle, so the preset zooms: auto-range with a 1 min window, a 3 s
+settle time, a `min_zoom` of 8 and a ceiling of 100, so an idle machine shows
+about 0–8 %, a burst widens the range within 3 s, a quiet minute zooms back in,
+and full load sits at the top of the dial. `auto-range UID` changes single
+values (the others stay the preset's), `auto-range UID --off` turns it off.
+
+`-g`/`--global` in place of a `UID` applies a command to every dial in
+`vu1.toml`; `face`, `auto-range`, `poll-interval` and `preview` take those with
+a bound input (`preview`: with a face), and `preview` writes `FILE-UID.png` per
+dial. If any dial fails, nothing is saved and the error names it. `layout -g`
+sets the default every face inherits, as `layout` without a UID does.
+
+Each tick reads every bound input once (the sensors in one sample), scales each
+reading to 0–100 % (min above max inverts the scale; out-of-range readings pin
+the needle) and sends only changed needle and backlight values. A rule applies
+up to its percentage, the first matching rule wins, then `--fallback`. Through
+the daemon, the dial list is refreshed every 10 s and a lost connection is
+retried with backoff up to 30 s, after which everything is resent. In direct
+mode the port is held for the whole run. Stopping leaves the dials at their last
+values.
+
+**Poll interval.** `poll-interval UID --every 2m` (`poll_interval_ms = 120000`
+in `vu1.toml`, 1 s to 24 h) reads that dial's input at most once per interval
+instead of every tick, for inputs that are slow or costly to read or change
+slowly; `--off` removes it. In between, the dial keeps its last reading, a
+failed read included, so it shows ERROR until the next read. Other dials reading
+the same input still read it every tick. A network or CPU rate that only such
+dials read is measured over the 250 ms first-read wait, not averaged over the
+interval. Changing the dial's input or interval reads it at the next tick.
+
+**Commands and files.** Instead of a sensor, `bind` takes
+`--command PROGRAM [ARG]...` (it takes every argument after it, so give it last;
+`command = [...]` in `vu1.toml`) or `--file PATH` (`file = "..."`). Each tick
+the command runs without a shell, killed after `sensors_timeout_ms` (at most one
+tick) or the dial's own `timeout_ms` (100 ms to 60 s, not shortened to the tick;
+also for `gpu-temp` when it finds `nvidia-smi`), or the file is read whole;
+either is capped at 1 MiB. A command slower than the tick delays every dial, and
+the ticks it overran are skipped, so pair a long `timeout_ms` with
+`poll_interval_ms`. Dials sharing one command run it with the longest of their
+timeouts. Its output, surrounding whitespace aside, must be a number Rust parses
+as `f64` (`42`, `-1.5`, `1e3`). With `--filter` (`filter = "..."`) the output is
+JSON instead and the jq filter (run by [jaq](https://github.com/01mf02/jaq))
+reduces it to a number: its first output counts, and `.` takes a bare JSON
+number. Filters need the `source_json` Cargo feature, on by default; a build
+without it rejects them. Commands and files have no label or quantity, so a face
+bound to one shows only the `--title` and `--unit` given. Several dials sharing
+one command or file read it once per tick.
+
+**ERROR.** A dial whose input has no usable reading (a sensor missing or
+unreadable, a command failing, timing out or printing no number, a file missing,
+a filter giving no number, or a first reading that gives no ±10 % range) shows
+ERROR in 20×28 white letters (the 10×14 lettering doubled) on a black box and
+its needle stays where the last usable reading put it; its backlight keeps its
+last colour unless it is fixed or inherits a default. A generated face drops its
+numbers for the box and comes back labelled once readings resume. A dial without
+a generated face gets a blank display with the box, which stays after the input
+recovers: vu1ctl has no image of the dial's own to put back. `run --once` fails
+when any dial stalls, after delivering ERROR.
+
+A dial bound without `min`/`max` (in `vu1.toml` or `bind`) takes its range from
+its input: `sensors run` sets it to the first reading ± 10 % of that reading,
+widened to whole numbers whose span is a multiple of 4 so the numbers on the 25
+%, 50 % and 75 % ticks are whole (60 °C gives 54–66 labelled 57, 60, 63; 42.6 °C
+gives 37–49 labelled 40, 43, 46). It is kept across configuration reloads while
+the input stays the same; a restart sets it again. A first reading of exactly 0
+gives no range, so the dial shows ERROR until a non-zero reading arrives. `show`
+and `preview` use the current reading the same way.
+
+**Generated face.** With `face`, the dial's background keeps the icon and title
+of a stock face from `app/image_pack` (embedded in `vu1ctl`), moved up a few
+pixels, and draws the rest. The unit sits inside the arc in a 6×9 lettering, a
+size up from the stock 5×7. The scale is redrawn like a clock face: 2 px bold
+ticks every 25 % (0 % to 100 %) and 1 px minor ticks every 5 % between them,
+about half as long, all standing on the same inner edge and pointing outward.
+The arc is wider than the stock one (inner radius 145 px around the needle's
+pivot instead of 137 px) while every tick stays on the needle's line, so the
+display edges cut the 0 % and 100 % ticks short. The active range's numbers sit
+on the 25 %, 50 % and 75 % bold ticks in the stock 5×7 digits, each centred on
+its tick's line just outside the arc; the 0 % and 100 % ticks, which run off the
+display, carry none. The stock danger zone wedge (about 82–100 %) is left out
+unless `--danger-zone` (`danger_zone = true` in the dial's `face`) keeps it.
+`--template` picks `cpu-temp`, `cpu-load`, `gpu-temp`, `gpu-load`, `fan-speed`
+or `blank`; by default `cpu-temp` is used for k10temp, coretemp and zenpower
+temperatures, `gpu-temp` for amdgpu, radeon, nouveau, i915 and xe temperatures,
+`fan-speed` for fans, and `blank` otherwise. `--title` and `--unit` replace a
+stock face's own text and are drawn in capitals; on `blank` they default to the
+sensor's label (at the stock title size, or at label size when it would not fit)
+and its quantity in the stock wording, such as `DEGREES C`, and for commands and
+files to nothing. The face is redrawn and sent only when the range changes;
+identical faces are byte-identical, so the daemon skips resending them. Through
+the daemon the face is also stored as the dial's image and restored on daemon
+restart.
+
+**Face layout.** `layout` sets where faces draw their parts and how large.
+Without a UID it sets the default every face inherits (`[face_layout]` in
+`vu1.toml`); with one, values of that dial's own (its `[dial.face.layout]`),
+which win over the default value by value. Only the given values change;
+`--reset` forgets the values set at that level so they are inherited again, and
+`face` keeps a dial's own values when it changes the template. Tops count pixel
+rows from the top of the 144-row display; sizes are `5x7` and `6x9` lettering,
+or `10x14` and `12x18` at two pixels per dot. The built-in defaults:
+
+| Option | Built-in default |
+| --- | --- |
+| `--title-top` | `auto`: 35 below a stock face's icon, 15 on `blank` |
+| `--title-size` | `auto`: the stock title artwork; on `blank`, `10x14`, or `5x7` when too wide |
+| `--unit-top`, `--unit-size` | 100, `6x9` |
+| `--middle-number-top` | `auto`: just outside the arc, over the 50 % tick |
+| `--quarter-numbers-top` | `auto`: just outside the arc, on the 25 % and 75 % ticks |
+| `--number-size` | `5x7` |
+| `--arc-diameter` | 290 (200–450) |
+| `--major-tick-length`, `--minor-tick-length` | 15, 8 (1–60) |
+
+The arc diameter is that of the ticks' inner edge around the needle's pivot
+below the display; every tick stays on the needle's line at any size, and the
+display edges cut the 0 % and 100 % ticks short past about 310. A layout whose
+text would run off the display, or whose numbers outside the arc would leave it,
+is rejected; a default that would no longer fit some dial's face is rejected for
+all. Both tables are written only when they set something.
+
+Every layout value is given outright or relative to the value it inherits (the
+built-in one for the default, the default for a dial):
+
+| Form | Meaning | Example on 35 |
+| --- | --- | --- |
+| `N` | this value | `30` → 30 |
+| `N+`, `N-` | add or subtract N | `5-` → 30 |
+| `%N` | N % more | `%10` → 39 (rounded) |
+| `%N-` | N % less | `%10-` → 32 (rounded) |
+
+Sizes step through `5x7`, `6x9`, `10x14`, `12x18` with `N+`/`N-`, and with
+`%N`/`%N-` take the size nearest the scaled glyph height (ties to the larger);
+an automatic title size steps from `10x14`. An offset on an automatic number
+position moves the automatic place, which still follows the arc. A dial's offset
+counts from the default even if the dial set another value before. In `vu1.toml`
+offsets are strings, e.g. `title_top = "5-"`.
+
+**Automatic range.** With `auto-range`, the dial's range (`--min`/`--max`, or
+the first reading ± 10 % without them) is only the starting range. Every
+`--window` (default 30 minutes) the range is refit to the readings seen since it
+last changed, and placed so the needle shows the current reading at the aim:
+`--aim` percent of the dial (`aim` in the file), else `default_auto_range_aim`,
+else 50, the middle. The refit is the narrowest range that covers those
+readings, is at least `--min-zoom` wide and puts the current reading at the aim;
+it is then rounded outward to a whole step of 1, 2 or 5 × 10ⁿ and grown to a
+span that is a multiple of 4, on the side that keeps the needle nearest the aim,
+so the numbers on the 25 %, 50 % and 75 % ticks are whole: readings of 30–50 °C
+ending at 40 give 30–50. A range narrower than 4 is rounded the same way in
+hundredths, and its numbers carry up to two decimals: readings of 0.6–1.4 Mbit/s
+ending at 1 give 0.6–1.4, labelled 0.8, 1 and 1.2. `--min-zoom` is how far the
+dial zooms in at most, and no range is narrower than 0.04.
+
+A range never crosses zero when the readings stay on one side of it, so rates
+and speeds do not get negative scales, nor passes a `--ceiling` (`ceiling` in
+the file, 100 for `cpu-load`) while the readings stay at or below it, so a
+percentage tops out at 100. Against either bound the aim gives way and the range
+stops there: a net dial idling at 0.1 Mbit/s with `--min-zoom 1` refits to 0–1,
+the needle resting near the beginning whatever the aim, a CPU idling at 5 %
+after a burst to 100 % in the window refits to 0–100 (not to a range past 100
+that centres 5), and full load refits to e.g. 88–100 with the needle at the end.
+A reading that stays outside the range for `--settle` (default 5 s) refits at
+once the same way and restarts the window; shorter spikes only pin the needle.
+The needle, backlight rule percentages and the generated face all follow the
+active range. The range lives in memory: a restart begins again from the
+configured one.
+
+With `--start-around N`, or for a preset dial without it the preset's margin
+from the table above, the configured range is used only until the first reading
+arrives; the range then starts 2 × N wide (at least `--min-zoom`), placed at the
+aim and rounded like a refit (42.6 with N = 10 gives 31–55), and the first
+window starts there. It also re-anchors when `sensors run` restarts or reloads
+its configuration.
+
+`deploy/vu1-sensors.service` runs `vu1ctl sensors run` as a user service after
+`vu1.service`.
+
+## Demo
+
+```sh
+vu1ctl demo                        # through the daemon, until Ctrl-C
+vu1ctl -a demo --duration 5m       # direct serial for five minutes
+```
+
+Every online dial pretends to be a random gauge — CPU or GPU temperature and
+load, fan speed, or a blank face such as `NVME TEMP`, `POWER` or `VCORE` — and
+acts out scenes of 20–45 s, each with a freshly generated face, a needle that
+drifts with spikes, sweeps or steps between levels, and a backlight that follows
+traffic-light colours, a blue-to-red heat scale, a rainbow or one colour. Some
+drifting scenes zoom their range half-way, relabelling the face the way
+`auto-range` does. Dials that come online later join in. The demo needs no
+sensor configuration, only sends what changed, and leaves the dials showing its
+last scene; a following `sensors run` resends everything it owns.
+
+## Service and hardware permissions
+
+### Linux and macOS system services
+
+```sh
+vu1ctl install                                  # the single attached hub
+vu1ctl install --serial-port /dev/serial/by-id/usb-FTDI_…   # name the hub
+vu1ctl uninstall
+```
+
+`install` writes one service definition, built from text inside the executable,
+and a `vu1.toml` when there is none, then prints what it wrote. The service runs
+`vu1ctl sensors --config … run` directly on the hub's serial port: no daemon,
+and the service manager restarts it 5 s after a failed run. `install` does not
+copy the executable, and it never runs `systemctl` or `launchctl`: putting
+`vu1ctl` where the service manager looks, reloading, enabling and starting are
+yours.
+
+| | Linux (systemd) | macOS (launchd) |
+| --- | --- | --- |
+| Definition | `/etc/systemd/system/vu1.service` | `/Library/LaunchDaemons/com.vu1.plist` (`Disabled`) |
+| Configuration | `/etc/vu1/vu1.toml` | `/Library/Application Support/vu1/vu1.toml` |
+| Executable | `vu1ctl` on systemd's search path (`/usr/local/bin`, `/usr/bin`, …) | `vu1ctl` in `/usr/local/bin`, `/opt/homebrew/bin`, `/usr/bin`, … |
+| Account | transient (`DynamicUser=`), in the serial port's group | `nobody` |
+| Logs | the journal | `/Library/Logs/vu1.log` |
+
+```sh
+# Linux
+install -m755 vu1ctl /usr/local/bin/vu1ctl
+systemctl daemon-reload
+systemctl enable --now vu1.service
+journalctl -u vu1 -f
+# macOS
+launchctl enable system/com.vu1
+launchctl bootstrap system /Library/LaunchDaemons/com.vu1.plist
+```
+
+Without `--serial-port` the service passes `--auto-serial` and finds the single
+attached hub at every start; with it, `--target PORT`. On Linux `install` needs
+the port (the attached hub's, without `--serial-port`) to find the group that
+may open it, which the service joins (`uucp` or `dialout` on most
+distributions); a port without such a group is an error.
+
+**Only root configures the service.** It reads its configuration only from the
+file above, named by `--config`, never from a user's XDG directories or
+environment. `install` makes that file and its directory root-owned (0644,
+0755), also when they existed. Bind dials with
+`vu1ctl sensors --config /etc/vu1/vu1.toml preset …` (or `bind`, `-p` with
+`--sensors-config`); a rewrite keeps the file's owner and mode, and the running
+service applies it within a tick. A file that a rewrite creates is private
+(0600, in a 0700 directory), so run `install` before the first `init`. See the
+security notes in [README.md](README.md#security-model).
+
+On Linux the service runs without capabilities, for itself and anything it
+starts (an empty `CapabilityBoundingSet=`, `NoNewPrivileges=`), with a read-only
+system, no home directories, a private `/tmp` and protected kernel tunables,
+modules, logs and control groups. It keeps device access (without
+`ProtectClock=`, which would close it) for commands such as `nvidia-smi`.
+`uninstall` deletes only the definition; stop and disable the service first.
+
+### Per-user services
+
+`deploy/vu1-user.service` runs the daemon from the user's own config/state
+paths, which that user can change. Copy it to
+`~/.config/systemd/user/vu1.service`, then use `systemctl --user daemon-reload`
+and `systemctl --user enable --now vu1.service`. Inspect stderr through the
+journal. Set paths matching any XDG overrides before enabling. The user needs
+access to the hub's serial device.
+
+The hidden global `--service NAME` runs `daemon` or `sensors run` under a
+service manager: on Windows it registers with the SCM, on Linux and macOS it
+changes nothing. The global `--log-file PATH` writes logs there in the stderr
+format; a log over 10 MiB is renamed to `PATH.1` at startup.
+
+`deploy/macos/` holds `com.vu1.daemon.plist` and `com.vu1.sensors.plist`
+(LaunchAgents, the user units' counterparts). launchd does not expand `~`, so
+install them with `@HOME@` replaced:
+
+```sh
+mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs/vu1"
+for f in com.vu1.daemon com.vu1.sensors; do
+  sed "s#@HOME@#$HOME#g" "vu1/deploy/macos/$f.plist" \
+    > "$HOME/Library/LaunchAgents/$f.plist"
+  launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/$f.plist"
+done
+launchctl print "gui/$(id -u)/com.vu1.daemon"   # status
+tail -f "$HOME/Library/Logs/vu1/daemon.log"
+launchctl bootout "gui/$(id -u)/com.vu1.daemon"  # stop and unload
+```
+
+A failed run restarts after 5 s; a clean exit does not. launchd sends SIGTERM
+and waits `ExitTimeOut` (20 s daemon, 10 s sensors). launchd has no ordering:
+`sensors run` retries the daemon until it answers.
+
+### Windows (SCM)
+
+From a terminal opened with "Run as administrator":
+
+```powershell
+.\vu1ctl-windows-x86_64.exe install   # or: vu1ctl install
+Get-Service vu1, vu1-sensors
+Get-Content -Wait "$env:LOCALAPPDATA\vu1\logs\vu1.log"
+Restart-Service vu1                    # after editing config.toml
+vu1ctl uninstall                       # stop and delete both services
+```
+
+`install` does everything at once and can be re-run to update an installation
+(it stops the services, replaces the executable and reapplies the settings):
+
+- copies the running executable to `$env:ProgramFiles\vu1\vu1ctl.exe` and adds
+  that directory to the machine `Path` (open a new terminal to use it);
+- creates `config.toml` when it is missing, naming the serial port of the single
+  attached hub (`--serial-port COM3` names one instead; with neither, `install`
+  fails before changing anything), and an empty `vu1.toml`;
+- registers and starts the SCM services `vu1` (`vu1ctl daemon`) and
+  `vu1-sensors` (`vu1ctl sensors run`), and reports a service that stops right
+  after starting, with its log.
+
+Windows has no per-user services for third-party programs, so both scopes are
+SCM services. `--scope user` (default) keeps the installing user's
+`%APPDATA%\vu1\{config.toml,vu1.toml}`, `%LOCALAPPDATA%\vu1\state` and logs in
+`%LOCALAPPDATA%\vu1\logs`, so CLI defaults and `-p` act on the files the
+services read; elevate as the user whose files these are. `--scope machine` uses
+`%ProgramData%\vu1\{config.toml,vu1.toml,state,logs}`. `uninstall` keeps
+configuration, state and logs, and removes the installed executable unless it is
+the one running.
+
+Each service runs as its virtual account (`NT SERVICE\vu1`,
+`NT SERVICE\vu1-sensors`) with only `SeChangeNotifyPrivilege`, Full control on
+its state directory, Modify on its log directory and Read on its config file
+(and on files later written in its place). After the first start of `vu1`, the
+daemon makes the state directory private: only `NT SERVICE\vu1`, SYSTEM and
+Administrators can access it, so an interactive `vu1ctl daemon` with that state
+directory needs an elevated shell. Both start delayed-automatically; a failed
+run restarts after 5 s, a clean stop does not. `vu1` accepts preshutdown with a
+timeout of `shutdown_timeout_ms` + 5 s (read from the config by `install`;
+re-run it after changing that value), so the zero/off writes finish at reboot.
+There is no SCM dependency between the two: SCM dependencies are hard (stopping
+`vu1` would stop `vu1-sensors`), and `sensors run` retries the daemon.
+`vu1-sensors` runs `--command` inputs as `NT SERVICE\vu1-sensors`, without the
+user's profile or `PATH` additions: use absolute paths. Its default source is
+LibreHardwareMonitor: run it with its remote web server enabled on port 8085
+(its loopback server works from a service, as does `nvidia-smi`). Scheduled
+tasks at logon were rejected: "End task" kills without a stop event (no zero/off
+writes), a console task opens a window, and the minimum restart interval is 1
+minute.
+
+### Hardware permissions on macOS and Windows
+
+macOS `/dev/cu.*` devices and Windows COM ports are open to every local user; no
+udev-like group restriction exists, so `70-vu1.rules` has no counterpart. Daemon
+ownership is still exclusive: direct clients fail port-busy while the daemon
+owns the port. The FT231X (0403:6015) uses Apple's built-in FTDI driver and, on
+Windows, FTDI's VCP driver from Windows Update; a D2XX-only install shows no COM
+port.
+
+## Serial diagnostics
+
+`RUST_LOG=vu1ctl::serial=debug` makes `vu1ctl`, including `vu1ctl daemon`, print
+every serial line sent and received, stale-input drains and reply deadlines on
+stderr:
+
+```sh
+RUST_LOG=vu1ctl::serial=debug vu1ctl -a dial set UID 50
+```
+
+Percent and backlight writes wait `serial_reply_timeout_ms` (500 ms) for their
+ACK; every other command waits `serial_command_reply_timeout_ms` (5 s). Direct
+mode uses these defaults.
+
+## Verification boundaries
+
+Focused Rust transcript/controller/storage/network/CLI tests exercise host
+contracts using isolated ports and a POSIX TTY emulator. They cannot prove real
+firmware timing, RX capacity, display behavior or physical delivery. Hardware
+acceptance must record firmware/hardware/protocol versions and outcomes for UID
+discovery, needle/RGB, calibration/easing, presets, image transfer, software
+reapplication, bus reset and shutdown. See `PROTOCOL.md` for evidence and
+unavoidable same-command late-ACK/UDP limitations.
+
+Per OS (Linux, macOS, Windows), with a real hub, record firmware/hardware
+versions and outcomes for: `-a` discovery; direct and daemon modes; port-busy
+between daemon and a direct client; provisioning; needle and RGB; image
+transfer; easing; `hub reset`; shutdown zero/off on Ctrl+C and on service stop
+(and on Windows reboot); replug while running; sleep/resume (macOS and Windows
+re-enumerate the `cu`/COM device); `sensors presets` finding `cpu-temp` and
+`net-out`, and `sensors run --once` delivering them; on Windows, killing the
+daemon process makes the SCM restart it after 5 s.

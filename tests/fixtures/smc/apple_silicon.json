@@ -1,0 +1,14 @@
+{
+  "note": "Synthetic AppleSMC key table in the style of an Apple Silicon Mac (little-endian flt values); not a recorded hardware dump.",
+  "keys": [
+    { "key": "Tp01", "type": "flt ", "bytes": "00003642" },
+    { "key": "Tp05", "type": "flt ", "bytes": "00003d42" },
+    { "key": "Tp09", "type": "flt ", "bytes": "3642" },
+    { "key": "Tg05", "type": "flt ", "bytes": "00001c42" },
+    { "key": "TB0T", "type": "flt ", "bytes": "0000f441" },
+    { "key": "Ts0P", "type": "flt ", "bytes": "00007a44" },
+    { "key": "TaLP", "type": "flt ", "bytes": "0000c07f" },
+    { "key": "F0Ac", "type": "flt ", "bytes": "00000000" },
+    { "key": "F0Tg", "type": "flt ", "bytes": "00000000" }
+  ]
+}

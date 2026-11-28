@@ -1,0 +1,4 @@
+# A static C runtime, so vu1ctl.exe runs without the Visual C++
+# redistributable installed.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

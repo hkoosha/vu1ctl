@@ -1,0 +1,72 @@
+[package]
+name = "vu1ctl"
+version = "0.2.0"
+description = "CLI, daemon, and sensor streaming for VU1 dials"
+edition = "2024"
+rust-version = "1.100"
+license = "AGPL-3.0-only"
+
+authors = ["Koosha H <git@koosha.io>"]
+homepage = "https://koosha.io/project/vu1ctl"
+repository = "https://gitlab.com/hkoosha/vu1ctl"
+keywords = ["vu1", "monitoring", "sensors", "serial", "cli"]
+categories = ["command-line-utilities", "hardware-support"]
+
+[features]
+default = ["source_json"]
+tls = ["dep:rustls", "dep:rustls-pemfile", "dep:webpki-roots"]
+# Command and file inputs whose JSON output a jq filter (jaq) reduces to a number.
+source_json = ["dep:jaq-core", "dep:jaq-std", "dep:jaq-json"]
+
+[dependencies]
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+typekin = "0.18"
+thiserror = "2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+serialport = { version = "4", default-features = false }
+clap = { version = "4", features = ["derive"] }
+clap_complete = { version = "4.6.12", features = ["unstable-dynamic"] }
+toml = "0.9"
+base64 = "0.22"
+crc32fast = "1"
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"], optional = true }
+rustls-pemfile = { version = "2", optional = true }
+webpki-roots = { version = "1", optional = true }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+jaq-core = { version = "3", optional = true }
+jaq-std = { version = "3", optional = true }
+jaq-json = { version = "2", optional = true, features = ["serde"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+signal-hook = "0.3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+io-kit-sys = "0.4"
+mach2 = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8"
+windows-sys = { version = "0.61", features = [
+  "Win32_Devices_Communication",
+  "Win32_Foundation",
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_NetworkManagement_Ndis",
+  "Win32_Networking_WinSock",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Com",
+  "Win32_System_Console",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_IO",
+  "Win32_System_JobObjects",
+  "Win32_System_Registry",
+  "Win32_System_Services",
+  "Win32_System_SystemServices",
+  "Win32_System_Threading",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }

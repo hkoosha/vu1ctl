@@ -1,0 +1,47 @@
+//! Linux host: the shared Unix serial code plus `serialport` enumeration.
+use super::{
+    PortIdentity,
+    SerialPorts,
+    UsbId,
+    port,
+    unix,
+};
+use crate::serial::Error;
+use crate::serial::transport::{
+    SerialPortPath,
+    Transport,
+};
+
+/// Every capability of this crate on Linux.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Host;
+
+impl SerialPorts for Host {
+    fn parse_name(
+        &self,
+        text: &str,
+    ) -> Option<SerialPortPath> {
+        unix::parse_name(text)
+    }
+    fn name_hint(&self) -> &'static str {
+        unix::NAME_HINT
+    }
+    fn find_usb(
+        &self,
+        id: UsbId,
+    ) -> Result<Vec<SerialPortPath>, Error> {
+        port::port_names(port::usb_ports(id)?)
+    }
+    fn identify(
+        &self,
+        name: &SerialPortPath,
+    ) -> Result<PortIdentity, Error> {
+        unix::identify(name)
+    }
+    fn open(
+        &self,
+        name: &SerialPortPath,
+    ) -> Result<Box<dyn Transport>, Error> {
+        unix::open(name)
+    }
+}

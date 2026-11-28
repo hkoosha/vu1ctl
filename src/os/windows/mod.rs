@@ -1,0 +1,132 @@
+//! Windows host: child trees in Job Objects, `PATHEXT` lookup, IP Helper
+//! network counters, `GetSystemTimes` CPU times, LibreHardwareMonitor as the
+//! sensor source, the SCM service dispatcher and the service installer.
+mod cpu;
+mod exec;
+mod install;
+mod net;
+mod process;
+mod service;
+
+use std::io;
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::Duration;
+
+use serde_json::Value;
+
+use super::{
+    CpuStats,
+    HardwareSensors,
+    NetStats,
+    Processes,
+    SensorBackend,
+    ServiceHost,
+    ServiceInstaller,
+    Spawned,
+};
+use crate::install::Options;
+use crate::sensors::config::{
+    Config,
+    SourceKey,
+    SourceKind,
+};
+use crate::sensors::lhm::Lhm;
+use crate::server::os::Stop;
+use crate::server::rpc::RpcError;
+
+/// Longest interface alias (`NDIS_IF_MAX_STRING_SIZE`), in UTF-16 units.
+const MAX_ALIAS: usize = 256;
+
+/// Every capability of this crate on Windows.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Host;
+
+impl Processes for Host {
+    fn spawn_tree(
+        &self,
+        command: Command,
+    ) -> io::Result<Spawned> {
+        process::spawn_tree(command)
+    }
+    fn find_executable(
+        &self,
+        name: &str,
+    ) -> Option<PathBuf> {
+        exec::find_executable(name)
+    }
+}
+
+impl HardwareSensors for Host {
+    fn sources(&self) -> &'static [SourceKind] {
+        &[SourceKind::Lhm]
+    }
+    fn accepts(
+        &self,
+        key: SourceKey,
+    ) -> bool {
+        matches!(key, SourceKey::LhmUrl)
+    }
+    fn backend(
+        &self,
+        kind: SourceKind,
+        config: &Config,
+    ) -> Result<Box<dyn SensorBackend>, RpcError> {
+        match kind {
+            SourceKind::Lhm => Ok(Box::new(Lhm::new(
+                config.lhm_url.clone(),
+                config.command_timeout(),
+            ))),
+            other => Err(RpcError::new(
+                "configuration",
+                format!(
+                    "sensor source {} is not available on Windows: use lhm",
+                    format!("{other:?}").to_lowercase()
+                ),
+            )),
+        }
+    }
+    fn net_stats(
+        &self,
+        _config: &Config,
+    ) -> Box<dyn NetStats> {
+        Box::new(net::IpHelper)
+    }
+    fn cpu_stats(&self) -> Box<dyn CpuStats> {
+        Box::new(cpu::SystemTimes)
+    }
+    /// An interface alias (`Ethernet`, `Wi-Fi 2`): 1..=256 UTF-16 units
+    /// without control characters.
+    fn valid_interface(
+        &self,
+        name: &str,
+    ) -> bool {
+        !name.is_empty()
+            && name.encode_utf16().count() <= MAX_ALIAS
+            && !name.chars().any(char::is_control)
+    }
+}
+
+impl ServiceHost for Host {
+    fn run(
+        &self,
+        name: &str,
+        stop: &Stop,
+        stop_wait: Duration,
+        body: Box<dyn FnOnce() -> u8 + Send>,
+    ) -> Result<u8, RpcError> {
+        service::run(name, stop, stop_wait, body)
+    }
+}
+
+impl ServiceInstaller for Host {
+    fn install(
+        &self,
+        options: &Options,
+    ) -> Result<Value, RpcError> {
+        install::install(options)
+    }
+    fn uninstall(&self) -> Result<Value, RpcError> {
+        install::uninstall()
+    }
+}

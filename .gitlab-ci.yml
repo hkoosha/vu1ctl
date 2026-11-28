@@ -1,0 +1,209 @@
+stages:
+  - check
+  - test
+  - build
+  - release
+
+variables:
+  RUST_TOOLCHAIN: "1.100.0"
+  CARGO_HOME: $CI_PROJECT_DIR/.cargo
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+default:
+  cache:
+    key:
+      prefix: $CI_JOB_NAME_SLUG
+      files:
+        - Cargo.lock
+    paths:
+      - .cargo/registry/
+      - .cargo/git/
+      - target/
+
+# Hosted macOS runners are a paid-tier GitLab.com feature and hosted Windows
+# runners are beta. If they are unavailable to this project, register
+# self-hosted runners and switch the `tags` below.
+.macos:
+  tags: [saas-macos-medium-m1]
+  image: macos-15-xcode-16
+  before_script:
+    - >-
+      curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs
+      | sh -s -- -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN"
+      --no-modify-path
+    - export PATH="$CARGO_HOME/bin:$PATH"
+
+.windows:
+  tags: [saas-windows-medium-amd64]
+  before_script:
+    - $ErrorActionPreference = 'Stop'
+    - $ProgressPreference = 'SilentlyContinue'
+    - Invoke-WebRequest -Uri https://win.rustup.rs/x86_64 -OutFile rustup-init.exe
+    - .\rustup-init.exe -y --profile minimal --default-toolchain $env:RUST_TOOLCHAIN --no-modify-path
+    - if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    - $env:Path = "$env:CARGO_HOME\bin;$env:Path"
+
+check:
+  stage: check
+  image: rust:1.100
+  variables:
+    RUSTFMT_TOOLCHAIN: nightly-2026-11-29
+  before_script:
+    - apt-get update && apt-get install -y --no-install-recommends ripgrep
+    - rustup component add clippy
+    # rustfmt.toml uses nightly-only options (import layout, brace style), so
+    # formatting is checked with a pinned nightly rustfmt.
+    - rustup toolchain install "$RUSTFMT_TOOLCHAIN" --profile minimal --component rustfmt
+    - rustup target add x86_64-pc-windows-msvc aarch64-apple-darwin
+  script:
+    - cargo +"$RUSTFMT_TOOLCHAIN" fmt --check
+    - cargo clippy --locked --all-targets -- -D warnings
+    - cargo clippy --locked --all-targets --features tls -- -D warnings
+    # Fail on OS-specific Rust code outside the os/ modules (src/os/,
+    # src/serial/os/, src/server/os/). Exempt: integration tests gated as a
+    # whole by a line-1 #![cfg(...)], and tests/*_support/, which only gated
+    # tests include.
+    - |
+      exempt=()
+      for test in tests/*.rs; do
+        if head -n 1 "$test" | grep -q '^#!\[cfg('; then
+          exempt+=(--glob "!$test")
+        fi
+      done
+      bad=$(rg -n --glob '*.rs' --glob '!**/os/**' \
+        --glob '!tests/*_support/**' "${exempt[@]}" \
+        -e 'cfg\(.*\b(unix|windows|target_os|target_family)\b' \
+        -e 'std::os::' -e '\blibc::' -e '\bwindows_sys::' \
+        -e '\bwindows_service::' src tests || true)
+      if [[ -n "$bad" ]]; then
+        printf 'OS-specific code outside src/os/:\n%s\n' "$bad" >&2
+        exit 1
+      fi
+    - |
+      for t in x86_64-pc-windows-msvc aarch64-apple-darwin; do
+        cargo check --workspace --all-targets --locked --target "$t"
+      done
+
+test:linux:
+  stage: test
+  image: rust:1.100
+  script:
+    - cargo test --locked
+    - cargo test --locked --features tls
+
+test:macos:
+  stage: test
+  extends: .macos
+  script:
+    - cargo test --locked
+    - cargo test --locked --features tls
+
+test:windows:
+  stage: test
+  extends: .windows
+  script:
+    - cargo test --locked
+    - if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    - cargo test --locked --features tls
+    - if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+# Release binaries of tested commits, one per OS, as job artifacts. Each build
+# waits only for its own OS's tests, so an unavailable runner for one OS does
+# not hold back the others.
+.binary:
+  stage: build
+  artifacts:
+    name: $CI_JOB_NAME_SLUG-$CI_COMMIT_REF_SLUG
+    paths:
+      - dist/
+    expire_in: 30 days
+
+build:linux:
+  extends: .binary
+  needs: [test:linux]
+  image: rust:1.100
+  script:
+    - cargo build --release --locked
+    - mkdir -p dist
+    - cp target/release/vu1ctl dist/vu1ctl-linux-x86_64
+
+# One universal binary for Apple Silicon and Intel Macs.
+build:macos:
+  extends: [.macos, .binary]
+  needs: [test:macos]
+  script:
+    - rustup target add aarch64-apple-darwin x86_64-apple-darwin
+    - cargo build --release --locked --target aarch64-apple-darwin
+    - cargo build --release --locked --target x86_64-apple-darwin
+    - mkdir -p dist
+    - >-
+      lipo -create -output dist/vu1ctl-macos-universal
+      target/aarch64-apple-darwin/release/vu1ctl
+      target/x86_64-apple-darwin/release/vu1ctl
+
+# A static CRT (.cargo/config.toml), so the .exe needs no Visual C++
+# redistributable; `vu1ctl install` sets up the services from it.
+build:windows:
+  extends: [.windows, .binary]
+  needs: [test:windows]
+  script:
+    - cargo build --release --locked
+    - if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    - New-Item -ItemType Directory -Force -Path dist | Out-Null
+    - Copy-Item target\release\vu1ctl.exe dist\vu1ctl-windows-x86_64.exe
+
+# Pushing a tag vX.Y.Z (matching Cargo.toml's version) publishes the three
+# binaries to the generic package registry and creates a GitLab release that
+# links them. The tag's annotation, if any, becomes the release notes.
+.release:
+  stage: release
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/
+  cache: []
+  variables:
+    PACKAGE_URL: ${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/vu1ctl/${CI_COMMIT_TAG}
+
+release:upload:
+  extends: .release
+  image:
+    name: curlimages/curl:latest
+    entrypoint: [""]
+  needs: [build:linux, build:macos, build:windows]
+  script:
+    - |
+      version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+      if [ "$CI_COMMIT_TAG" != "v$version" ]; then
+        echo "tag $CI_COMMIT_TAG does not match Cargo.toml version $version" >&2
+        exit 1
+      fi
+    - |
+      for file in dist/*; do
+        curl --fail-with-body --header "JOB-TOKEN: $CI_JOB_TOKEN" \
+          --upload-file "$file" "$PACKAGE_URL/${file#dist/}"
+      done
+
+release:create:
+  extends: .release
+  image: registry.gitlab.com/gitlab-org/cli:latest
+  needs: [release:upload]
+  script:
+    - printf '%s\n' "${CI_COMMIT_TAG_MESSAGE:-vu1ctl $CI_COMMIT_TAG}" > release-notes.md
+  release:
+    tag_name: $CI_COMMIT_TAG
+    name: vu1ctl $CI_COMMIT_TAG
+    description: ./release-notes.md
+    assets:
+      links:
+        - name: vu1ctl-linux-x86_64
+          url: $PACKAGE_URL/vu1ctl-linux-x86_64
+          filepath: /vu1ctl-linux-x86_64
+          link_type: package
+        - name: vu1ctl-macos-universal
+          url: $PACKAGE_URL/vu1ctl-macos-universal
+          filepath: /vu1ctl-macos-universal
+          link_type: package
+        - name: vu1ctl-windows-x86_64.exe
+          url: $PACKAGE_URL/vu1ctl-windows-x86_64.exe
+          filepath: /vu1ctl-windows-x86_64.exe
+          link_type: package

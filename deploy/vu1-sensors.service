@@ -1,0 +1,16 @@
+[Unit]
+Description=VU1 hardware sensor streaming
+# Through the daemon; for direct serial access use `vu1ctl -a sensors run` and drop these.
+After=vu1.service
+Wants=vu1.service
+
+[Service]
+ExecStart=%h/.local/bin/vu1ctl sensors run
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=10
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

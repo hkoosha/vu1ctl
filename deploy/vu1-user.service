@@ -1,0 +1,13 @@
+[Unit]
+Description=VU1 dial controller
+
+[Service]
+ExecStart=%h/.local/bin/vu1ctl daemon --config %h/.config/vu1/config.toml --state-dir %h/.local/state/vu1
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target
