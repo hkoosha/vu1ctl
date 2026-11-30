@@ -1,7 +1,4 @@
 [tools]
-java = "temurin-27"
-jwt = "latest"
 shellcheck = "latest"
-# mvnd = "latest"
 rumdl = "latest"
-postgres = "latest"
+just = "latest"
