@@ -24,15 +24,15 @@ default:
 # Hosted macOS runners are a paid-tier GitLab.com feature and hosted Windows
 # runners are beta. If they are unavailable to this project, register
 # self-hosted runners and switch the `tags` below.
-.macos:
-  tags: [saas-macos-medium-m1]
-  image: macos-15-xcode-16
-  before_script:
-    - >-
-      curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs
-      | sh -s -- -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN"
-      --no-modify-path
-    - export PATH="$CARGO_HOME/bin:$PATH"
+# .macos:
+#   tags: [saas-macos-medium-m1]
+#   image: macos-15-xcode-16
+#   before_script:
+#     - >-
+#       curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs
+#       | sh -s -- -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN"
+#       --no-modify-path
+#     - export PATH="$CARGO_HOME/bin:$PATH"
 
 .windows:
   tags: [saas-windows-medium-amd64]
@@ -92,12 +92,12 @@ test:linux:
     - cargo test --locked
     - cargo test --locked --features tls
 
-test:macos:
-  stage: test
-  extends: .macos
-  script:
-    - cargo test --locked
-    - cargo test --locked --features tls
+# test:macos:
+#   stage: test
+#   extends: .macos
+#   script:
+#     - cargo test --locked
+#     - cargo test --locked --features tls
 
 test:windows:
   stage: test
@@ -128,19 +128,19 @@ build:linux:
     - mkdir -p dist
     - cp target/release/vu1ctl dist/vu1ctl-linux-x86_64
 
-# One universal binary for Apple Silicon and Intel Macs.
-build:macos:
-  extends: [.macos, .binary]
-  needs: [test:macos]
-  script:
-    - rustup target add aarch64-apple-darwin x86_64-apple-darwin
-    - cargo build --release --locked --target aarch64-apple-darwin
-    - cargo build --release --locked --target x86_64-apple-darwin
-    - mkdir -p dist
-    - >-
-      lipo -create -output dist/vu1ctl-macos-universal
-      target/aarch64-apple-darwin/release/vu1ctl
-      target/x86_64-apple-darwin/release/vu1ctl
+# # One universal binary for Apple Silicon and Intel Macs.
+# build:macos:
+#   extends: [.macos, .binary]
+#   needs: [test:macos]
+#   script:
+#     - rustup target add aarch64-apple-darwin x86_64-apple-darwin
+#     - cargo build --release --locked --target aarch64-apple-darwin
+#     - cargo build --release --locked --target x86_64-apple-darwin
+#     - mkdir -p dist
+#     - >-
+#       lipo -create -output dist/vu1ctl-macos-universal
+#       target/aarch64-apple-darwin/release/vu1ctl
+#       target/x86_64-apple-darwin/release/vu1ctl
 
 # A static CRT (.cargo/config.toml), so the .exe needs no Visual C++
 # redistributable; `vu1ctl install` sets up the services from it.
@@ -169,7 +169,8 @@ release:upload:
   image:
     name: curlimages/curl:latest
     entrypoint: [""]
-  needs: [build:linux, build:macos, build:windows]
+  # needs: [build:linux, build:macos, build:windows]
+  needs: [build:linux, build:windows]
   script:
     - |
       version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
@@ -199,10 +200,10 @@ release:create:
           url: $PACKAGE_URL/vu1ctl-linux-x86_64
           filepath: /vu1ctl-linux-x86_64
           link_type: package
-        - name: vu1ctl-macos-universal
-          url: $PACKAGE_URL/vu1ctl-macos-universal
-          filepath: /vu1ctl-macos-universal
-          link_type: package
+        # - name: vu1ctl-macos-universal
+        #   url: $PACKAGE_URL/vu1ctl-macos-universal
+        #   filepath: /vu1ctl-macos-universal
+        #   link_type: package
         - name: vu1ctl-windows-x86_64.exe
           url: $PACKAGE_URL/vu1ctl-windows-x86_64.exe
           filepath: /vu1ctl-windows-x86_64.exe
