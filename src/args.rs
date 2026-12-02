@@ -51,7 +51,11 @@ where
 
 /// `text` as a needle percentage, 0–100.
 pub fn percent(text: &str) -> Result<Percent, String> {
-    whole("a percentage", 0..=100, Percent::try_make)(text)
+    whole(
+        "a percentage",
+        Percent::MIN.raw()..=Percent::MAX.raw(),
+        Percent::try_make,
+    )(text)
 }
 
 /// `text` as a backlight channel, 0–255.

@@ -84,7 +84,7 @@ pub fn run(
         let store =
             Store::open(&root, config.store_capacity, config.store_timeout)?;
         let opened = config.serial_device().and_then(|port| {
-            Controller::open(&port, config.controller_config()?)
+            Controller::open(&port, config.controller_config())
                 .map_err(hardware)
         });
         let controller = match opened {

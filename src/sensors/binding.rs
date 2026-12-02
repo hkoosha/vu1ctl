@@ -44,7 +44,7 @@ impl CriticalRange {
         &self,
         value: f64,
     ) -> bool {
-        self.min.raw() <= value && value <= self.max.raw()
+        self.min <= value && value <= self.max
     }
 }
 impl FromStr for CriticalRange {
@@ -60,12 +60,7 @@ impl FromStr for CriticalRange {
             return Err(invalid());
         }
         let (min, max) = text.split_once("..").ok_or_else(invalid)?;
-        let number = |text: &str| {
-            text.trim()
-                .parse::<f64>()
-                .ok()
-                .and_then(|value| SensorValue::try_make(value).ok())
-        };
+        let number = |text: &str| text.trim().parse::<SensorValue>().ok();
         let (min, max) = (
             number(min).ok_or_else(invalid)?,
             number(max).ok_or_else(invalid)?,

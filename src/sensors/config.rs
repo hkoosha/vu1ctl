@@ -57,6 +57,7 @@ use super::preset::Preset;
 use super::range::{
     AutoRange,
     Span,
+    WindowMillis,
 };
 use super::reading::SensorId;
 use crate::os::HardwareSensors;
@@ -88,9 +89,6 @@ struct IntervalMillis(Duration);
 /// The `sensors` program's deadline: whole milliseconds.
 #[typekin::duration(unit = millis, domain = 100..=60_000, with = serde)]
 struct TimeoutMillis(Duration);
-/// An auto-range window or settle time: whole milliseconds, up to a day.
-#[typekin::duration(unit = millis, domain = 1_000..=86_400_000, with = serde)]
-struct WindowMillis(Duration);
 
 pub const MAX_FILE_BYTES: usize = 64 * 1024;
 const DEFAULT_INTERVAL: Duration = Duration::from_millis(500);
@@ -911,13 +909,7 @@ impl File {
                         if preset.and_then(Preset::direction)
                             == Some(network.direction) =>
                     {
-                        (
-                            None,
-                            None,
-                            None,
-                            None,
-                            Some(network),
-                        )
+                        (None, None, None, None, Some(network))
                     }
                     Some(input) => {
                         return Err(unwritable(format!(
@@ -1004,36 +996,17 @@ impl File {
                     (None, None) => None,
                     (None, Some(_)) => Some(Entry::None),
                     (Some(auto), given) => {
-                        let own = |
-                            what: &str,
-                            duration: Duration,
-                            given: Option<Duration>,
-                        | {
-                            (given != Some(duration))
-                                .then(|| {
-                                    WindowMillis::try_make(duration).map_err(
-                                        |_| {
-                                            invalid(format!(
-                                                "auto-range {what} {duration:?} is out of range"
-                                            ))
-                                        },
-                                    )
-                                })
-                                .transpose()
-                        };
                         let own = AutoRangeFile {
-                            window_ms: own(
-                                "window",
-                                auto.window(),
-                                given.map(|given| given.window()),
-                            )?,
-                            settle_ms: own(
-                                "settle",
-                                auto.settle(),
-                                given.map(|given| given.settle()),
-                            )?,
+                            window_ms: Some(auto.window()).filter(|own| {
+                                given.is_none_or(|given| given.window() != *own)
+                            }),
+                            settle_ms: Some(auto.settle()).filter(|own| {
+                                given.is_none_or(|given| given.settle() != *own)
+                            }),
                             min_zoom: Some(auto.min_zoom()).filter(|own| {
-                                given.is_none_or(|given| given.min_zoom() != *own)
+                                given.is_none_or(|given| {
+                                    given.min_zoom() != *own
+                                })
                             }),
                             start_around: auto.start_around(),
                             aim: auto.aim(),
@@ -1051,7 +1024,8 @@ impl File {
                     command,
                     file,
                     filter,
-                    interface: interface.map(|network| network.interface.clone()),
+                    interface: interface
+                        .map(|network| network.interface.clone()),
                     sum_interfaces: interface
                         .filter(|network| !network.sum)
                         .map(|_| false),
@@ -1359,12 +1333,8 @@ impl File {
                 (None, Some(given)) => Some(given),
                 (Some(Entry::Table(auto)), given) => {
                     let (Some(window), Some(settle), Some(min_zoom)) = (
-                        auto.window_ms
-                            .map(WindowMillis::get)
-                            .or(given.map(|given| given.window())),
-                        auto.settle_ms
-                            .map(WindowMillis::get)
-                            .or(given.map(|given| given.settle())),
+                        auto.window_ms.or(given.map(|given| given.window())),
+                        auto.settle_ms.or(given.map(|given| given.settle())),
                         auto.min_zoom.or(given.map(|given| given.min_zoom())),
                     )
                     else {

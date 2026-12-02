@@ -130,11 +130,32 @@ impl std::fmt::Display for RevisionReason {
 }
 
 /// Bounded command queue size; also the command channel capacity.
-#[typekin::limit(domain = 1..=65_536, error = QueueCapacityError, with = serde)]
+#[typekin::limit(
+    domain = 1..=65_536,
+    error = QueueCapacityError,
+    friend = _(SerialCapacity) -> Within,
+    with = serde,
+)]
 pub struct QueueCapacity(usize);
+/// The daemon's `serial_capacity`: a `QueueCapacity` the configuration may
+/// choose, proven to lie within it.
+#[typekin::limit(domain = 1..=1024, error = SerialCapacityError, with = serde)]
+pub struct SerialCapacity(usize);
 /// Number of finished delivery results kept for lookup.
-#[typekin::limit(domain = 1..=1_000_000, error = RetainedResultsError)]
+#[typekin::limit(
+    domain = 1..=1_000_000,
+    error = RetainedResultsError,
+    friend = _(DeliveryRetention) -> Within,
+)]
 pub struct RetainedResults(usize);
+/// The daemon's `delivery_result_capacity`: a `RetainedResults` the
+/// configuration may choose, proven to lie within it.
+#[typekin::limit(
+    domain = 1..=65_536,
+    error = DeliveryRetentionError,
+    with = serde,
+)]
+pub struct DeliveryRetention(usize);
 /// Number of dial records kept, online and offline.
 #[typekin::limit(domain = 100..=10_000)]
 pub struct RetainedDevices(usize);

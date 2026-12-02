@@ -1,5 +1,9 @@
 //! Automatic needle range: refit to the readings of each window, and widen as
 //! soon as a reading has stayed outside the range for the settle time.
+#![allow(
+    clippy::manual_range_contains,
+    reason = "typekin's duration serde modules check their domain bounds by hand"
+)]
 use std::time::{
     Duration,
     Instant,
@@ -12,9 +16,6 @@ use super::binding::{
 use crate::serial::needle::Percent;
 use crate::server::rpc::RpcError;
 
-const WINDOW: std::ops::RangeInclusive<Duration> =
-    Duration::from_secs(1)..=Duration::from_secs(86_400);
-
 /// A positive, finite width in a reading's unit: the narrowest refit range (min
 /// zoom), or the margin around the first reading.
 #[typekin::float(
@@ -24,11 +25,20 @@ const WINDOW: std::ops::RangeInclusive<Duration> =
 )]
 pub struct Span(f64);
 
+/// An auto-range window or settle time: whole milliseconds, 1 s to a day.
+#[typekin::duration(
+    unit = millis,
+    domain = 1_000..=86_400_000,
+    friend = _(Duration) -> Rel,
+    with = serde,
+)]
+pub struct WindowMillis(Duration);
+
 /// One dial's automatic range settings.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AutoRange {
-    window: Duration,
-    settle: Duration,
+    window: WindowMillis,
+    settle: WindowMillis,
     min_zoom: Span,
     start_around: Option<Span>,
     aim: Option<Percent>,
@@ -40,18 +50,13 @@ impl AutoRange {
     /// widens; `min_zoom`: the narrowest range a refit may produce. The range
     /// starts as the dial's scale.
     pub fn new(
-        window: Duration,
-        settle: Duration,
+        window: WindowMillis,
+        settle: WindowMillis,
         min_zoom: Span,
     ) -> Result<Self, RpcError> {
-        if !WINDOW.contains(&window) {
+        if settle > window {
             return Err(RpcError::validation(
-                "auto-range window must be between 1 s and 24 h",
-            ));
-        }
-        if settle < Duration::from_secs(1) || settle > window {
-            return Err(RpcError::validation(
-                "auto-range settle time must be at least 1 s and at most the window",
+                "auto-range settle time must be at most the window",
             ));
         }
         Ok(Self {
@@ -114,10 +119,10 @@ impl AutoRange {
         self.ceiling = self.ceiling.or(default);
         self
     }
-    pub fn window(&self) -> Duration {
+    pub fn window(&self) -> WindowMillis {
         self.window
     }
-    pub fn settle(&self) -> Duration {
+    pub fn settle(&self) -> WindowMillis {
         self.settle
     }
     pub fn min_zoom(&self) -> Span {

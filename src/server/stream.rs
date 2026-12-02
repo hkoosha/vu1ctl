@@ -71,8 +71,8 @@ pub struct Delimiter(u8);
 /// percent up to 100, RGB channel up to 255 (`Selection::maximum`).
 #[typekin::int(friend = [_(Percent) -> Within, _(ColorChannel) -> Within], with = [serde, display])]
 pub struct SampleValue(u8);
-const NEEDLE_MAXIMUM: SampleValue = SampleValue::make(100);
-const CHANNEL_MAXIMUM: SampleValue = SampleValue::make(255);
+const NEEDLE_MAXIMUM: SampleValue = SampleValue::make(Percent::MAX.raw());
+const CHANNEL_MAXIMUM: SampleValue = SampleValue::make(u8::MAX);
 
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize,

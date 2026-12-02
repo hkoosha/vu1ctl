@@ -60,6 +60,8 @@ use super::preset::{
 use super::range::{
     AutoRange,
     Span,
+    WindowMillis,
+    window_millis,
 };
 use super::reading::{
     Quantity,
@@ -221,11 +223,11 @@ pub enum SensorsCommand {
         #[arg(long, conflicts_with_all = ["window", "settle", "min_zoom", "start_around", "aim", "ceiling"])]
         off: bool,
         /// How often the range is refit to the readings seen since it last changed, e.g. 30m, 1h, 90s, 1500ms [default: the preset's, else 30m]
-        #[arg(long, value_parser = parse_duration)]
-        window: Option<Duration>,
+        #[arg(long, value_parser = parse_window)]
+        window: Option<WindowMillis>,
         /// How long a reading must stay outside the range before the range widens to include it [default: the preset's, else 5s]
-        #[arg(long, value_parser = parse_duration)]
-        settle: Option<Duration>,
+        #[arg(long, value_parser = parse_window)]
+        settle: Option<WindowMillis>,
         /// Narrowest range (max − min, in the reading's unit) the dial zooms in to, e.g. 0.5 for 0–0.5 Mbit/s; ranges never zoom below 0 when the readings do not, and the numbers on the scale stay whole for ranges at least 4 wide and in hundredths below that, so a range is at least 0.04 wide [default: the preset's, else a tenth of the bound --min..--max span]
         #[arg(long, value_parser = parse_span)]
         min_zoom: Option<Span>,
@@ -432,25 +434,19 @@ fn parse_rule(text: &str) -> Result<Rule, String> {
     })
 }
 fn parse_reading(text: &str) -> Result<SensorValue, String> {
-    text.trim()
-        .parse()
-        .ok()
-        .and_then(|value| SensorValue::try_make(value).ok())
-        .ok_or_else(|| {
-            format!("`{text}` is not a reading: give a finite number, e.g. 30 or -5.5")
-        })
+    text.trim().parse().map_err(|_| {
+        format!(
+            "`{text}` is not a reading: give a finite number, e.g. 30 or -5.5"
+        )
+    })
 }
 /// `auto-range` without `--window`, `--settle` or a preset's.
-const DEFAULT_WINDOW: Duration = Duration::from_secs(30 * 60);
-const DEFAULT_SETTLE: Duration = Duration::from_secs(5);
+const DEFAULT_WINDOW: WindowMillis = window_millis!(30 * 60 * 1000);
+const DEFAULT_SETTLE: WindowMillis = window_millis!(5_000);
 fn parse_span(text: &str) -> Result<Span, String> {
-    text.trim()
-        .parse()
-        .ok()
-        .and_then(|value| Span::try_make(value).ok())
-        .ok_or_else(|| {
-            format!("`{text}` is not a width: give a positive number, e.g. 10")
-        })
+    text.trim().parse().map_err(|_| {
+        format!("`{text}` is not a width: give a positive number, e.g. 10")
+    })
 }
 fn parse_title(text: &str) -> Result<FaceText, String> {
     FaceText::parse("title", text).map_err(|error| error.message)
@@ -1464,7 +1460,7 @@ fn describe(binding: &DialBinding) -> Value {
     };
     let face = binding.face.as_ref().map(|face| json!({"template": face.template().name(), "title": face.title(), "unit": face.unit(), "danger_zone": face.danger_zone(),
         "layout": describe_layout(face.layout()), "layout_set": face.overrides()}));
-    let auto_range = binding.auto_range.map(|auto| json!({"window_ms": auto.window().as_millis(), "settle_ms": auto.settle().as_millis(), "min_zoom": auto.min_zoom(), "start_around": auto.start_around(), "aim": auto.aim(), "ceiling": auto.ceiling()}));
+    let auto_range = binding.auto_range.map(|auto| json!({"window_ms": auto.window().count(), "settle_ms": auto.settle().count(), "min_zoom": auto.min_zoom(), "start_around": auto.start_around(), "aim": auto.aim(), "ceiling": auto.ceiling()}));
     json!({"uid": binding.uid, "preset": binding.preset.map(Preset::name), "sensor": sensor, "command": command, "file": file, "filter": filter, "interface": interface, "min": min, "max": max, "fixed_percent": binding.value, "backlight": backlight, "critical": binding.critical, "face": face, "auto_range": auto_range,
         "poll_interval_ms": binding.poll_interval.map(PollInterval::count), "timeout_ms": binding.timeout.map(CommandTimeout::count)})
 }
@@ -1556,4 +1552,10 @@ pub fn parse_duration(text: &str) -> Result<Duration, String> {
 fn parse_poll_interval(text: &str) -> Result<PollInterval, String> {
     PollInterval::try_make(parse_duration(text)?)
         .map_err(|_| format!("`{text}` is not a poll interval from 1s to 24h"))
+}
+
+fn parse_window(text: &str) -> Result<WindowMillis, String> {
+    WindowMillis::try_make(parse_duration(text)?).map_err(|_| {
+        format!("`{text}` is not an auto-range time from 1s to 24h")
+    })
 }

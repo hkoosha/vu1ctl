@@ -30,6 +30,7 @@ use vu1ctl::sensors::range::{
     AutoRange,
     Span,
     Tracker,
+    WindowMillis,
     fit,
     start,
 };
@@ -65,17 +66,15 @@ fn scale(
 fn bounds(scale: Scale) -> (f64, f64) {
     (scale.min().raw(), scale.max().raw())
 }
+fn seconds(seconds: u64) -> WindowMillis {
+    WindowMillis::try_from_count(seconds * 1000).unwrap()
+}
 fn settings(
     window: u64,
     settle: u64,
     min_zoom: f64,
 ) -> AutoRange {
-    AutoRange::new(
-        Duration::from_secs(window),
-        Duration::from_secs(settle),
-        span(min_zoom),
-    )
-    .unwrap()
+    AutoRange::new(seconds(window), seconds(settle), span(min_zoom)).unwrap()
 }
 fn at(
     start: Instant,
@@ -411,17 +410,25 @@ fn start_around_replaces_the_configured_range_with_the_first_reading_and_starts_
 
 #[test]
 fn auto_range_settings_are_validated() {
+    for (duration, why) in [
+        (Duration::ZERO, "a window or settle time is at least 1 s"),
+        (
+            Duration::from_millis(999),
+            "a window or settle time is at least 1 s",
+        ),
+        (
+            Duration::from_secs(86_401),
+            "a window or settle time is at most 24 h",
+        ),
+        (Duration::from_micros(1_500_500), "whole milliseconds only"),
+    ] {
+        assert!(
+            WindowMillis::try_make(duration).is_err(),
+            "{why}: {duration:?}"
+        );
+    }
     assert!(
-        AutoRange::new(Duration::ZERO, Duration::from_secs(1), span(1.0))
-            .is_err()
-    );
-    assert!(
-        AutoRange::new(
-            Duration::from_secs(10),
-            Duration::from_secs(11),
-            span(1.0)
-        )
-        .is_err(),
+        AutoRange::new(seconds(10), seconds(11), span(1.0)).is_err(),
         "settle cannot exceed the window"
     );
     for raw in [
@@ -1239,7 +1246,7 @@ fn face_and_auto_range_round_trip_and_need_a_sensor() {
         Some((Template::CpuTemp, true))
     );
     assert_eq!(
-        config.dials[0].auto_range.map(|auto| auto.window()),
+        config.dials[0].auto_range.map(|auto| auto.window().get()),
         Some(Duration::from_secs(1800))
     );
     assert_eq!(

@@ -18,8 +18,12 @@ use serde::{
 
 use crate::serial::controller::{
     ControllerConfig,
+    DeliveryRetention,
     QueueCapacity,
     RetainedResults,
+    SerialCapacity,
+    delivery_retention,
+    serial_capacity,
 };
 use crate::serial::os::SerialPorts;
 use crate::serial::transport::SerialPortPath;
@@ -63,17 +67,6 @@ pub struct HeaderLimit(usize);
     with = serde,
 )]
 pub struct BodyLimit(usize);
-/// Serial-owner command queue size; within the controller's `QueueCapacity`.
-#[typekin::limit(domain = 1..=1024, error = SerialCapacityError, with = serde)]
-pub struct SerialCapacity(usize);
-/// Finished delivery results kept for lookup; within the controller's
-/// `RetainedResults`.
-#[typekin::limit(
-    domain = 1..=65_536,
-    error = DeliveryRetentionError,
-    with = serde,
-)]
-pub struct DeliveryRetention(usize);
 /// Runs after `parsed` admitted `value` as a `SocketAddr`.
 fn has_port(value: &str) -> bool {
     value
@@ -330,16 +323,8 @@ impl Config {
         }
         Ok(())
     }
-    pub fn controller_config(&self) -> Result<ControllerConfig, RpcError> {
-        // Both server ranges lie inside the controller's, so neither fails.
-        let capacity = QueueCapacity::try_make(self.serial_capacity.raw())
-            .map_err(|e| invalid(format!("serial_capacity: {e}")))?;
-        let retained_results =
-            RetainedResults::try_make(self.delivery_result_capacity.raw())
-                .map_err(|e| {
-                    invalid(format!("delivery_result_capacity: {e}"))
-                })?;
-        Ok(ControllerConfig {
+    pub fn controller_config(&self) -> ControllerConfig {
+        ControllerConfig {
             update_interval: self.update_interval,
             reply_timeout: self.serial_reply_timeout,
             command_reply_timeout: self.serial_command_reply_timeout,
@@ -347,10 +332,12 @@ impl Config {
             write_timeout: self.serial_write_timeout,
             retry_initial: self.retry_initial,
             retry_max: self.retry_max,
-            capacity,
-            retained_results,
+            capacity: QueueCapacity::of(self.serial_capacity),
+            retained_results: RetainedResults::of(
+                self.delivery_result_capacity,
+            ),
             ..Default::default()
-        })
+        }
     }
 }
 /// The per-user `vu1` configuration directory (`UserDirs::config_dir`).

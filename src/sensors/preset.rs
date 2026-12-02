@@ -4,7 +4,6 @@
 //! inputs auto-range itself; the backlight is left to `default_backlight`. The
 //! dial's own keys in `vu1.toml` override any of them.
 use std::collections::BTreeSet;
-use std::time::Duration;
 
 use serde::{
     Deserialize,
@@ -14,6 +13,7 @@ use serde::{
 use super::binding::{
     Scale,
     SensorValue,
+    sensor_value,
 };
 use super::face::{
     FaceText,
@@ -30,6 +30,9 @@ use super::network::{
 use super::range::{
     AutoRange,
     Span,
+    WindowMillis,
+    span,
+    window_millis,
 };
 use super::reading::{
     Quantity,
@@ -275,10 +278,6 @@ fn nvidia_smi_temperature() -> Input {
     )
 }
 
-fn value(raw: f64) -> SensorValue {
-    SensorValue::try_make(raw).expect("preset bounds are finite")
-}
-
 impl Preset {
     pub fn name(self) -> &'static str {
         match self {
@@ -473,37 +472,42 @@ impl Preset {
     /// the network rates' 0–2 Mbit/s, labelled 0.5, 1 and 1.5.
     pub fn scale(self) -> Scale {
         let (min, max) = match self {
-            Self::CpuTemp | Self::GpuTemp => (30.0, 90.0),
-            Self::CoolantTemp => (24.0, 48.0),
-            Self::CoolantFlow => (0.0, 2400.0),
-            Self::PumpSpeed => (0.0, 4800.0),
-            Self::FanSpeed => (0.0, 2000.0),
-            Self::DriveTemp | Self::Temperature => (20.0, 80.0),
-            Self::CpuLoad => (0.0, 100.0),
-            Self::NetIn | Self::NetOut => (0.0, 2.0),
+            Self::CpuTemp | Self::GpuTemp => {
+                (sensor_value!(30.0), sensor_value!(90.0))
+            }
+            Self::CoolantTemp => (sensor_value!(24.0), sensor_value!(48.0)),
+            Self::CoolantFlow => (sensor_value!(0.0), sensor_value!(2400.0)),
+            Self::PumpSpeed => (sensor_value!(0.0), sensor_value!(4800.0)),
+            Self::FanSpeed => (sensor_value!(0.0), sensor_value!(2000.0)),
+            Self::DriveTemp | Self::Temperature => {
+                (sensor_value!(20.0), sensor_value!(80.0))
+            }
+            Self::CpuLoad => (sensor_value!(0.0), sensor_value!(100.0)),
+            Self::NetIn | Self::NetOut => {
+                (sensor_value!(0.0), sensor_value!(2.0))
+            }
         };
-        Scale::new(value(min), value(max)).expect("preset bounds differ")
+        Scale::new(min, max).expect("preset bounds differ")
     }
     /// With auto-range, the margin around the first reading the range starts
     /// with, unless the dial sets `start_around`.
     pub fn start_around(self) -> Span {
-        let margin = match self {
+        match self {
             Self::CpuTemp
             | Self::GpuTemp
             | Self::CoolantTemp
             | Self::DriveTemp
-            | Self::Temperature => 5.0,
-            Self::NetIn | Self::NetOut => 0.5,
-            Self::CpuLoad => 4.0,
-            Self::PumpSpeed | Self::FanSpeed => 400.0,
-            Self::CoolantFlow => 200.0,
-        };
-        Span::try_make(margin).expect("preset margins are positive")
+            | Self::Temperature => span!(5.0),
+            Self::NetIn | Self::NetOut => span!(0.5),
+            Self::CpuLoad => span!(4.0),
+            Self::PumpSpeed | Self::FanSpeed => span!(400.0),
+            Self::CoolantFlow => span!(200.0),
+        }
     }
     /// With auto-range, the highest its readings go, which no range passes,
     /// unless the dial sets `ceiling`.
     pub fn ceiling(self) -> Option<SensorValue> {
-        matches!(self, Self::CpuLoad).then(|| value(100.0))
+        matches!(self, Self::CpuLoad).then_some(sensor_value!(100.0))
     }
     /// Auto-range settings the preset turns on unless the dial gives its own
     /// or `auto_range = "none"`, each widening within 3 s of a jump and
@@ -511,19 +515,17 @@ impl Preset {
     /// across, CPU load to no less than 0–20 %, network rates to no less than
     /// 0–2 Mbit/s.
     pub fn auto_range(self) -> Option<AutoRange> {
-        let (window, settle, min_zoom) = match self {
-            Self::CpuTemp => (60, 3, 30.0),
-            Self::CpuLoad => (60, 3, 20.0),
-            Self::NetIn | Self::NetOut => (60, 3, 2.0),
+        const WINDOW: WindowMillis = window_millis!(60_000);
+        const SETTLE: WindowMillis = window_millis!(3_000);
+        let min_zoom = match self {
+            Self::CpuTemp => span!(30.0),
+            Self::CpuLoad => span!(20.0),
+            Self::NetIn | Self::NetOut => span!(2.0),
             _ => return None,
         };
         Some(
-            AutoRange::new(
-                Duration::from_secs(window),
-                Duration::from_secs(settle),
-                Span::try_make(min_zoom).expect("preset zooms are positive"),
-            )
-            .expect("preset auto-range settings are valid"),
+            AutoRange::new(WINDOW, SETTLE, min_zoom)
+                .expect("preset settle times are within their windows"),
         )
     }
     /// The preset's face: a blank face with drawn title and unit text.
