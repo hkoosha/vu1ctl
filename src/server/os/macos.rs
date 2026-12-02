@@ -5,3 +5,8 @@
 /// Every capability of this crate on macOS.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Host;
+impl Host {
+    /// Machine-wide configuration, where `install` puts it.
+    pub(super) const MACHINE_CONFIG_DIR: &str =
+        "/Library/Application Support/vu1";
+}

@@ -87,8 +87,9 @@ impl Target {
         Ok(Self::Tcp { host, port })
     }
 
-    /// Explicit `--auto-serial`: the only USB discovery the CLI performs, never a
-    /// fallback for an omitted or failed target.
+    /// `--auto-serial`, or `auto_serial = true` in config.toml for commands
+    /// given no target: the only USB discovery the CLI performs, never a
+    /// fallback for a failed target.
     pub fn auto_serial() -> Result<Self, RpcError> {
         let port = crate::serial::transport::find_hub_port()
             .map_err(crate::server::service::hardware)?;

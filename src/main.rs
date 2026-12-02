@@ -48,6 +48,7 @@ use vu1ctl::delivery::{
     wait_delivery,
 };
 use vu1ctl::demo;
+use vu1ctl::install::ServiceAction;
 use vu1ctl::os::{
     ServiceHost,
     ServiceInstaller,
@@ -110,7 +111,7 @@ struct Cli {
     /// Daemon or hub to use: host:port, http(s)://host:port, udp://host:port, a Unix socket or a serial device [default: localhost:5340]
     #[arg(short = 't', long, global = true)]
     target: Option<String>,
-    /// Use the single attached VU1 hub directly over serial; not combinable with --target
+    /// Use the single attached VU1 hub directly over serial; not combinable with --target. Commands given neither default to it when config.toml sets `auto_serial = true`
     #[arg(short = 'a', long, global = true)]
     auto_serial: bool,
     /// Print results as JSON
@@ -125,7 +126,7 @@ struct Cli {
     /// Instead of sending, remove what -p saves for `backlight`, `dial backlight` or `dial set`: the dial's own setting, or without a UID (or with -g) the default
     #[arg(long, global = true)]
     forget: bool,
-    #[arg(long, global = true, value_name = "PATH", help = default_help("The vu1.toml -p and --forget write; `dial list` lists its [[dial]] entries first, in file order", vu1ctl::sensors::config::default_path(), "; `sensors` commands take `sensors --config` instead"))]
+    #[arg(long, global = true, value_name = "PATH", help = default_help("The vu1.toml -p and --forget write; `dial list` lists its [[dial]] entries first, in file order, and `hub compare` compares them with the bus", vu1ctl::sensors::config::default_path(), "; `sensors` commands take `sensors --config` instead"))]
     sensors_config: Option<PathBuf>,
     /// Write diagnostics to this file instead of stderr; at startup a file over 10 MiB is renamed to PATH.1
     #[arg(long, global = true, value_name = "PATH")]
@@ -179,19 +180,24 @@ enum Top {
     },
     /// Print a shell completion script, e.g. `vu1ctl completions bash`
     Completions { shell: clap_complete::Shell },
-    /// Install the services that run vu1ctl for you
+    /// Install the service that runs `vu1ctl sensors run` for you, directly on the hub (no daemon)
     ///
-    /// Windows (from a terminal opened with "Run as administrator"): copies this executable to %ProgramFiles%\vu1 and puts that on the machine PATH, creates config.toml (naming the attached hub's port) and vu1.toml when they are missing, registers the services vu1 (the daemon) and vu1-sensors to start with Windows and to restart 5 s after a failure, and starts them; running it again updates the installation. Linux: writes /etc/systemd/system/vu1.service, which runs `vu1ctl sensors run` directly on the hub (no daemon) as a transient account in the serial port's group without capabilities, and /etc/vu1/vu1.toml when it is missing. macOS: writes the disabled LaunchDaemon /Library/LaunchDaemons/com.vu1.plist doing the same as nobody, and /Library/Application Support/vu1/vu1.toml. On Linux and macOS only root can change the configuration, the executable is expected on the service manager's search path, and reloading, enabling and starting the service are left to you.
+    /// Fails first when a vu1.toml it would keep does not load on this OS. Windows (from a terminal opened with "Run as administrator"): copies this executable to %ProgramFiles%\vu1 and puts that on the machine PATH, creates vu1.toml when it is missing, registers the service vu1 to start with Windows and to restart 5 s after a failure, and starts it; running it again updates the installation and removes the vu1-sensors service of earlier versions. Linux: writes /etc/systemd/system/vu1.service, which runs as a transient account in the serial port's group without capabilities, and /etc/vu1/vu1.toml when it is missing. macOS: writes the disabled LaunchDaemon /Library/LaunchDaemons/com.vu1.plist doing the same as nobody, and /Library/Application Support/vu1/vu1.toml. On Linux and macOS only root can change the configuration, the executable is expected on the service manager's search path, and `vu1ctl service` starts and enables it. Everywhere, running it again restores the default service definition, undoing `service edit`.
     Install {
-        /// Windows only: user keeps config in %APPDATA%\vu1, state and logs in %LOCALAPPDATA%\vu1, the files the CLI uses by default; machine puts everything in %ProgramData%\vu1. Linux and macOS install machine-wide only [default: user on Windows, machine elsewhere]
+        /// Windows only: user keeps vu1.toml in %APPDATA%\vu1 and logs in %LOCALAPPDATA%\vu1, the files the CLI uses by default; machine puts both in %ProgramData%\vu1. Linux and macOS install machine-wide only [default: user on Windows, machine elsewhere]
         #[arg(long, value_enum)]
         scope: Option<vu1ctl::install::Scope>,
-        /// The hub's serial port, e.g. COM3 or /dev/serial/by-id/usb-…: on Windows for a config.toml install creates, on Linux and macOS the port the service opens [default: the single attached hub; on Linux and macOS found again at each start]
+        /// The hub's serial port the service opens, e.g. COM3 or /dev/serial/by-id/usb-… [default: the single attached hub, found again at each start]
         #[arg(long, value_name = "PORT")]
         serial_port: Option<String>,
     },
-    /// Remove what `install` set up: Windows stops and deletes the services and removes the program and its PATH entry; Linux and macOS delete the unit or plist only. Configuration, state and logs stay
+    /// Remove what `install` set up: Windows stops and deletes the service and removes the program and its PATH entry; Linux and macOS delete the unit or plist only. Configuration and logs stay
     Uninstall,
+    /// Run, stop or change the installed service through the OS service manager (systemctl, launchctl, the Windows SCM)
+    ///
+    /// Changing the service needs root, or on Windows a terminal opened with "Run as administrator"; `status` does not.
+    #[command(subcommand)]
+    Service(ServiceCommand),
     /// Show random gauges on every dial until interrupted
     ///
     /// Each dial acts out changing scenes with generated faces, needle motion and backlight effects. The dials keep the last scene.
@@ -202,9 +208,36 @@ enum Top {
     },
 }
 #[derive(Subcommand)]
+enum ServiceCommand {
+    /// Show whether the service runs, whether it starts with the system, and its command line
+    Status,
+    /// Start the service
+    Start,
+    /// Stop the service
+    Stop,
+    /// Stop the service if it runs, then start it; applies `service edit`
+    Restart,
+    /// Start the service with the system (Windows: automatic, delayed)
+    Enable,
+    /// No longer start the service with the system; `service start` still does
+    Disable,
+    /// Replace the arguments the service runs vu1ctl with, keeping the rest of its definition
+    ///
+    /// Give every argument after the program, after `--`, e.g. `vu1ctl service edit -- --target /dev/ttyUSB0 sensors --config /etc/vu1/vu1.toml run`. `service status` shows the current ones, `service restart` applies them and `vu1ctl install` restores the defaults. They must make a vu1ctl command line; on Windows one with `--service vu1`, which the service control manager needs.
+    Edit {
+        /// The arguments after `vu1ctl`
+        #[arg(last = true, required = true, value_name = "ARGUMENTS")]
+        arguments: Vec<String>,
+    },
+}
+#[derive(Subcommand)]
 enum Hub {
     /// Rescan the bus and list the dials found
     Scan,
+    /// Rescan the bus and compare the dials found with the [[dial]] entries of vu1.toml (--sensors-config)
+    ///
+    /// Lists the UIDs configured, in file order, the dials found, by bus index, and the UIDs only one side has: configured but not on the bus, and on the bus but not configured.
+    Compare,
     /// Provision newly attached dials on the bus
     Provision,
     /// Reset the dial bus hardware
@@ -560,6 +593,7 @@ fn command(command: &Top) -> Result<Invocation, RpcError> {
         Top::Completions { .. }
         | Top::Install { .. }
         | Top::Uninstall
+        | Top::Service(_)
         | Top::Daemon { .. }
         | Top::Sensors(_)
         | Top::Run(_)
@@ -571,7 +605,7 @@ fn command(command: &Top) -> Result<Invocation, RpcError> {
             ));
         }
         Top::Hub(command) => match command {
-            Hub::Scan => ("hub.scan", json!({})),
+            Hub::Scan | Hub::Compare => ("hub.scan", json!({})),
             Hub::I2cScan => ("hub.i2c_scan", json!({})),
             Hub::Provision => ("hub.provision", json!({})),
             Hub::Reset => ("hub.reset", json!({})),
@@ -811,6 +845,56 @@ fn arrange(
         (order.is_none(), order, dial["index"].as_u64())
     });
 }
+/// `hub compare`: the `[[dial]]` UIDs of `config` (read from `path`) in file
+/// order, the dials `scan` found by bus index, and the UIDs only one side has.
+fn compare(
+    scan: &Value,
+    path: &Path,
+    config: &vu1ctl::sensors::config::Config,
+) -> Result<Value, RpcError> {
+    let mut found = scan
+        .get("dials")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            error("malformed_reply", "hub.scan returned no dial array")
+        })?
+        .iter()
+        .map(|dial| {
+            let uid = dial
+                .get("uid")
+                .and_then(Value::as_str)
+                .and_then(|uid| uid.parse::<DialUid>().ok())
+                .ok_or_else(|| {
+                    error("malformed_reply", "scanned dial has no valid UID")
+                })?;
+            Ok((uid, dial.get("index").and_then(Value::as_u64)))
+        })
+        .collect::<Result<Vec<_>, RpcError>>()?;
+    found.sort_by_key(|&(_, index)| index);
+    let configured: Vec<DialUid> =
+        config.dials.iter().map(|dial| dial.uid).collect();
+    let missing: Vec<DialUid> = configured
+        .iter()
+        .copied()
+        .filter(|uid| found.iter().all(|(online, _)| online != uid))
+        .collect();
+    let unconfigured: Vec<DialUid> = found
+        .iter()
+        .map(|&(uid, _)| uid)
+        .filter(|&uid| config.binding(uid).is_none())
+        .collect();
+    let found: Vec<Value> = found
+        .iter()
+        .map(|(uid, index)| json!({"uid": uid, "index": index}))
+        .collect();
+    Ok(json!({
+        "config": path,
+        "configured": configured,
+        "found": found,
+        "missing": missing,
+        "unconfigured": unconfigured,
+    }))
+}
 /// Settings for a dial, or with `None` the defaults.
 type Settings = (Option<DialUid>, Vec<Change>);
 /// What -p saves for `command`: the settings it sends. `None` for commands -p
@@ -951,7 +1035,8 @@ fn run(
     else {
         None
     };
-    // Likewise read first: an unusable vu1.toml stops `dial list` before it is sent.
+    // Likewise read first: an unusable vu1.toml stops `dial list` and
+    // `hub compare` before they are sent; `hub compare` needs the file.
     let arranged = if matches!(cli.command, Top::Dial(Dial::List)) {
         let path = sensors_path(cli.sensors_config.clone())?;
         Some(vu1ctl::sensors::config::Config::load_or_default(&path)?)
@@ -959,9 +1044,20 @@ fn run(
     else {
         None
     };
+    let compared = if matches!(cli.command, Top::Hub(Hub::Compare)) {
+        let path = sensors_path(cli.sensors_config.clone())?;
+        let config = vu1ctl::sensors::config::Config::load(&path)?;
+        Some((path, config))
+    }
+    else {
+        None
+    };
     let mut result = dispatch(cli, stop)?;
     if let Some(config) = arranged {
         arrange(&mut result, &config);
+    }
+    if let Some((path, config)) = compared {
+        result = compare(&result, &path, &config)?;
     }
     if let (Some(path), Some(object)) = (persisted, result.as_object_mut()) {
         object.insert("persisted".into(), json!(path));
@@ -1237,6 +1333,37 @@ fn human(result: &Value) {
             );
         }
     }
+    else if let Some(configured) =
+        result.get("configured").and_then(Value::as_array)
+    {
+        println!(
+            "configured in {} ({}):",
+            text(&result["config"]),
+            configured.len()
+        );
+        for uid in configured {
+            println!("  {}", text(uid));
+        }
+        let found = result["found"].as_array().map_or(&[][..], Vec::as_slice);
+        println!("found on the bus ({}):", found.len());
+        for dial in found {
+            println!(
+                "  {}  index {}",
+                text(&dial["uid"]),
+                number(&dial["index"])
+            );
+        }
+        for (key, title) in [
+            ("missing", "configured, not on the bus"),
+            ("unconfigured", "on the bus, not configured"),
+        ] {
+            let uids = result[key].as_array().map_or(&[][..], Vec::as_slice);
+            println!("{title} ({}):", uids.len());
+            for uid in uids {
+                println!("  {}", text(uid));
+            }
+        }
+    }
     else if let Some(crc) = result.get("crc32").and_then(Value::as_str) {
         println!(
             "CRC32 {crc} (exists: {})",
@@ -1339,9 +1466,7 @@ fn human(result: &Value) {
     {
         for (key, label) in [
             ("binary", "binary"),
-            ("config", "config"),
             ("sensors_config", "sensors config"),
-            ("state_dir", "state"),
             ("log_dir", "logs"),
         ] {
             if let Some(path) = result.get(key) {
@@ -1352,13 +1477,28 @@ fn human(result: &Value) {
             println!("{:<15} {}", "created", text(path));
         }
         for service in services {
+            let enabled = match service.get("enabled").and_then(Value::as_bool)
+            {
+                Some(true) => "  starts with the system",
+                Some(false) => "  not started with the system",
+                None => "",
+            };
             println!(
-                "service {:<12} {}",
+                "service {:<12} {}{enabled}",
                 text(&service["name"]),
                 text(&service["state"])
             );
+            if let Some(command) =
+                service.get("command").and_then(Value::as_array)
+            {
+                let words: Vec<&str> = command.iter().map(text).collect();
+                println!("  command {}", words.join(" "));
+            }
+            if let Some(log) = service.get("log").and_then(Value::as_str) {
+                println!("  log     {log}");
+            }
             if let Some(hint) = service.get("hint") {
-                println!("  {} (log: {})", text(hint), text(&service["log"]));
+                println!("  {}", text(hint));
             }
         }
         for note in result["notes"].as_array().into_iter().flatten() {
@@ -1406,9 +1546,56 @@ fn uses_target(command: &Top) -> bool {
         Top::Completions { .. }
         | Top::Install { .. }
         | Top::Uninstall
+        | Top::Service(_)
         | Top::Daemon { .. } => false,
         Top::Sensors(args) => sensors::uses_target(args),
         _ => true,
+    }
+}
+/// `vu1ctl service`: the OS service manager acting on the installed service.
+fn service(command: &ServiceCommand) -> Result<Value, RpcError> {
+    let host = vu1ctl::os::host();
+    let action = match command {
+        ServiceCommand::Status => return host.status(),
+        ServiceCommand::Edit { arguments } => {
+            service_arguments(arguments, host.service_name())?;
+            return host.set_arguments(arguments);
+        }
+        ServiceCommand::Start => ServiceAction::Start,
+        ServiceCommand::Stop => ServiceAction::Stop,
+        ServiceCommand::Restart => ServiceAction::Restart,
+        ServiceCommand::Enable => ServiceAction::Enable,
+        ServiceCommand::Disable => ServiceAction::Disable,
+    };
+    host.control(action)
+}
+/// Fails unless `arguments` make a vu1ctl command line, with `--service
+/// NAME` when the service manager needs it, before the service is touched.
+fn service_arguments(
+    arguments: &[String],
+    name: Option<&str>,
+) -> Result<(), RpcError> {
+    let cli = Cli::try_parse_from(
+        std::iter::once("vu1ctl").chain(arguments.iter().map(String::as_str)),
+    )
+    .map_err(|parse| {
+        let message = parse.to_string();
+        error(
+            "validation",
+            format!(
+                "not a vu1ctl command line: {}",
+                message.lines().next().unwrap_or_default()
+            ),
+        )
+    })?;
+    match name {
+        Some(name) if cli.service.as_deref() != Some(name) => Err(error(
+            "validation",
+            format!(
+                "the arguments must keep `--service {name}`: the service manager starts nothing else"
+            ),
+        )),
+        _ => Ok(()),
     }
 }
 /// Under a service manager stderr goes nowhere: failures also go to the log.
@@ -1584,7 +1771,7 @@ fn main() -> ExitCode {
 /// Runs the parsed command; `stop` is the installed stop when a service
 /// manager runs it, else commands that need one install it here.
 fn execute(
-    cli: Cli,
+    mut cli: Cli,
     stop: Option<Stop>,
 ) -> u8 {
     let json = cli.json;
@@ -1618,6 +1805,19 @@ fn execute(
             json,
         );
     }
+    // `auto_serial = true` in config.toml makes -a the default of commands
+    // given neither -t nor -a. Without a config directory there is no file.
+    if !cli.auto_serial
+        && cli.target.is_none()
+        && !cli.forget
+        && uses_target(&cli.command)
+        && let Ok(path) = vu1ctl::server::config::default_config_path()
+    {
+        match vu1ctl::server::config::Config::auto_serial_default(&path) {
+            Ok(auto) => cli.auto_serial = auto,
+            Err(error) => return fail(&error, json),
+        }
+    }
     // Pure output: no target resolution, signal handlers or hardware access.
     if let Top::Completions { shell } = cli.command {
         return match vu1ctl::completion::generate(shell, &mut io::stdout()) {
@@ -1641,6 +1841,7 @@ fn execute(
         Top::Uninstall => {
             return report(vu1ctl::os::host().uninstall(), json);
         }
+        Top::Service(command) => return report(service(command), json),
         _ => {}
     }
     let stop = match stop.map_or_else(Stop::install, Ok) {

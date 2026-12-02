@@ -21,7 +21,10 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::install::Options;
+use crate::install::{
+    Options,
+    ServiceAction,
+};
 use crate::sensors::binding::SensorValue;
 use crate::sensors::config::{
     Config,
@@ -174,18 +177,42 @@ pub trait ServiceHost: Sync {
     ) -> Result<u8, RpcError>;
 }
 
-/// Registering the daemon and `sensors run` with the service manager.
+/// Registering `sensors run` with the service manager, and running it there.
+///
+/// Every result reports the service as `{"services": [{name, state, …}]}`;
+/// `status`, `control` and `set_arguments` add `enabled` (starts with the
+/// system) and `command` (the program and its arguments).
 pub trait ServiceInstaller: Sync {
-    /// Windows: installs this executable, creates missing configuration
-    /// files and registers, configures and starts the SCM services `vu1`
-    /// and `vu1-sensors` under their virtual accounts; re-running updates
-    /// them. Linux and macOS: writes one systemd unit or LaunchDaemon that
-    /// runs `sensors run` directly on the hub, and its root-owned
-    /// `vu1.toml` when missing; the service manager is not touched.
+    /// Validates a kept `vu1.toml` first. Windows: installs this executable,
+    /// creates a missing `vu1.toml` and registers, configures and starts the
+    /// SCM service `vu1`, which runs `sensors run` directly on the hub under
+    /// its virtual account; re-running updates it and removes the
+    /// `vu1-sensors` service of earlier versions. Linux and macOS: writes one
+    /// systemd unit or LaunchDaemon that runs `sensors run` directly on the
+    /// hub, and its root-owned `vu1.toml` when missing; the service manager
+    /// is not touched. Either way re-running restores the default definition.
     fn install(
         &self,
         options: &Options,
     ) -> Result<Value, RpcError>;
-    /// Stops and removes both services; configuration, state and logs stay.
+    /// Stops and removes the service; configuration and logs stay.
     fn uninstall(&self) -> Result<Value, RpcError>;
+    /// The installed service: whether it runs, starts with the system, and
+    /// its command line.
+    fn status(&self) -> Result<Value, RpcError>;
+    /// Has the service manager carry out `action`, then reports `status`.
+    fn control(
+        &self,
+        action: ServiceAction,
+    ) -> Result<Value, RpcError>;
+    /// Replaces the arguments the service runs `vu1ctl` with, keeping the
+    /// rest of its definition; a running service keeps the old ones until it
+    /// restarts.
+    fn set_arguments(
+        &self,
+        arguments: &[String],
+    ) -> Result<Value, RpcError>;
+    /// The `--service NAME` the arguments must carry, when the service
+    /// manager needs the process to register under its name (Windows).
+    fn service_name(&self) -> Option<&'static str>;
 }

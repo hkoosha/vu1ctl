@@ -1519,3 +1519,208 @@ printf '%s\n' "${COMPREPLY[@]}"
         format!("{UID}\n111122223333444455556666\n")
     );
 }
+
+/// `vu1ctl --json ARGS` with `config_home` as `XDG_CONFIG_HOME`.
+fn configured(
+    config_home: &std::path::Path,
+    arguments: &[&str],
+) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_vu1ctl"))
+        .arg("--json")
+        .args(arguments)
+        .env("XDG_CONFIG_HOME", config_home)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn hub_compare_lists_both_sides_and_each_mismatch() {
+    const OFFLINE: &str = "0c0d0e0f1011121314151617";
+    let hub = Hub::new();
+    let temp = TempDir::new();
+    let path = temp.0.join("vu1.toml");
+    let compare = || {
+        configured(
+            &temp.0,
+            &[
+                "-t",
+                hub.path.to_str().unwrap(),
+                "--sensors-config",
+                path.to_str().unwrap(),
+                "hub",
+                "compare",
+            ],
+        )
+    };
+    let result = |output: std::process::Output| -> serde_json::Value {
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+
+    std::fs::write(
+        &path,
+        format!("version = 1\n[[dial]]\nuid = \"{OFFLINE}\"\n[[dial]]\nuid = \"{UID}\"\n"),
+    )
+    .unwrap();
+    let both = result(compare());
+    assert_eq!(
+        both["configured"],
+        serde_json::json!([
+            OFFLINE,
+            UID
+        ])
+    );
+    assert_eq!(both["found"].as_array().unwrap().len(), 1, "{both}");
+    assert_eq!(both["found"][0]["uid"], UID);
+    assert!(both["found"][0]["index"].is_u64(), "{both}");
+    assert_eq!(both["missing"], serde_json::json!([OFFLINE]));
+    assert_eq!(both["unconfigured"], serde_json::json!([]));
+    assert_eq!(both["config"], path.to_str().unwrap());
+
+    std::fs::write(
+        &path,
+        format!("version = 1\n[[dial]]\nuid = \"{OFFLINE}\"\n"),
+    )
+    .unwrap();
+    let neither = result(compare());
+    assert_eq!(neither["missing"], serde_json::json!([OFFLINE]));
+    assert_eq!(neither["unconfigured"], serde_json::json!([UID]));
+
+    std::fs::remove_file(&path).unwrap();
+    let missing = compare();
+    assert_eq!(missing.status.code(), Some(2), "{missing:?}");
+}
+
+#[test]
+fn config_auto_serial_is_the_default_of_commands_without_a_target() {
+    let hub = Hub::new();
+    let temp = TempDir::new();
+    std::fs::create_dir(temp.0.join("vu1")).unwrap();
+    let config = temp.0.join("vu1").join("config.toml");
+    let direct_only = "unavailable in direct serial mode";
+
+    // Off: the daemon at localhost:5340. A user file is always there, so the
+    // machine-wide one never decides.
+    std::fs::write(&config, "auto_serial = false\n").unwrap();
+    let daemon = configured(
+        &temp.0,
+        &[
+            "server",
+            "status",
+        ],
+    );
+    assert!(
+        !String::from_utf8_lossy(&daemon.stderr).contains(direct_only),
+        "{daemon:?}"
+    );
+
+    // Without serial_port: the CLI does not need what the daemon does. Daemon
+    // state is refused before any hub is looked for.
+    std::fs::write(&config, "auto_serial = true\n").unwrap();
+    let direct = configured(
+        &temp.0,
+        &[
+            "server",
+            "status",
+        ],
+    );
+    assert_eq!(direct.status.code(), Some(2), "{direct:?}");
+    assert!(
+        String::from_utf8_lossy(&direct.stderr).contains(direct_only),
+        "{direct:?}"
+    );
+    // -t still selects the target.
+    let listed = configured(
+        &temp.0,
+        &[
+            "-t",
+            hub.path.to_str().unwrap(),
+            "dial",
+            "list",
+        ],
+    );
+    assert!(listed.status.success(), "{listed:?}");
+    // Commands without a target never read it.
+    std::fs::write(&config, "auto_serial = \"yes\"\n").unwrap();
+    assert!(
+        configured(
+            &temp.0,
+            &[
+                "completions",
+                "bash"
+            ]
+        )
+        .status
+        .success()
+    );
+    let malformed = configured(
+        &temp.0,
+        &[
+            "server",
+            "status",
+        ],
+    );
+    assert_eq!(malformed.status.code(), Some(2), "{malformed:?}");
+    assert!(
+        String::from_utf8_lossy(&malformed.stderr).contains("auto_serial"),
+        "{malformed:?}"
+    );
+}
+
+#[test]
+fn service_edit_checks_the_command_line_before_touching_the_service() {
+    let temp = TempDir::new();
+    for arguments in [
+        &[
+            "service",
+            "edit",
+            "--",
+            "--bogus",
+        ][..],
+        &[
+            "service",
+            "edit",
+            "--",
+            "sensors",
+            "run",
+            "--nope",
+        ],
+        &[
+            "service",
+            "edit",
+            "--",
+        ],
+    ] {
+        let output = configured(&temp.0, arguments);
+        assert_eq!(output.status.code(), Some(2), "{arguments:?}: {output:?}");
+    }
+    let rejected = configured(
+        &temp.0,
+        &[
+            "service",
+            "edit",
+            "--",
+            "--bogus",
+        ],
+    );
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr)
+            .contains("not a vu1ctl command line"),
+        "{rejected:?}"
+    );
+    let targeted = configured(
+        &temp.0,
+        &[
+            "-t",
+            "localhost",
+            "service",
+            "status",
+        ],
+    );
+    assert_eq!(targeted.status.code(), Some(2), "{targeted:?}");
+}

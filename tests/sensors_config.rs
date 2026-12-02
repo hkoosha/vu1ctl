@@ -1294,3 +1294,15 @@ fn critical_ranges_reject_malformed_nonfinite_and_reversed_bounds() {
         assert!(Config::parse(&text).is_err(), "{ranges}");
     }
 }
+
+/// `install` keeps an existing vu1.toml, so a copy of the example must start
+/// the service on every OS: no other OS's source or keys.
+#[test]
+fn example_loads_on_this_os() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("examples")
+        .join("vu1.toml");
+    let config = Config::load(&path).unwrap();
+    assert_eq!(config.source, SourceKind::host_default());
+    vu1ctl::install::check_sensors_config(&path).unwrap();
+}

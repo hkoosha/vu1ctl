@@ -1,5 +1,7 @@
-# vu1ctl sensors configuration: vu1.toml in the vu1 config directory by
-# default ($XDG_CONFIG_HOME/vu1 on Linux and macOS, %APPDATA%\vu1 on Windows).
+# vu1ctl sensors configuration: vu1.toml in the user's vu1 config directory
+# ($XDG_CONFIG_HOME/vu1 on Linux and macOS, %APPDATA%\vu1 on Windows) when it
+# exists there, else in the machine one (/etc/vu1, /Library/Application
+# Support/vu1, %ProgramData%\vu1), where `vu1ctl install` puts it.
 # `vu1ctl sensors bind|unbind|preset|backlight|face|layout|auto-range` and `vu1ctl -p`/`--forget`
 # rewrite this file without comments, keeping the version they replace as vu1.toml.bak.
 version = 1
@@ -16,11 +18,11 @@ interval_ms = 500
 # Windows:
 #   "lhm":     LibreHardwareMonitor's web server JSON at lhm_url.
 # Selecting another OS's source, or setting a key below on an OS that does not
-# accept it, is a configuration error.
-source = "sensors"
-sensors_command = "sensors"   # Linux only; program name on PATH or an absolute path
+# accept it, is a configuration error, so they are left at this OS's defaults.
+# source = "sensors"
+# sensors_command = "sensors"   # Linux only; program name on PATH or an absolute path
 sensors_timeout_ms = 2000     # kill `sensors` and input commands after this long (at most interval_ms), 100..=60000
-sysfs_root = "/sys"           # Linux only; hwmon source only
+# sysfs_root = "/sys"           # Linux only; hwmon source only
 # lhm_url = "http://127.0.0.1:8085/data.json"  # Windows only; keep on loopback
 
 # Optional: what dials use unless they set their own. default_value (0..=100) is

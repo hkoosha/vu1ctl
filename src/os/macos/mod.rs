@@ -22,7 +22,10 @@ use super::{
     ServiceInstaller,
     Spawned,
 };
-use crate::install::Options;
+use crate::install::{
+    Options,
+    ServiceAction,
+};
 use crate::sensors::config::{
     Config,
     SourceKey,
@@ -111,5 +114,23 @@ impl ServiceInstaller for Host {
     }
     fn uninstall(&self) -> Result<Value, RpcError> {
         install::uninstall()
+    }
+    fn status(&self) -> Result<Value, RpcError> {
+        install::status()
+    }
+    fn control(
+        &self,
+        action: ServiceAction,
+    ) -> Result<Value, RpcError> {
+        install::control(action)
+    }
+    fn set_arguments(
+        &self,
+        arguments: &[String],
+    ) -> Result<Value, RpcError> {
+        install::set_arguments(arguments)
+    }
+    fn service_name(&self) -> Option<&'static str> {
+        None
     }
 }

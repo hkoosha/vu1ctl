@@ -264,9 +264,10 @@ impl Default for Config {
     }
 }
 
-/// `vu1.toml` in the `vu1` configuration directory.
+/// `vu1.toml` in the user's `vu1` configuration directory when it exists
+/// there, else in the machine-wide one.
 pub fn default_path() -> Result<PathBuf, RpcError> {
-    Ok(crate::server::config::default_config_dir()?.join("vu1.toml"))
+    crate::server::config::default_file("vu1.toml")
 }
 
 impl Config {

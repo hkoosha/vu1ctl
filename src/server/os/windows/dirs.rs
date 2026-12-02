@@ -11,6 +11,7 @@ use std::{
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::UI::Shell::{
     FOLDERID_LocalAppData,
+    FOLDERID_ProgramData,
     FOLDERID_RoamingAppData,
     KF_FLAG_DEFAULT,
     SHGetKnownFolderPath,
@@ -66,6 +67,11 @@ impl UserDirs for Host {
     fn config_dir(&self) -> Result<PathBuf, String> {
         Ok(known_folder(&FOLDERID_RoamingAppData, "roaming AppData")?
             .join("vu1"))
+    }
+    /// `FOLDERID_ProgramData\vu1` (`%ProgramData%\vu1`), where a machine
+    /// `install` puts them.
+    fn machine_config_dir(&self) -> Result<PathBuf, String> {
+        Ok(known_folder(&FOLDERID_ProgramData, "ProgramData")?.join("vu1"))
     }
     /// `FOLDERID_LocalAppData\vu1\state` (`%LOCALAPPDATA%\vu1\state`).
     fn state_dir(&self) -> Result<PathBuf, String> {

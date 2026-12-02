@@ -135,11 +135,18 @@ User defaults follow `XDG_CONFIG_HOME` and `XDG_STATE_HOME`, falling back to
 `~/.config/vu1` and `~/.local/state/vu1`, on Linux and macOS; Windows resolves
 the known folders, so redirected profiles work:
 
-| | Config dir (`config.toml`, `vu1.toml`) | State dir |
-| --- | --- | --- |
-| Linux | `$XDG_CONFIG_HOME/vu1`, else `~/.config/vu1` | `$XDG_STATE_HOME/vu1`, else `~/.local/state/vu1` |
-| macOS | same as Linux | same as Linux |
-| Windows | `%APPDATA%\vu1` | `%LOCALAPPDATA%\vu1\state` |
+| | User config dir | Machine config dir | State dir |
+| --- | --- | --- | --- |
+| Linux | `$XDG_CONFIG_HOME/vu1`, else `~/.config/vu1` | `/etc/vu1` | `$XDG_STATE_HOME/vu1`, else `~/.local/state/vu1` |
+| macOS | same as Linux | `/Library/Application Support/vu1` | same as Linux |
+| Windows | `%APPDATA%\vu1` | `%ProgramData%\vu1` | `%LOCALAPPDATA%\vu1\state` |
+
+`config.toml` and `vu1.toml` are each looked up on their own: from the user
+config dir when the file exists there, else from the machine config dir, where
+`install` puts them. So without `~/.config/vu1/vu1.toml`, `dial list`,
+`hub compare`, `sensors …` and `-p` use `/etc/vu1/vu1.toml`, and writing it then
+needs root; create the user file (or pass `--config`/`--sensors-config`) to keep
+your own. `--config` and `--sensors-config` skip the lookup.
 
 State never depends on the working directory. Each validated UID owns a
 `dials/<uid>.toml` metadata file and image repository entry. Metadata/image
@@ -169,7 +176,7 @@ stop through the SCM, see below).
 
 | `--target` / `-t` | Mode |
 | --- | --- |
-| Omitted | TCP RPC at `localhost:5340` only |
+| Omitted | TCP RPC at `localhost:5340` only; as `-a` when `config.toml` sets `auto_serial = true` |
 | `localhost:5340`, host/IP with optional port | TCP RPC; default port 5340 |
 | `[::1]:5340` or bracketed IPv6 without port | TCP RPC |
 | `http://localhost:5340` | HTTP commands and upgraded numeric streams |
@@ -182,18 +189,27 @@ stop through the SCM, see below).
 
 Regular files, directories, non-TTY devices, missing path-shaped targets,
 malformed addresses and invalid ports are usage errors. A failed connection
-never falls back to a different transport. Omitting the target never scans USB.
-Direct access fails port-busy while the daemon owns that port.
+never falls back to a different transport. Omitting the target never scans USB,
+unless `config.toml` asks for it (below). Direct access fails port-busy while
+the daemon owns that port.
 
 `-a` / `--auto-serial` replaces `--target` with explicit discovery: it
 enumerates serial ports, selects the single attached VU1 hub (USB 0403:6015) and
 uses direct mode, e.g. `vu1ctl -a dial list`. No hub or several hubs is an
 error; select one with `-t PATH` instead. It cannot be combined with `-t`.
 
+`auto_serial = true` in `config.toml` (user, else machine config dir) makes `-a`
+the default of every command given neither `-t` nor `-a`, for setups without a
+daemon. `-t` still selects any target. The CLI checks the file's keys and values
+but not what the daemon needs, so the file needs no `serial_port`; the daemon
+ignores the key. Without the file or the key, commands go to `localhost:5340` as
+before.
+
 ## Commands and delivery
 
 ```sh
 vu1ctl hub scan        # rescan addressed dials and list them
+vu1ctl hub compare     # rescan, compare with the [[dial]] entries of vu1.toml
 vu1ctl hub provision   # address waiting dials, in rounds until none are added
 vu1ctl hub reset
 vu1ctl dial name UID 'CPU Load'
@@ -394,17 +410,18 @@ Through a daemon all of these are ignored: the daemon provisions at its startup.
 Ctrl+C stops a provisioning as soon as the hub answers the command it is
 running; no further rounds are sent, and no transaction is cut short.
 
-The configuration lives in `$XDG_CONFIG_HOME/vu1/vu1.toml` or `--config PATH`;
-`examples/vu1.toml` documents every key. `init`, `bind`, `unbind`, `preset`,
-`backlight`, `face`, `layout`, `auto-range`, `poll-interval` and `-p`/`--forget`
-rewrite the file without its comments. Each rewrite first copies the file it
-replaces to `vu1.toml.bak` (mode 0600, replacing an older backup); a rewrite
-that would change nothing writes neither file, and a new file gets no backup. A
-running `sensors run` watches the file and applies every change within a tick:
-each dial gets only what now differs from what it last received (a new face only
-when its template, text, layout or range changes), automatic ranges carry on for
-dials whose input, range and auto-range settings are unchanged, and an invalid
-edit keeps the previous version active.
+The configuration lives in `vu1.toml` in the user config dir, else the machine
+one (see [Run](#run)), or `--config PATH`; `examples/vu1.toml` documents every
+key. `init`, `bind`, `unbind`, `preset`, `backlight`, `face`, `layout`,
+`auto-range`, `poll-interval` and `-p`/`--forget` rewrite the file without its
+comments. Each rewrite first copies the file it replaces to `vu1.toml.bak` (mode
+0600, replacing an older backup); a rewrite that would change nothing writes
+neither file, and a new file gets no backup. A running `sensors run` watches the
+file and applies every change within a tick: each dial gets only what now
+differs from what it last received (a new face only when its template, text,
+layout or range changes), automatic ranges carry on for dials whose input, range
+and auto-range settings are unchanged, and an invalid edit keeps the previous
+version active.
 
 **Defaults.** `default_backlight = { red, green, blue }` colours every dial
 whose entry has no `backlight` key, preset dials included, and `default_value`
@@ -456,9 +473,16 @@ new ones, so the first `init` writes the dials it sets up in bus order. To match
 the order to where the dials stand, find each dial with
 `vu1ctl dial identify UID red`, then move its `[[dial]]` block. `sensors show`
 lists the entries in file order. `vu1ctl dial list` reads
-`--sensors-config PATH` (default: `vu1.toml` in the config directory), lists the
+`--sensors-config PATH` (default: `vu1.toml` as [Run](#run) finds it), lists the
 dials with an entry in file order, each with its place there as `order`, and
 puts the others last, by bus index.
+
+`vu1ctl hub compare` finds UIDs that do not match: it rescans the bus like
+`hub scan` and lists the UIDs configured in the same `vu1.toml` (file order),
+the dials found (bus index), the configured UIDs not on the bus, and the dials
+on the bus without an entry. A missing `vu1.toml` is an error. Without a user
+`vu1.toml` it compares with `/etc/vu1/vu1.toml`, the file of the service
+installed on Linux.
 
 Preset faces are blank with drawn title and unit text. `--icons` on `init` or
 `preset` uses the stock face with its icon instead, for the presets that have
@@ -704,16 +728,20 @@ last scene; a following `sensors run` resends everything it owns.
 ```sh
 vu1ctl install                                  # the single attached hub
 vu1ctl install --serial-port /dev/serial/by-id/usb-FTDI_…   # name the hub
+vu1ctl service enable                           # start at boot
+vu1ctl service start
 vu1ctl uninstall
 ```
 
 `install` writes one service definition, built from text inside the executable,
-and a `vu1.toml` when there is none, then prints what it wrote. The service runs
-`vu1ctl sensors --config … run` directly on the hub's serial port: no daemon,
-and the service manager restarts it 5 s after a failed run. `install` does not
-copy the executable, and it never runs `systemctl` or `launchctl`: putting
-`vu1ctl` where the service manager looks, reloading, enabling and starting are
-yours.
+and a `vu1.toml` when there is none, then prints what it wrote. A `vu1.toml` it
+keeps must load on this OS (no other OS's `source`, for one), or `install` fails
+before writing anything. The service runs `vu1ctl sensors --config … run`
+directly on the hub's serial port: no daemon, and the service manager restarts
+it 5 s after a failed run. `install` does not copy the executable and never runs
+`systemctl` or `launchctl`: putting `vu1ctl` where the service manager looks is
+yours, and [`vu1ctl service`](#managing-the-installed-service) starts and
+enables it.
 
 | | Linux (systemd) | macOS (launchd) |
 | --- | --- | --- |
@@ -726,12 +754,7 @@ yours.
 ```sh
 # Linux
 install -m755 vu1ctl /usr/local/bin/vu1ctl
-systemctl daemon-reload
-systemctl enable --now vu1.service
 journalctl -u vu1 -f
-# macOS
-launchctl enable system/com.vu1
-launchctl bootstrap system /Library/LaunchDaemons/com.vu1.plist
 ```
 
 Without `--serial-port` the service passes `--auto-serial` and finds the single
@@ -755,7 +778,43 @@ starts (an empty `CapabilityBoundingSet=`, `NoNewPrivileges=`), with a read-only
 system, no home directories, a private `/tmp` and protected kernel tunables,
 modules, logs and control groups. It keeps device access (without
 `ProtectClock=`, which would close it) for commands such as `nvidia-smi`.
-`uninstall` deletes only the definition; stop and disable the service first.
+`uninstall` deletes only the definition; `vu1ctl service stop` and
+`vu1ctl service disable` first.
+
+### Managing the installed service
+
+`vu1ctl service` drives the service manager on the service `install` set up.
+Changing the service needs root, or on Windows a terminal opened with "Run as
+administrator"; `status` does not. Each command prints the service's state,
+whether it starts with the system and its command line (`--json`: `services`
+with `state`, `enabled` and `command`).
+
+| `vu1ctl service …` | Linux (systemd) | macOS (launchd) | Windows (SCM) |
+| --- | --- | --- | --- |
+| `status` | `systemctl show` | `launchctl print`, `print-disabled` | queries `vu1` |
+| `start` | `systemctl start` | `launchctl bootstrap` (`kickstart` when loaded) | starts and reports an early stop |
+| `stop` | `systemctl stop` | `launchctl bootout` | stops |
+| `restart` | `systemctl restart` | `bootout`, then `bootstrap` | stop, then start |
+| `enable` | `systemctl enable` | `launchctl enable` | automatic (delayed) start |
+| `disable` | `systemctl disable` | `launchctl disable` | manual start |
+| `edit -- ARGS…` | rewrites `ExecStart=`, `daemon-reload` | rewrites the plist | changes the command line |
+
+On Linux `start`, `restart` and `enable` first run `systemctl daemon-reload`
+when the unit changed on disk, so they also apply a fresh `install`.
+
+`service edit -- ARGS…` replaces every argument after `vu1ctl` and keeps the
+rest of the definition:
+
+```sh
+vu1ctl service edit -- --target /dev/ttyUSB0 \
+    sensors --config /etc/vu1/vu1.toml run
+```
+
+The arguments must parse as a vu1ctl command line, and on Windows keep
+`--service vu1`, which the SCM needs; anything else is refused before the
+service is touched. A running service keeps its old arguments until
+`service restart`. Running `vu1ctl install` again resets the definition to the
+default, keeping `vu1.toml`.
 
 ### Per-user services
 
@@ -797,52 +856,50 @@ From a terminal opened with "Run as administrator":
 
 ```powershell
 .\vu1ctl-windows-x86_64.exe install   # or: vu1ctl install
-Get-Service vu1, vu1-sensors
+vu1ctl service status
 Get-Content -Wait "$env:LOCALAPPDATA\vu1\logs\vu1.log"
-Restart-Service vu1                    # after editing config.toml
-vu1ctl uninstall                       # stop and delete both services
+vu1ctl uninstall                       # stop and delete the service
 ```
 
 `install` does everything at once and can be re-run to update an installation
-(it stops the services, replaces the executable and reapplies the settings):
+(it stops the service, replaces the executable and reapplies the settings):
 
 - copies the running executable to `$env:ProgramFiles\vu1\vu1ctl.exe` and adds
   that directory to the machine `Path` (open a new terminal to use it);
-- creates `config.toml` when it is missing, naming the serial port of the single
-  attached hub (`--serial-port COM3` names one instead; with neither, `install`
-  fails before changing anything), and an empty `vu1.toml`;
-- registers and starts the SCM services `vu1` (`vu1ctl daemon`) and
-  `vu1-sensors` (`vu1ctl sensors run`), and reports a service that stops right
+- creates an empty `vu1.toml` when it is missing; one it keeps must load on
+  Windows, or `install` fails before changing anything;
+- registers and starts the SCM service `vu1`, which runs
+  `vu1ctl sensors --config … run` directly on the hub's serial port, no daemon:
+  `--auto-serial` finds the single attached hub at every start,
+  `--serial-port COM3` names one instead; it reports a service that stops right
   after starting, with its log.
+
+Earlier versions installed a daemon as `vu1` and `sensors run` as `vu1-sensors`,
+its client. `install` turns them into the one direct service and deletes
+`vu1-sensors`; their `config.toml` and state directory are no longer used, and
+stay. `uninstall` removes both names.
 
 Windows has no per-user services for third-party programs, so both scopes are
 SCM services. `--scope user` (default) keeps the installing user's
-`%APPDATA%\vu1\{config.toml,vu1.toml}`, `%LOCALAPPDATA%\vu1\state` and logs in
-`%LOCALAPPDATA%\vu1\logs`, so CLI defaults and `-p` act on the files the
-services read; elevate as the user whose files these are. `--scope machine` uses
-`%ProgramData%\vu1\{config.toml,vu1.toml,state,logs}`. `uninstall` keeps
-configuration, state and logs, and removes the installed executable unless it is
-the one running.
+`%APPDATA%\vu1\vu1.toml` and logs in `%LOCALAPPDATA%\vu1\logs`, so CLI defaults
+and `-p` act on the file the service reads; elevate as the user whose files
+these are. `--scope machine` uses `%ProgramData%\vu1\{vu1.toml,logs}`.
+`uninstall` keeps configuration and logs, and removes the installed executable
+unless it is the one running.
 
-Each service runs as its virtual account (`NT SERVICE\vu1`,
-`NT SERVICE\vu1-sensors`) with only `SeChangeNotifyPrivilege`, Full control on
-its state directory, Modify on its log directory and Read on its config file
-(and on files later written in its place). After the first start of `vu1`, the
-daemon makes the state directory private: only `NT SERVICE\vu1`, SYSTEM and
-Administrators can access it, so an interactive `vu1ctl daemon` with that state
-directory needs an elevated shell. Both start delayed-automatically; a failed
-run restarts after 5 s, a clean stop does not. `vu1` accepts preshutdown with a
-timeout of `shutdown_timeout_ms` + 5 s (read from the config by `install`;
-re-run it after changing that value), so the zero/off writes finish at reboot.
-There is no SCM dependency between the two: SCM dependencies are hard (stopping
-`vu1` would stop `vu1-sensors`), and `sensors run` retries the daemon.
-`vu1-sensors` runs `--command` inputs as `NT SERVICE\vu1-sensors`, without the
-user's profile or `PATH` additions: use absolute paths. Its default source is
-LibreHardwareMonitor: run it with its remote web server enabled on port 8085
-(its loopback server works from a service, as does `nvidia-smi`). Scheduled
-tasks at logon were rejected: "End task" kills without a stop event (no zero/off
-writes), a console task opens a window, and the minimum restart interval is 1
-minute.
+The service runs as its virtual account `NT SERVICE\vu1` with only
+`SeChangeNotifyPrivilege`, Modify on its log directory and Read on its
+`vu1.toml` (and on files later written in its place). It starts
+delayed-automatically (`vu1ctl service disable` makes it manual); a failed run
+restarts after 5 s, a clean stop does not. It holds the hub's port while it
+runs, so other commands that reach the hub fail port-busy: `vu1ctl service stop`
+first, `vu1ctl service start` after. It runs `--command` inputs as
+`NT SERVICE\vu1`, without the user's profile or `PATH` additions: use absolute
+paths. Its source is LibreHardwareMonitor: run it with its remote web server
+enabled on port 8085 (its loopback server works from a service, as does
+`nvidia-smi`). Scheduled tasks at logon were rejected: "End task" kills without
+a stop event, a console task opens a window, and the minimum restart interval is
+1 minute.
 
 ### Hardware permissions on macOS and Windows
 

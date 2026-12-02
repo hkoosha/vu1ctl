@@ -3,6 +3,7 @@
     reason = "typekin's duration serde modules check their domain bounds by hand"
 )]
 
+use std::io;
 use std::net::SocketAddr;
 use std::path::{
     Path,
@@ -142,6 +143,10 @@ pub struct Config {
     pub startup_timeout: Duration,
     #[serde(rename = "shutdown_timeout_ms", with = "config_millis_serde")]
     pub shutdown_timeout: Duration,
+    /// CLI only: commands given neither `--target` nor `--auto-serial` use
+    /// the single attached hub directly, as with `--auto-serial`. The daemon
+    /// ignores it.
+    pub auto_serial: bool,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -176,6 +181,7 @@ impl Default for Config {
             startup_provision: true,
             startup_timeout: Duration::from_secs(120),
             shutdown_timeout: Duration::from_secs(15),
+            auto_serial: false,
         }
     }
 }
@@ -188,6 +194,21 @@ fn invalid(message: impl Into<String>) -> RpcError {
 }
 impl Config {
     pub fn load(path: &Path) -> Result<Self, RpcError> {
+        let config = Self::parse_file(path)?;
+        config.validate()?;
+        Ok(config)
+    }
+    /// Whether CLI commands given no target default to `--auto-serial`: the
+    /// `auto_serial` of the file at `path`, false when there is none. Only
+    /// the file's syntax and values are checked, not what the daemon needs
+    /// (`serial_port`): a CLI without a daemon has none.
+    pub fn auto_serial_default(path: &Path) -> Result<bool, RpcError> {
+        match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            _ => Ok(Self::parse_file(path)?.auto_serial),
+        }
+    }
+    fn parse_file(path: &Path) -> Result<Self, RpcError> {
         if !path.is_absolute() {
             return Err(invalid("config path must be absolute"));
         }
@@ -195,10 +216,8 @@ impl Config {
             .map_err(|error| invalid(error.message))?;
         let source = std::str::from_utf8(&bytes)
             .map_err(|e| invalid(format!("{}: {e}", path.display())))?;
-        let config: Self = toml::from_str(source)
-            .map_err(|e| invalid(format!("{}: {e}", path.display())))?;
-        config.validate()?;
-        Ok(config)
+        toml::from_str(source)
+            .map_err(|e| invalid(format!("{}: {e}", path.display())))
     }
     /// The configured serial device, as this OS names serial ports (an
     /// absolute device path on Unix, `COMn` on Windows).
@@ -317,9 +336,51 @@ impl Config {
 pub fn default_config_dir() -> Result<PathBuf, RpcError> {
     os::host().config_dir().map_err(invalid)
 }
+/// Configuration file `name`: in the user's configuration directory when it
+/// exists there, else in the machine-wide one (`/etc/vu1` on Linux). Each
+/// file is resolved on its own.
+pub fn default_file(name: &str) -> Result<PathBuf, RpcError> {
+    let host = os::host();
+    let machine = host.machine_config_dir().map_err(invalid)?;
+    Ok(user_or_machine(host.config_dir().ok(), machine, name))
+}
+/// `user/name` when that exists (even as a dangling symlink, which then
+/// fails to read), else `machine/name`.
+fn user_or_machine(
+    user: Option<PathBuf>,
+    machine: PathBuf,
+    name: &str,
+) -> PathBuf {
+    user.map(|dir| dir.join(name))
+        .filter(|path| std::fs::symlink_metadata(path).is_ok())
+        .unwrap_or_else(|| machine.join(name))
+}
 pub fn default_config_path() -> Result<PathBuf, RpcError> {
-    Ok(default_config_dir()?.join("config.toml"))
+    default_file("config.toml")
 }
 pub fn default_state_dir() -> Result<PathBuf, RpcError> {
     os::host().state_dir().map_err(invalid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::user_or_machine;
+
+    #[test]
+    fn each_file_comes_from_the_user_directory_only_when_it_exists_there() {
+        let root = std::env::temp_dir()
+            .join(format!("vu1-config-dirs-{}", std::process::id()));
+        let (user, machine) = (root.join("user"), root.join("machine"));
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::write(user.join("vu1.toml"), "").unwrap();
+        let resolve =
+            |name| user_or_machine(Some(user.clone()), machine.clone(), name);
+        assert_eq!(resolve("vu1.toml"), user.join("vu1.toml"));
+        assert_eq!(resolve("config.toml"), machine.join("config.toml"));
+        assert_eq!(
+            user_or_machine(None, machine.clone(), "vu1.toml"),
+            machine.join("vu1.toml")
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

@@ -1,13 +1,14 @@
-//! `vu1ctl install`/`uninstall` on Linux: the systemd unit `vu1.service`,
-//! which runs `vu1ctl sensors run` directly on the hub's serial port (no
-//! daemon) with its configuration from `/etc/vu1/vu1.toml`.
+//! `vu1ctl install`/`uninstall`/`service` on Linux: the systemd unit
+//! `vu1.service`, which runs `vu1ctl sensors run` directly on the hub's
+//! serial port (no daemon) with its configuration from `/etc/vu1/vu1.toml`.
 //!
-//! Only files are written; systemd is not touched. The unit names `vu1ctl`
-//! without a directory, so systemd finds it on its executable search path at
-//! start. It runs as a transient account (`DynamicUser=`) that joins only
-//! the serial port's group, without any capability, for itself or anything
-//! it starts, in a sandbox. Only root can change the configuration: whoever
-//! can could have the service execute commands.
+//! `install` only writes files; `service` runs `systemctl`. The unit names
+//! `vu1ctl` without a directory, so systemd finds it on its executable search
+//! path at start. It runs as a transient account (`DynamicUser=`) that joins
+//! only the serial port's group, without any capability, for itself or
+//! anything it starts, in a sandbox. Only root can change the configuration:
+//! whoever can could have the service execute commands.
+use std::collections::BTreeMap;
 use std::ffi::CStr;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -19,15 +20,21 @@ use serde_json::{
 };
 
 use crate::install;
-use crate::install::Options;
+use crate::install::{
+    Options,
+    ServiceAction,
+};
 use crate::os::unix::install::{
     PROGRAM,
     directory,
     ensure_file,
     hub_args,
     put,
+    query,
     remove,
+    require_installed,
     require_machine_scope,
+    run,
     storage,
 };
 use crate::server::rpc::RpcError;
@@ -36,14 +43,16 @@ use crate::server::target::Target;
 const CONFIG_DIR: &str = "/etc/vu1";
 const SENSORS_CONFIG: &str = "/etc/vu1/vu1.toml";
 const UNIT: &str = "/etc/systemd/system/vu1.service";
+const SERVICE: &str = "vu1.service";
 
 /// `word` as one `ExecStart=` argument: `%` and `$` escaped from expansion,
-/// quoted when it holds anything but plain path characters.
+/// quoted when it is empty or holds anything but plain path characters.
 fn exec_word(word: &str) -> String {
     let escaped = word.replace('%', "%%").replace('$', "$$");
-    if escaped
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b"/_.:+,=@%$-".contains(&b))
+    if !escaped.is_empty()
+        && escaped
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/_.:+,=@%$-".contains(&b))
     {
         escaped
     }
@@ -134,6 +143,7 @@ pub(super) fn install(options: &Options) -> Result<Value, RpcError> {
     require_machine_scope(options)?;
     // Everything that can fail without side effects comes first.
     let hub_args = hub_args(options)?;
+    install::check_sensors_config(Path::new(SENSORS_CONFIG))?;
     let device = match &options.serial_port {
         Some(port) => port.clone(),
         None => match Target::auto_serial() {
@@ -151,17 +161,12 @@ pub(super) fn install(options: &Options) -> Result<Value, RpcError> {
         },
     };
     let serial_group = device_group(&device)?;
-    let command = std::iter::once(PROGRAM)
-        .chain(hub_args.iter().map(String::as_str))
-        .chain([
-            "sensors",
-            "--config",
-            SENSORS_CONFIG,
-            "run",
-        ])
-        .map(exec_word)
-        .collect::<Vec<_>>()
-        .join(" ");
+    let command = exec_line(hub_args.iter().map(String::as_str).chain([
+        "sensors",
+        "--config",
+        SENSORS_CONFIG,
+        "run",
+    ]));
 
     directory(Path::new(CONFIG_DIR), 0o755)?;
     let created: Vec<_> =
@@ -178,7 +183,7 @@ pub(super) fn install(options: &Options) -> Result<Value, RpcError> {
         "notes": [
             format!("Installed {UNIT}: it runs `{command}` directly on the hub (no daemon) as a transient account in group {serial_group}, and expects `{PROGRAM}` on systemd's executable search path (e.g. /usr/local/bin) when it starts."),
             format!("Its configuration is {SENSORS_CONFIG}, which only root can change; `vu1ctl sensors --config {SENSORS_CONFIG} preset` (or `bind`) edits it and the running service picks that up."),
-            "Run `systemctl daemon-reload` before the unit can be used; enabling and starting it are up to you (`systemctl enable --now vu1.service`).".to_owned(),
+            "Start it with `vu1ctl service start` and have it start at boot with `vu1ctl service enable`, as root.".to_owned(),
         ],
     }))
 }
@@ -191,8 +196,194 @@ pub(super) fn uninstall() -> Result<Value, RpcError> {
             "state": if removed { format!("removed {UNIT}") } else { "not installed".to_owned() },
         }],
         "notes": [
-            "Run `systemctl daemon-reload`; a vu1.service still running keeps running until stopped (`systemctl disable --now vu1.service` before uninstalling avoids that).",
+            "A running vu1.service keeps running until stopped: `vu1ctl service stop` and `vu1ctl service disable` before uninstalling avoid that. Run `systemctl daemon-reload` afterwards.",
             format!("{CONFIG_DIR} was kept."),
         ],
     }))
+}
+
+/// `ExecStart=` of `PROGRAM arguments`.
+fn exec_line<'a>(arguments: impl IntoIterator<Item = &'a str>) -> String {
+    std::iter::once(PROGRAM)
+        .chain(arguments)
+        .map(exec_word)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The words of an `ExecStart=` command line, undoing `exec_word`: double or
+/// single quotes group, a backslash escapes the next character, `%%` and `$$`
+/// stand for `%` and `$`. `None` for an unterminated quote or escape.
+fn exec_words(line: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut chars = line.chars().peekable();
+    loop {
+        while chars.next_if(|c| c.is_whitespace()).is_some() {}
+        if chars.peek().is_none() {
+            return Some(words);
+        }
+        let mut word = String::new();
+        let mut quote = None;
+        while let Some(c) = chars.next() {
+            match (quote, c) {
+                (None, c) if c.is_whitespace() => break,
+                (None, '"' | '\'') => quote = Some(c),
+                (Some(open), c) if c == open => quote = None,
+                (_, '\\') => word.push(chars.next()?),
+                (_, '%' | '$') => {
+                    chars.next_if_eq(&c);
+                    word.push(c);
+                }
+                (_, c) => word.push(c),
+            }
+        }
+        if quote.is_some() {
+            return None;
+        }
+        words.push(word);
+    }
+}
+
+fn read_unit() -> Result<String, RpcError> {
+    require_installed(Path::new(UNIT))?;
+    fs::read_to_string(UNIT).map_err(|e| storage(Path::new(UNIT), e))
+}
+
+/// The words of the unit's first `ExecStart=`.
+fn exec_start(unit: &str) -> Result<Vec<String>, RpcError> {
+    let line = unit
+        .lines()
+        .find_map(|line| line.strip_prefix("ExecStart="))
+        .ok_or_else(|| {
+            RpcError::new("service", format!("{UNIT} has no ExecStart="))
+        })?;
+    exec_words(line).ok_or_else(|| {
+        RpcError::new(
+            "service",
+            format!("{UNIT}: ExecStart= ends inside a quote or escape"),
+        )
+    })
+}
+
+/// What `systemctl show` says about the unit.
+fn properties() -> Result<BTreeMap<String, String>, RpcError> {
+    Ok(query(
+        "systemctl",
+        &[
+            "show",
+            SERVICE,
+            "--property=ActiveState,SubState,UnitFileState,NeedDaemonReload",
+        ],
+    )?
+    .lines()
+    .filter_map(|line| line.split_once('='))
+    .map(|(key, value)| (key.to_owned(), value.to_owned()))
+    .collect())
+}
+
+pub(super) fn status() -> Result<Value, RpcError> {
+    let command = exec_start(&read_unit()?)?;
+    let properties = properties()?;
+    let property =
+        |key: &str| properties.get(key).map_or("unknown", String::as_str);
+    Ok(json!({
+        "services": [{
+            "name": "vu1",
+            "state": format!("{} ({})", property("ActiveState"), property("SubState")),
+            "enabled": property("UnitFileState") == "enabled",
+            "command": command,
+            "definition": UNIT,
+        }],
+    }))
+}
+
+pub(super) fn control(action: ServiceAction) -> Result<Value, RpcError> {
+    require_installed(Path::new(UNIT))?;
+    // A unit written since systemd last read it applies once it reloads.
+    if properties()?
+        .get("NeedDaemonReload")
+        .is_some_and(|value| value == "yes")
+    {
+        run("systemctl", &["daemon-reload"])?;
+    }
+    let verb = match action {
+        ServiceAction::Start => "start",
+        ServiceAction::Stop => "stop",
+        ServiceAction::Restart => "restart",
+        ServiceAction::Enable => "enable",
+        ServiceAction::Disable => "disable",
+    };
+    run(
+        "systemctl",
+        &[
+            verb,
+            SERVICE,
+        ],
+    )?;
+    status()
+}
+
+pub(super) fn set_arguments(arguments: &[String]) -> Result<Value, RpcError> {
+    let unit = read_unit()?;
+    let line = format!(
+        "ExecStart={}",
+        exec_line(arguments.iter().map(String::as_str))
+    );
+    let mut replaced = false;
+    let mut text = String::with_capacity(unit.len() + line.len());
+    for current in unit.lines() {
+        if !replaced && current.starts_with("ExecStart=") {
+            replaced = true;
+            text.push_str(&line);
+        }
+        else {
+            text.push_str(current);
+        }
+        text.push('\n');
+    }
+    if !replaced {
+        return Err(RpcError::new(
+            "service",
+            format!("{UNIT} has no ExecStart="),
+        ));
+    }
+    put(Path::new(UNIT), &text, 0o644)?;
+    run("systemctl", &["daemon-reload"])?;
+    let mut report = status()?;
+    report["notes"] = json!([
+        "A running service keeps its old arguments until `vu1ctl service restart`."
+    ]);
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        exec_line,
+        exec_words,
+    };
+
+    #[test]
+    fn exec_start_words_round_trip_through_systemd_quoting() {
+        let arguments = [
+            "--target",
+            "/dev/serial/by-id/usb-FTDI_FT231X_USB_UART_D30A-if00-port0",
+            "--log-file",
+            "/var/log/vu1 sensors.log",
+            r#"say "hi" \ 100% $HOME"#,
+            "",
+        ];
+        let mut expected = vec!["vu1ctl"];
+        expected.extend(arguments);
+        assert_eq!(exec_words(&exec_line(arguments)).unwrap(), expected);
+        assert_eq!(
+            exec_words(r#"vu1ctl 'a b' "c\"d""#).unwrap(),
+            [
+                "vu1ctl",
+                "a b",
+                r#"c"d"#
+            ]
+        );
+        assert_eq!(exec_words(r#"vu1ctl "open"#), None);
+    }
 }

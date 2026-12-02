@@ -1,6 +1,7 @@
-//! `vu1ctl install`: the choices it takes and the configuration files the
-//! services need before their first start. Registering the services is the
-//! OS host's part (`os::ServiceInstaller`).
+//! `vu1ctl install` and `vu1ctl service`: the choices they take and the
+//! configuration file the service needs before its first start. Registering
+//! and controlling the service is the OS host's part
+//! (`os::ServiceInstaller`).
 use std::fs;
 use std::io::{
     self,
@@ -8,12 +9,10 @@ use std::io::{
 };
 use std::path::Path;
 
-use crate::serial::os::SerialPorts;
 use crate::server::rpc::RpcError;
-use crate::server::target::Target;
 
-/// Where the services' configuration, state and logs live (Windows; Linux
-/// and macOS install machine-wide only).
+/// Where the service's `vu1.toml` and logs live (Windows; Linux and macOS
+/// install machine-wide only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum Scope {
     /// The installing user's directories, so CLI defaults act on the files
@@ -26,9 +25,22 @@ pub enum Scope {
 pub struct Options {
     /// `None` is this OS's default: `User` on Windows, `Machine` elsewhere.
     pub scope: Option<Scope>,
-    /// The hub's serial port for a daemon configuration `install` creates;
-    /// `None` detects the single attached hub.
+    /// The hub's serial port the service opens; `None` passes
+    /// `--auto-serial`, which finds the single attached hub at every start.
     pub serial_port: Option<String>,
+}
+
+/// What `vu1ctl service` asks the service manager to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServiceAction {
+    Start,
+    Stop,
+    /// Stop if running, then start; picks up an edited definition.
+    Restart,
+    /// Start with the system.
+    Enable,
+    /// Not with the system; starting it by hand still works.
+    Disable,
 }
 
 fn storage(
@@ -38,44 +50,25 @@ fn storage(
     RpcError::new("storage", format!("{}: {error}", path.display()))
 }
 
-/// The daemon configuration `install` creates at `path`, or `None` when the
-/// file exists. It names `serial_port`, else the single attached hub; with
-/// neither it fails before anything is written.
-pub fn daemon_config(
-    path: &Path,
-    serial_port: Option<&str>,
-) -> Result<Option<String>, RpcError> {
-    if path.try_exists().map_err(|e| storage(path, &e))? {
-        return Ok(None);
-    }
-    let serial = crate::serial::os::host();
-    let port = match serial_port {
-        Some(text) => serial.parse_name(text).ok_or_else(|| {
-            RpcError::validation(format!(
-                "--serial-port must be {}",
-                serial.name_hint()
-            ))
-        })?,
-        None => match Target::auto_serial() {
-            Ok(Target::Serial(identity)) => identity.name().clone(),
-            Ok(_) => unreachable!("auto_serial selects a serial target"),
-            Err(error) => {
-                return Err(RpcError::new(
+/// Fails when a `vu1.toml` at `path` that `install` would keep does not load
+/// on this OS (another OS's sensor source, for one), so the service is never
+/// set up to fail at its first start. A missing file is fine: `install`
+/// writes one.
+pub fn check_sensors_config(path: &Path) -> Result<(), RpcError> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        _ => crate::sensors::config::Config::load(path)
+            .map(drop)
+            .map_err(|error| {
+                RpcError::new(
                     error.code,
                     format!(
-                        "{} does not exist and {}: connect the hub, or pass --serial-port",
-                        path.display(),
+                        "the service would fail to start: {}; fix that file or move it away so install writes a new one",
                         error.message
                     ),
-                ));
-            }
-        },
-    };
-    Ok(Some(format!(
-        "# Created by `vu1ctl install`; examples/config.toml lists every key.\n\
-         serial_port = {}\n",
-        toml::Value::String(port.as_str().to_owned())
-    )))
+                )
+            }),
+    }
 }
 
 /// What `install` writes to a missing `vu1.toml`: no bindings yet.
@@ -98,4 +91,37 @@ pub fn create(
         .open(path)
         .and_then(|mut file| file.write_all(text.as_bytes()))
         .map_err(|e| storage(path, &e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_sensors_config;
+    use crate::os::HardwareSensors;
+    use crate::sensors::config::SourceKind;
+
+    #[test]
+    fn a_kept_config_with_another_os_source_fails_install_early() {
+        let directory = std::env::temp_dir()
+            .join(format!("vu1-install-check-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("vu1.toml");
+        assert!(check_sensors_config(&path).is_ok(), "missing is fine");
+        let foreign = [
+            SourceKind::Sensors,
+            SourceKind::Smc,
+            SourceKind::Lhm,
+        ]
+        .into_iter()
+        .find(|kind| !crate::os::host().sources().contains(kind))
+        .unwrap();
+        std::fs::write(&path, format!("source = \"{}\"\n", foreign.name()))
+            .unwrap();
+        let error = check_sensors_config(&path).unwrap_err();
+        assert!(
+            error.message.contains("would fail to start"),
+            "{}",
+            error.message
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
 }

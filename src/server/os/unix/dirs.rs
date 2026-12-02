@@ -32,6 +32,9 @@ impl UserDirs for Host {
     fn config_dir(&self) -> Result<PathBuf, String> {
         Ok(base_directory("XDG_CONFIG_HOME", ".config")?.join("vu1"))
     }
+    fn machine_config_dir(&self) -> Result<PathBuf, String> {
+        Ok(PathBuf::from(Host::MACHINE_CONFIG_DIR))
+    }
     fn state_dir(&self) -> Result<PathBuf, String> {
         Ok(base_directory("XDG_STATE_HOME", ".local/state")?.join("vu1"))
     }

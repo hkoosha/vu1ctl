@@ -1,10 +1,11 @@
 //! What the systemd and launchd installers share: the hub selection the
-//! service runs with and the root-owned files they write.
+//! service runs with, the root-owned files they write and running the
+//! service manager's tools for `vu1ctl service`.
 //!
-//! The installers only write files: they never run the service manager, so
-//! loading, enabling and starting the service stay with the administrator.
-//! Nothing here checks for root: without it the first write fails, and that
-//! error is the report.
+//! `install` only writes files: it never runs the service manager, so
+//! loading, enabling and starting the service stay with the administrator
+//! (or `vu1ctl service`). Nothing here checks for root: without it the first
+//! write, or the service manager, fails, and that error is the report.
 use std::fmt::Display;
 use std::fs::{
     self,
@@ -22,6 +23,10 @@ use std::os::unix::fs::{
     lchown,
 };
 use std::path::Path;
+use std::process::{
+    Command,
+    Stdio,
+};
 
 use crate::install::{
     Options,
@@ -167,6 +172,68 @@ pub(in crate::os) fn remove(path: &Path) -> Result<bool, RpcError> {
     match fs::remove_file(path) {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(storage(path, e)),
+    }
+}
+
+/// The text `program arguments` prints; fails with what it printed on
+/// stderr when it exits nonzero.
+pub(in crate::os) fn query(
+    program: &str,
+    arguments: &[&str],
+) -> Result<String, RpcError> {
+    let output = Command::new(program)
+        .args(arguments)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| RpcError::new("service", format!("{program}: {e}")))?;
+    if !output.status.success() {
+        return Err(RpcError::new(
+            "service",
+            format!(
+                "{program} {}: {}",
+                arguments.join(" "),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Runs `program arguments` on the terminal's stdin and stderr, so it can
+/// ask for authorization and report its own errors; its stdout is dropped,
+/// keeping `--json` output clean.
+pub(in crate::os) fn run(
+    program: &str,
+    arguments: &[&str],
+) -> Result<(), RpcError> {
+    let status = Command::new(program)
+        .args(arguments)
+        .stdout(Stdio::null())
+        .status()
+        .map_err(|e| RpcError::new("service", format!("{program}: {e}")))?;
+    if status.success() {
+        Ok(())
+    }
+    else {
+        Err(RpcError::new(
+            "service",
+            format!("{program} {} failed ({status})", arguments.join(" ")),
+        ))
+    }
+}
+
+/// Fails unless `install` wrote the service definition `path`.
+pub(in crate::os) fn require_installed(path: &Path) -> Result<(), RpcError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(RpcError::new(
+            "service",
+            format!(
+                "{} does not exist: run `vu1ctl install` first",
+                path.display()
+            ),
+        )),
         Err(e) => Err(storage(path, e)),
     }
 }

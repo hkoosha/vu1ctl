@@ -1,14 +1,14 @@
-//! `vu1ctl install`/`uninstall` on Windows: copies this executable to
-//! `%ProgramFiles%\vu1`, puts that directory on the machine `PATH`, and
-//! registers the SCM services `vu1` (the daemon) and `vu1-sensors`
-//! (`sensors run`), each under its virtual account `NT SERVICE\<name>` with
-//! access to just its own files.
+//! `vu1ctl install`/`uninstall`/`service` on Windows: copies this executable
+//! to `%ProgramFiles%\vu1`, puts that directory on the machine `PATH`, and
+//! registers the SCM service `vu1`, which runs `sensors run` directly on the
+//! hub's serial port (no daemon) under its virtual account `NT SERVICE\vu1`
+//! with access to just its own files.
 //!
-//! Both start delayed-automatically, restart 5 s after a failed run (not
-//! after a clean stop), hold only `SeChangeNotifyPrivilege`, and `vu1` gets
-//! a preshutdown timeout long enough for the zero/off writes. There is no
-//! SCM dependency between them: SCM dependencies are hard (stopping `vu1`
-//! would stop `vu1-sensors`), and `sensors run` already retries the daemon.
+//! It starts delayed-automatically, restarts 5 s after a failed run (not
+//! after a clean stop) and holds only `SeChangeNotifyPrivilege`. Earlier
+//! versions ran a daemon as `vu1` and `sensors run` as `vu1-sensors`, its
+//! client; `install` turns those into the one service and `uninstall`
+//! removes both.
 use std::ffi::{
     OsStr,
     OsString,
@@ -33,6 +33,7 @@ use std::{
     io,
     mem,
     ptr,
+    slice,
     thread,
 };
 
@@ -66,6 +67,7 @@ use windows_sys::Win32::Foundation::{
     ERROR_SERVICE_MARKED_FOR_DELETE,
     ERROR_SERVICE_NOT_ACTIVE,
     HANDLE,
+    LocalFree,
 };
 use windows_sys::Win32::Security::{
     GetTokenInformation,
@@ -93,6 +95,7 @@ use windows_sys::Win32::System::Threading::{
     GetCurrentProcess,
     OpenProcessToken,
 };
+use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     HWND_BROADCAST,
     SMTO_ABORTIFHUNG,
@@ -105,10 +108,14 @@ use crate::install::{
     Options,
     Scope,
 };
+use crate::serial::os::SerialPorts;
 use crate::server::rpc::RpcError;
 
-const DAEMON: &str = "vu1";
-const SENSORS: &str = "vu1-sensors";
+/// The service, and the `--service` name its arguments carry.
+pub(super) const SERVICE: &str = "vu1";
+/// The `sensors run` service of earlier versions, a client of the daemon
+/// that `vu1` then was.
+const LEGACY_SENSORS: &str = "vu1-sensors";
 /// The registry key of the machine environment.
 const ENVIRONMENT: &str =
     r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
@@ -119,8 +126,6 @@ const PRIVILEGES: &str = "SeChangeNotifyPrivilege";
 const RESTART_DELAY: Duration = Duration::from_secs(5);
 /// After a day without failures the restart count starts over.
 const FAILURE_RESET: Duration = Duration::from_secs(24 * 60 * 60);
-/// Added to the daemon's `shutdown_timeout_ms` for its preshutdown timeout.
-const PRESHUTDOWN_MARGIN: Duration = Duration::from_secs(5);
 /// How long `install` watches a started service for an early failure.
 const START_WATCH: Duration = Duration::from_secs(3);
 /// How long a running service may take to stop before an update.
@@ -129,9 +134,7 @@ const STOP_WAIT: Duration = Duration::from_secs(60);
 /// Where everything goes.
 struct Layout {
     binary: PathBuf,
-    config: PathBuf,
     sensors: PathBuf,
-    state: PathBuf,
     logs: PathBuf,
 }
 
@@ -154,30 +157,46 @@ fn bin_dir() -> Result<PathBuf, RpcError> {
 fn layout(scope: Scope) -> Result<Layout, RpcError> {
     let binary = bin_dir()?.join("vu1ctl.exe");
     Ok(match scope {
-        // The CLI defaults, so `vu1ctl` acts on the files the services use.
+        // The CLI defaults, so `vu1ctl` acts on the file the service uses.
         Scope::User => {
-            let config = crate::server::config::default_config_dir()?;
             let state = crate::server::config::default_state_dir()?;
-            let logs = state.parent().unwrap_or(&state).join("logs");
             Layout {
                 binary,
-                config: config.join("config.toml"),
-                sensors: config.join("vu1.toml"),
-                state,
-                logs,
+                sensors: crate::server::config::default_config_dir()?
+                    .join("vu1.toml"),
+                logs: state.parent().unwrap_or(&state).join("logs"),
             }
         }
         Scope::Machine => {
             let root = folder("ProgramData")?.join("vu1");
             Layout {
                 binary,
-                config: root.join("config.toml"),
                 sensors: root.join("vu1.toml"),
-                state: root.join("state"),
                 logs: root.join("logs"),
             }
         }
     })
+}
+
+/// The global arguments with which the service reaches the hub directly:
+/// `--target PORT` for `--serial-port`, else `--auto-serial`, which finds
+/// the single attached hub again at every start.
+fn hub_args(options: &Options) -> Result<Vec<OsString>, RpcError> {
+    let Some(text) = &options.serial_port
+    else {
+        return Ok(vec!["--auto-serial".into()]);
+    };
+    let serial = crate::serial::os::host();
+    let port = serial.parse_name(text).ok_or_else(|| {
+        RpcError::validation(format!(
+            "--serial-port must be {}",
+            serial.name_hint()
+        ))
+    })?;
+    Ok(vec![
+        "--target".into(),
+        port.as_str().into(),
+    ])
 }
 
 fn failed(
@@ -249,16 +268,32 @@ const ACCESS: ServiceAccess = ServiceAccess::QUERY_STATUS
     .union(ServiceAccess::CHANGE_CONFIG)
     .union(ServiceAccess::DELETE);
 
-/// Service `name`, or `None` when it is not installed.
+/// Service `name` opened for `access`, or `None` when it is not installed.
 fn open(
     manager: &ServiceManager,
     name: &str,
+    access: ServiceAccess,
 ) -> Result<Option<Service>, RpcError> {
-    match manager.open_service(name, ACCESS) {
+    match manager.open_service(name, access) {
         Ok(service) => Ok(Some(service)),
         Err(e) if os_code(&e) == Some(ERROR_SERVICE_DOES_NOT_EXIST) => Ok(None),
         Err(e) => Err(failed(format!("cannot open service {name}"), e)),
     }
+}
+
+/// The installed service, opened for `access`.
+fn installed(
+    manager: &ServiceManager,
+    access: ServiceAccess,
+) -> Result<Service, RpcError> {
+    open(manager, SERVICE, access)?.ok_or_else(|| {
+        RpcError::new(
+            "service",
+            format!(
+                "service {SERVICE} is not installed: run `vu1ctl install` first"
+            ),
+        )
+    })
 }
 
 /// Polls `service` until `done` accepts its state or `timeout` passes;
@@ -306,14 +341,12 @@ fn stop(
     Ok(())
 }
 
-/// One service definition.
+/// The service definition `install` registers.
 struct Definition {
     name: &'static str,
     display_name: &'static str,
     description: &'static str,
-    log: PathBuf,
     arguments: Vec<OsString>,
-    preshutdown: Option<Duration>,
 }
 impl Definition {
     fn account(&self) -> String {
@@ -392,12 +425,6 @@ fn register(
         service.set_failure_actions_on_non_crash_failures(true),
     )?;
     configure("required privileges", required_privileges(&service))?;
-    if let Some(timeout) = definition.preshutdown {
-        configure(
-            "preshutdown timeout",
-            service.set_preshutdown_timeout(timeout),
-        )?;
-    }
     Ok(service)
 }
 
@@ -671,17 +698,105 @@ fn state_name(state: ServiceState) -> &'static str {
     }
 }
 
-/// Starts `service` and reports how it is doing a moment later.
-fn start(
+/// The words of a service command line, as the started process gets them.
+fn split_command_line(line: &OsStr) -> Result<Vec<OsString>, RpcError> {
+    // An empty line would split into the path of this process.
+    if line.is_empty() {
+        return Err(RpcError::new(
+            "service",
+            format!("service {SERVICE} has an empty command line"),
+        ));
+    }
+    let line = wide(line);
+    let mut count = 0;
+    // SAFETY: `line` is NUL-terminated; the array returned is freed below.
+    let words = unsafe { CommandLineToArgvW(line.as_ptr(), &mut count) };
+    if words.is_null() {
+        return Err(failed(
+            format!("cannot split the command line of service {SERVICE}"),
+            io::Error::last_os_error(),
+        ));
+    }
+    let split = (0..usize::try_from(count).unwrap_or(0))
+        .map(|index| {
+            // SAFETY: the array holds `count` NUL-terminated strings, each
+            // readable up to and including its NUL.
+            unsafe {
+                let word = *words.add(index);
+                let mut length = 0;
+                while *word.add(length) != 0 {
+                    length += 1;
+                }
+                OsString::from_wide(slice::from_raw_parts(word, length))
+            }
+        })
+        .collect();
+    // SAFETY: allocated by CommandLineToArgvW, freed once after its last use.
+    unsafe { LocalFree(words.cast()) };
+    Ok(split)
+}
+
+/// The service's state, whether it starts with Windows, and its command
+/// line with the log it names.
+fn describe(service: &Service) -> Result<Value, RpcError> {
+    let query = |e| failed(format!("cannot query service {SERVICE}"), e);
+    let status = service.query_status().map_err(query)?;
+    let config = service.query_config().map_err(query)?;
+    let command: Vec<String> =
+        split_command_line(config.executable_path.as_os_str())?
+            .iter()
+            .map(|word| word.to_string_lossy().into_owned())
+            .collect();
+    let log = command
+        .windows(2)
+        .find(|pair| pair[0] == "--log-file")
+        .map(|pair| pair[1].clone());
+    Ok(json!({
+        "name": SERVICE,
+        "state": state_name(status.current_state),
+        "enabled": config.start_type == ServiceStartType::AutoStart,
+        "command": command,
+        "log": log,
+    }))
+}
+
+/// Changes the service's definition with `edit`, starting from what it is.
+fn reconfigure(
     service: &Service,
-    definition: &Definition,
-) -> Result<Value, RpcError> {
-    let name = definition.name;
+    edit: impl FnOnce(&mut ServiceInfo),
+) -> Result<(), RpcError> {
+    let config = service
+        .query_config()
+        .map_err(|e| failed(format!("cannot query service {SERVICE}"), e))?;
+    let mut command =
+        split_command_line(config.executable_path.as_os_str())?.into_iter();
+    let executable = command.next().map(PathBuf::from).unwrap_or_default();
+    let mut info = ServiceInfo {
+        name: SERVICE.into(),
+        display_name: config.display_name,
+        service_type: config.service_type,
+        start_type: config.start_type,
+        error_control: config.error_control,
+        executable_path: executable,
+        launch_arguments: command.collect(),
+        dependencies: config.dependencies,
+        account_name: config.account_name,
+        // Unchanged: a virtual account has none.
+        account_password: None,
+    };
+    edit(&mut info);
+    service
+        .change_config(&info)
+        .map_err(|e| failed(format!("cannot update service {SERVICE}"), e))
+}
+
+/// Starts `service` and reports how it is doing a moment later.
+fn start(service: &Service) -> Result<Value, RpcError> {
     match service.start::<&OsStr>(&[]) {
         Ok(()) => {}
         Err(e) if os_code(&e) == Some(ERROR_SERVICE_ALREADY_RUNNING) => {}
         Err(e) => {
-            return Err(failed(format!("cannot start service {name}"), e));
+            return Err(failed(format!("cannot start service {SERVICE}"), e));
         }
     }
     // The service reports running once registered; a bad configuration or
@@ -689,11 +804,7 @@ fn start(
     let started = Instant::now();
     let (state, exit_code) =
         watch(service, START_WATCH, |state| state == ServiceState::Stopped)?;
-    let mut report = json!({
-        "name": name,
-        "state": state_name(state),
-        "log": definition.log,
-    });
+    let mut report = describe(service)?;
     if state == ServiceState::Stopped {
         let code = match exit_code {
             ServiceExitCode::Win32(code)
@@ -701,7 +812,7 @@ fn start(
         };
         report["exit_code"] = json!(code);
         report["hint"] = json!(format!(
-            "stopped {:.1} s after starting; see the log, fix the cause, then run Start-Service {name}",
+            "stopped {:.1} s after starting; see the log, fix the cause, then run `vu1ctl service start`",
             started.elapsed().as_secs_f64()
         ));
     }
@@ -712,119 +823,76 @@ pub(super) fn install(options: &Options) -> Result<Value, RpcError> {
     require_elevation("install")?;
     let layout = layout(options.scope.unwrap_or(Scope::User))?;
     // Everything that can fail without side effects comes first.
-    let daemon_config =
-        install::daemon_config(&layout.config, options.serial_port.as_deref())?;
+    let hub_args = hub_args(options)?;
+    install::check_sensors_config(&layout.sensors)?;
     let manager = manager()?;
-    let existing = [
-        open(&manager, DAEMON)?,
-        open(&manager, SENSORS)?,
-    ];
+    let existing = open(&manager, SERVICE, ACCESS)?;
+    let legacy = open(&manager, LEGACY_SENSORS, ACCESS)?;
     // An update replaces the executable the services run.
-    for (service, name) in existing
-        .iter()
-        .zip([
-            DAEMON,
-            SENSORS,
-        ])
-        .rev()
-    {
+    for (service, name) in [
+        (&legacy, LEGACY_SENSORS),
+        (&existing, SERVICE),
+    ] {
         if let Some(service) = service {
             stop(service, name)?;
         }
     }
     let copied = copy_self(&layout.binary)?;
     let mut created = Vec::new();
-    if let Some(text) = daemon_config {
-        install::create(&layout.config, &text)?;
-        created.push(layout.config.clone());
-    }
     if !layout.sensors.try_exists().unwrap_or(false) {
         install::create(&layout.sensors, install::SENSORS_CONFIG)?;
         created.push(layout.sensors.clone());
     }
-    for directory in [
-        &layout.state,
-        &layout.logs,
-    ] {
-        create_dir(directory)?;
+    create_dir(&layout.logs)?;
+    let mut arguments: Vec<OsString> = vec![
+        "--service".into(),
+        SERVICE.into(),
+        "--log-file".into(),
+        layout.logs.join("vu1.log").into(),
+    ];
+    arguments.extend(hub_args);
+    arguments.extend([
+        "sensors".into(),
+        "--config".into(),
+        layout.sensors.clone().into(),
+        "run".into(),
+    ]);
+    let definition = Definition {
+        name: SERVICE,
+        display_name: "VU1 dials",
+        description: "Streams sensor readings to VU1 dials directly over the hub's serial port.",
+        arguments,
+    };
+    let service = register(&manager, existing, &definition, &layout.binary)?;
+    let mut notes = Vec::new();
+    if let Some(legacy) = legacy {
+        legacy.delete().map_err(|e| {
+            failed(format!("cannot delete service {LEGACY_SENSORS}"), e)
+        })?;
+        notes.push(format!(
+            "Removed {LEGACY_SENSORS}: {SERVICE} now runs `sensors run` directly on the hub, without a daemon, so config.toml and the state directory are no longer used."
+        ));
     }
-    let shutdown_timeout = crate::server::config::Config::load(&layout.config)
-        .map_or_else(
-            |_| crate::server::config::Config::default().shutdown_timeout,
-            |config| config.shutdown_timeout,
-        );
-    let daemon_log = layout.logs.join("vu1.log");
-    let daemon = Definition {
-        name: DAEMON,
-        display_name: "VU1 dial daemon",
-        description: "Serves VU1 dials over TCP/HTTP/UDP RPC.",
-        arguments: vec![
-            "--service".into(),
-            DAEMON.into(),
-            "--log-file".into(),
-            daemon_log.clone().into(),
-            "daemon".into(),
-            "--config".into(),
-            layout.config.clone().into(),
-            "--state-dir".into(),
-            layout.state.clone().into(),
-        ],
-        log: daemon_log,
-        preshutdown: Some(shutdown_timeout + PRESHUTDOWN_MARGIN),
-    };
-    let sensors_log = layout.logs.join("vu1-sensors.log");
-    let sensors = Definition {
-        name: SENSORS,
-        display_name: "VU1 sensors",
-        description: "Streams sensor readings to VU1 dials.",
-        arguments: vec![
-            "--service".into(),
-            SENSORS.into(),
-            "--log-file".into(),
-            sensors_log.clone().into(),
-            "sensors".into(),
-            "--config".into(),
-            layout.sensors.clone().into(),
-            "run".into(),
-        ],
-        log: sensors_log,
-        preshutdown: None,
-    };
-    let [
-        existing_daemon,
-        existing_sensors,
-    ] = existing;
-    let daemon_service =
-        register(&manager, existing_daemon, &daemon, &layout.binary)?;
-    let sensors_service =
-        register(&manager, existing_sensors, &sensors, &layout.binary)?;
-    // The virtual accounts exist once their services do. Full control of the
-    // state directory: the daemon re-applies its protected DACL.
-    grant(&layout.state, &daemon.account(), "(OI)(CI)F")?;
-    grant(&layout.logs, &daemon.account(), "(OI)(CI)M")?;
-    grant(&layout.logs, &sensors.account(), "(OI)(CI)M")?;
-    grant_read(&layout.config, &daemon.account())?;
-    grant_read(&layout.sensors, &sensors.account())?;
+    // The virtual account exists once its service does.
+    grant(&layout.logs, &definition.account(), "(OI)(CI)M")?;
+    grant_read(&layout.sensors, &definition.account())?;
     let on_path =
         add_to_path(layout.binary.parent().unwrap_or(&layout.binary))?;
-    let services = vec![
-        start(&daemon_service, &daemon)?,
-        start(&sensors_service, &sensors)?,
-    ];
+    let services = vec![start(&service)?];
+    notes.extend([
+        "Sensor readings come from LibreHardwareMonitor: run it with Options > Remote Web Server enabled (port 8085).".to_owned(),
+        "Bind dials with `vu1ctl sensors preset` or `vu1ctl sensors bind`; open a new terminal first so vu1ctl is on PATH.".to_owned(),
+        "The service holds the hub's port while it runs: `vu1ctl service stop` before other commands that reach the hub, `vu1ctl service start` after.".to_owned(),
+    ]);
     Ok(json!({
         "binary": layout.binary,
         "binary_updated": copied,
         "added_to_path": on_path,
-        "config": layout.config,
         "sensors_config": layout.sensors,
-        "state_dir": layout.state,
         "log_dir": layout.logs,
         "created": created,
         "services": services,
-        "notes": [
-            "Sensor readings come from LibreHardwareMonitor: run it with Options > Remote Web Server enabled (port 8085).",
-            "Bind dials with `vu1ctl sensors preset` or `vu1ctl sensors bind`; open a new terminal first so vu1ctl is on PATH.",
-        ],
+        "notes": notes,
     }))
 }
 
@@ -833,10 +901,10 @@ pub(super) fn uninstall() -> Result<Value, RpcError> {
     let manager = manager()?;
     let mut services = Vec::new();
     for name in [
-        SENSORS,
-        DAEMON,
+        LEGACY_SENSORS,
+        SERVICE,
     ] {
-        let state = match open(&manager, name)? {
+        let state = match open(&manager, name, ACCESS)? {
             Some(service) => {
                 stop(&service, name)?;
                 service.delete().map_err(|e| {
@@ -844,6 +912,7 @@ pub(super) fn uninstall() -> Result<Value, RpcError> {
                 })?;
                 "deleted"
             }
+            None if name == LEGACY_SENSORS => continue,
             None => "not installed",
         };
         services.push(json!({"name": name, "state": state}));
@@ -862,7 +931,7 @@ pub(super) fn uninstall() -> Result<Value, RpcError> {
             }
             Err(_) => false,
         };
-    let mut notes = vec!["Configuration, state and logs were kept.".to_owned()];
+    let mut notes = vec!["Configuration and logs were kept.".to_owned()];
     if running_installed {
         notes.push(format!(
             "Delete {} yourself: it is the running executable.",
@@ -875,5 +944,68 @@ pub(super) fn uninstall() -> Result<Value, RpcError> {
         "binary_removed": binary_removed,
         "removed_from_path": removed_from_path,
         "notes": notes,
+    }))
+}
+
+/// Needs no elevation: querying is open to every user.
+pub(super) fn status() -> Result<Value, RpcError> {
+    let manager = ServiceManager::local_computer(
+        None::<&str>,
+        ServiceManagerAccess::CONNECT,
+    )
+    .map_err(|e| failed("cannot open the service control manager", e))?;
+    let service = installed(
+        &manager,
+        ServiceAccess::QUERY_STATUS | ServiceAccess::QUERY_CONFIG,
+    )?;
+    Ok(json!({"services": [describe(&service)?]}))
+}
+
+pub(super) fn control(
+    action: install::ServiceAction
+) -> Result<Value, RpcError> {
+    require_elevation("service")?;
+    let manager = manager()?;
+    let service = installed(&manager, ACCESS)?;
+    let report = match action {
+        install::ServiceAction::Start => start(&service)?,
+        install::ServiceAction::Stop => {
+            stop(&service, SERVICE)?;
+            describe(&service)?
+        }
+        install::ServiceAction::Restart => {
+            stop(&service, SERVICE)?;
+            start(&service)?
+        }
+        install::ServiceAction::Enable => {
+            reconfigure(&service, |info| {
+                info.start_type = ServiceStartType::AutoStart;
+            })?;
+            service.set_delayed_auto_start(true).map_err(|e| {
+                failed(format!("cannot set the delayed start of {SERVICE}"), e)
+            })?;
+            describe(&service)?
+        }
+        // Manual: no start with Windows, while starting by hand still works.
+        install::ServiceAction::Disable => {
+            reconfigure(&service, |info| {
+                info.start_type = ServiceStartType::OnDemand;
+            })?;
+            describe(&service)?
+        }
+    };
+    Ok(json!({"services": [report]}))
+}
+
+pub(super) fn set_arguments(arguments: &[String]) -> Result<Value, RpcError> {
+    require_elevation("service edit")?;
+    let manager = manager()?;
+    let service = installed(&manager, ACCESS)?;
+    reconfigure(&service, |info| {
+        info.launch_arguments = arguments.iter().map(OsString::from).collect();
+    })?;
+    Ok(json!({
+        "services": [describe(&service)?],
+        "notes": ["A running service keeps its old arguments until `vu1ctl service restart`."],
     }))
 }
