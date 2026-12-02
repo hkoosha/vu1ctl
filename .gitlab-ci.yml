@@ -108,30 +108,57 @@ test:windows:
     - cargo test --locked --features tls
     - if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-# Release binaries of tested commits, one per OS, as job artifacts. Each build
-# waits only for its own OS's tests, so an unavailable runner for one OS does
-# not hold back the others.
-.binary:
-  stage: build
-  artifacts:
-    name: $CI_JOB_NAME_SLUG-$CI_COMMIT_REF_SLUG
-    paths:
-      - dist/
-    expire_in: 30 days
+# Pushing a tag vX.Y.Z (matching Cargo.toml's version) builds the binaries,
+# publishes them to the generic package registry and creates a GitLab release
+# that links them, without any job artifacts. The tag's annotation, if any,
+# becomes the release notes. Other pipelines build no binaries.
+.release:
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/
+  cache: []
+  variables:
+    PACKAGE_URL: ${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/vu1ctl/${CI_COMMIT_TAG}
 
-build:linux:
-  extends: .binary
-  needs: [test:linux]
+# Rejects a mismatched tag before anything is built or published.
+release:check:
+  extends: .release
+  stage: check
+  image: alpine:latest
+  script:
+    - |
+      version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+      if [ "$CI_COMMIT_TAG" != "v$version" ]; then
+        echo "tag $CI_COMMIT_TAG does not match Cargo.toml version $version" >&2
+        exit 1
+      fi
+
+# Release binaries, one per OS, uploaded straight to the package registry.
+# Each build waits only for its own OS's tests, so an unavailable runner for
+# one OS does not hold back the others.
+.upload:
+  script:
+    - |
+      for file in dist/*; do
+        curl --fail-with-body --header "JOB-TOKEN: $CI_JOB_TOKEN" \
+          --upload-file "$file" "$PACKAGE_URL/${file#dist/}"
+      done
+
+release:build:linux:
+  extends: .release
+  stage: build
+  needs: [test:linux, release:check]
   image: rust:1.100
   script:
     - cargo build --release --locked
     - mkdir -p dist
     - cp target/release/vu1ctl dist/vu1ctl-linux-x86_64
+    - !reference [.upload, script]
 
 # # One universal binary for Apple Silicon and Intel Macs.
-# build:macos:
-#   extends: [.macos, .binary]
-#   needs: [test:macos]
+# release:build:macos:
+#   extends: [.macos, .release]
+#   stage: build
+#   needs: [test:macos, release:check]
 #   script:
 #     - rustup target add aarch64-apple-darwin x86_64-apple-darwin
 #     - cargo build --release --locked --target aarch64-apple-darwin
@@ -141,53 +168,31 @@ build:linux:
 #       lipo -create -output dist/vu1ctl-macos-universal
 #       target/aarch64-apple-darwin/release/vu1ctl
 #       target/x86_64-apple-darwin/release/vu1ctl
+#     - !reference [.upload, script]
 
 # A static CRT (.cargo/config.toml), so the .exe needs no Visual C++
 # redistributable; `vu1ctl install` sets up the services from it.
-build:windows:
-  extends: [.windows, .binary]
-  needs: [test:windows]
+release:build:windows:
+  extends: [.windows, .release]
+  stage: build
+  needs: [test:windows, release:check]
   script:
     - cargo build --release --locked
     - if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     - New-Item -ItemType Directory -Force -Path dist | Out-Null
     - Copy-Item target\release\vu1ctl.exe dist\vu1ctl-windows-x86_64.exe
-
-# Pushing a tag vX.Y.Z (matching Cargo.toml's version) publishes the three
-# binaries to the generic package registry and creates a GitLab release that
-# links them. The tag's annotation, if any, becomes the release notes.
-.release:
-  stage: release
-  rules:
-    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/
-  cache: []
-  variables:
-    PACKAGE_URL: ${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/vu1ctl/${CI_COMMIT_TAG}
-
-release:upload:
-  extends: .release
-  image:
-    name: curlimages/curl:latest
-    entrypoint: [""]
-  # needs: [build:linux, build:macos, build:windows]
-  needs: [build:linux, build:windows]
-  script:
     - |
-      version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
-      if [ "$CI_COMMIT_TAG" != "v$version" ]; then
-        echo "tag $CI_COMMIT_TAG does not match Cargo.toml version $version" >&2
-        exit 1
-      fi
-    - |
-      for file in dist/*; do
-        curl --fail-with-body --header "JOB-TOKEN: $CI_JOB_TOKEN" \
-          --upload-file "$file" "$PACKAGE_URL/${file#dist/}"
-      done
+      Get-ChildItem dist | ForEach-Object {
+        Invoke-RestMethod -Method Put -Uri "$env:PACKAGE_URL/$($_.Name)" `
+          -InFile $_.FullName -Headers @{ 'JOB-TOKEN' = $env:CI_JOB_TOKEN }
+      }
 
 release:create:
   extends: .release
+  stage: release
   image: registry.gitlab.com/gitlab-org/cli:latest
-  needs: [release:upload]
+  # needs: [release:build:linux, release:build:macos, release:build:windows]
+  needs: [release:build:linux, release:build:windows]
   script:
     - printf '%s\n' "${CI_COMMIT_TAG_MESSAGE:-vu1ctl $CI_COMMIT_TAG}" > release-notes.md
   release:

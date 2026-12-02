@@ -38,7 +38,7 @@ Windows (PowerShell): `vu1ctl install`, from a terminal opened with "Run as
 administrator", copies the executable to `$env:ProgramFiles\vu1`, adds that to
 the machine `Path`, creates the configuration and registers and starts the
 services; see [Windows (SCM)](#windows-scm). Use the `vu1ctl-windows-x86_64.exe`
-of the CI `build:windows` job, or build it:
+of a GitLab release, or build it:
 
 ```powershell
 cargo +1.100.0 build --manifest-path vu1/Cargo.toml --release --locked
@@ -46,8 +46,7 @@ vu1\target\release\vu1ctl.exe install
 vu1ctl completions powershell >> $PROFILE   # in a new terminal
 ```
 
-The CI `build` stage also produces `vu1ctl-linux-x86_64` and
-`vu1ctl-macos-universal` (Apple Silicon and Intel). Windows builds link the C
+Each GitLab release also links `vu1ctl-linux-x86_64`. Windows builds link the C
 runtime statically (`.cargo/config.toml`), so no Visual C++ redistributable is
 needed.
 
