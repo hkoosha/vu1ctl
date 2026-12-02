@@ -193,15 +193,23 @@ fn invalid(message: impl Into<String>) -> RpcError {
     }
 }
 impl Config {
+    /// The `[daemon]` table of the `vu1.toml` at `path`, validated for the
+    /// daemon: the defaults where it leaves keys out, but it must name
+    /// `serial_port`.
     pub fn load(path: &Path) -> Result<Self, RpcError> {
+        if !path.is_absolute() {
+            return Err(invalid("config path must be absolute"));
+        }
         let config = Self::parse_file(path)?;
-        config.validate()?;
+        config.validate().map_err(|e| {
+            invalid(format!("{}: [daemon] {}", path.display(), e.message))
+        })?;
         Ok(config)
     }
     /// Whether CLI commands given no target default to `--auto-serial`: the
-    /// `auto_serial` of the file at `path`, false when there is none. Only
-    /// the file's syntax and values are checked, not what the daemon needs
-    /// (`serial_port`): a CLI without a daemon has none.
+    /// `[daemon]` `auto_serial` of the `vu1.toml` at `path`, false when there
+    /// is no file. Only the table's syntax and values are checked, not what
+    /// the daemon needs (`serial_port`): a CLI without a daemon has none.
     pub fn auto_serial_default(path: &Path) -> Result<bool, RpcError> {
         match std::fs::symlink_metadata(path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -209,15 +217,28 @@ impl Config {
         }
     }
     fn parse_file(path: &Path) -> Result<Self, RpcError> {
-        if !path.is_absolute() {
-            return Err(invalid("config path must be absolute"));
-        }
-        let bytes = crate::server::store::read_bounded(path, 64 * 1024)
-            .map_err(|error| invalid(error.message))?;
+        let bytes = crate::server::store::read_bounded(
+            path,
+            crate::sensors::config::MAX_FILE_BYTES,
+        )
+        .map_err(|error| invalid(error.message))?;
         let source = std::str::from_utf8(&bytes)
             .map_err(|e| invalid(format!("{}: {e}", path.display())))?;
-        toml::from_str(source)
-            .map_err(|e| invalid(format!("{}: {e}", path.display())))
+        Self::parse(source)
+            .map_err(|e| invalid(format!("{}: {}", path.display(), e.message)))
+    }
+    /// The settings of the `[daemon]` table of vu1.toml text, its syntax and
+    /// values checked (errors show the line); the defaults without one. The
+    /// rest of the file is left to the sensors configuration.
+    pub fn parse(text: &str) -> Result<Self, RpcError> {
+        #[derive(Deserialize)]
+        struct File {
+            #[serde(default)]
+            daemon: Config,
+        }
+        toml::from_str::<File>(text)
+            .map(|file| file.daemon)
+            .map_err(|e| invalid(e.to_string().trim_end().to_owned()))
     }
     /// The configured serial device, as this OS names serial ports (an
     /// absolute device path on Unix, `COMn` on Windows).
@@ -337,8 +358,7 @@ pub fn default_config_dir() -> Result<PathBuf, RpcError> {
     os::host().config_dir().map_err(invalid)
 }
 /// Configuration file `name`: in the user's configuration directory when it
-/// exists there, else in the machine-wide one (`/etc/vu1` on Linux). Each
-/// file is resolved on its own.
+/// exists there, else in the machine-wide one (`/etc/vu1` on Linux).
 pub fn default_file(name: &str) -> Result<PathBuf, RpcError> {
     let host = os::host();
     let machine = host.machine_config_dir().map_err(invalid)?;
@@ -355,9 +375,6 @@ fn user_or_machine(
         .filter(|path| std::fs::symlink_metadata(path).is_ok())
         .unwrap_or_else(|| machine.join(name))
 }
-pub fn default_config_path() -> Result<PathBuf, RpcError> {
-    default_file("config.toml")
-}
 pub fn default_state_dir() -> Result<PathBuf, RpcError> {
     os::host().state_dir().map_err(invalid)
 }
@@ -367,16 +384,16 @@ mod tests {
     use super::user_or_machine;
 
     #[test]
-    fn each_file_comes_from_the_user_directory_only_when_it_exists_there() {
+    fn the_file_comes_from_the_user_directory_only_when_it_exists_there() {
         let root = std::env::temp_dir()
             .join(format!("vu1-config-dirs-{}", std::process::id()));
         let (user, machine) = (root.join("user"), root.join("machine"));
         std::fs::create_dir_all(&user).unwrap();
-        std::fs::write(user.join("vu1.toml"), "").unwrap();
         let resolve =
-            |name| user_or_machine(Some(user.clone()), machine.clone(), name);
-        assert_eq!(resolve("vu1.toml"), user.join("vu1.toml"));
-        assert_eq!(resolve("config.toml"), machine.join("config.toml"));
+            || user_or_machine(Some(user.clone()), machine.clone(), "vu1.toml");
+        assert_eq!(resolve(), machine.join("vu1.toml"));
+        std::fs::write(user.join("vu1.toml"), "").unwrap();
+        assert_eq!(resolve(), user.join("vu1.toml"));
         assert_eq!(
             user_or_machine(None, machine.clone(), "vu1.toml"),
             machine.join("vu1.toml")

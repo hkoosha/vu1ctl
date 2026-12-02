@@ -14,7 +14,6 @@ runtime is used.
 rustup toolchain install 1.100.0 --profile minimal
 cargo +1.100.0 build --manifest-path vu1/Cargo.toml --release --locked
 install -Dm755 vu1/target/release/vu1ctl "$HOME/.local/bin/vu1ctl"
-install -Dm600 vu1/examples/config.toml "$HOME/.config/vu1/config.toml"
 mkdir -p "$HOME/.local/share/bash-completion/completions"
 vu1ctl completions bash > "$HOME/.local/share/bash-completion/completions/vu1ctl"
 ```
@@ -25,7 +24,6 @@ macOS (`install -D` is GNU-only; zsh is the default shell):
 cargo +1.100.0 build --manifest-path vu1/Cargo.toml --release --locked
 mkdir -p "$HOME/.local/bin" "$HOME/.config/vu1" "$HOME/.zfunc"
 install -m755 vu1/target/release/vu1ctl "$HOME/.local/bin/vu1ctl"
-install -m600 vu1/examples/config.toml "$HOME/.config/vu1/config.toml"
 vu1ctl completions zsh > "$HOME/.zfunc/_vu1ctl"
 # ~/.zshrc: fpath=(~/.zfunc $fpath); autoload -Uz compinit; compinit
 ```
@@ -37,7 +35,7 @@ else; see [Linux and macOS system services](#linux-and-macos-system-services).
 Windows (PowerShell): `vu1ctl install`, from a terminal opened with "Run as
 administrator", copies the executable to `$env:ProgramFiles\vu1`, adds that to
 the machine `Path`, creates the configuration and registers and starts the
-services; see [Windows (SCM)](#windows-scm). Use the `vu1ctl-windows-x86_64.exe`
+service; see [Windows (SCM)](#windows-scm). Use the `vu1ctl-windows-x86_64.exe`
 of a GitLab release, or build it:
 
 ```powershell
@@ -123,8 +121,18 @@ unrestricted remote hardware control is intentional.
 
 ## Run
 
+The daemon reads the `[daemon]` table of `vu1.toml` (`examples/vu1.toml` lists
+its keys and defaults) and needs `serial_port` there:
+
+```toml
+version = 1
+
+[daemon]
+serial_port = "/dev/serial/by-id/usb-FTDI_..."  # macOS /dev/cu.*, Windows COM3
+```
+
 ```sh
-vu1ctl daemon --config "$HOME/.config/vu1/config.toml" \
+vu1ctl daemon --config "$HOME/.config/vu1/vu1.toml" \
               --state-dir "$HOME/.local/state/vu1"
 vu1ctl dial list
 vu1ctl --json dial show 000102030405060708090a0b
@@ -140,12 +148,12 @@ the known folders, so redirected profiles work:
 | macOS | same as Linux | `/Library/Application Support/vu1` | same as Linux |
 | Windows | `%APPDATA%\vu1` | `%ProgramData%\vu1` | `%LOCALAPPDATA%\vu1\state` |
 
-`config.toml` and `vu1.toml` are each looked up on their own: from the user
-config dir when the file exists there, else from the machine config dir, where
-`install` puts them. So without `~/.config/vu1/vu1.toml`, `dial list`,
-`hub compare`, `sensors …` and `-p` use `/etc/vu1/vu1.toml`, and writing it then
-needs root; create the user file (or pass `--config`/`--sensors-config`) to keep
-your own. `--config` and `--sensors-config` skip the lookup.
+`vu1.toml` is looked up in the user config dir when it exists there, else in the
+machine config dir, where `install` puts it. So without
+`~/.config/vu1/vu1.toml`, `daemon`, `dial list`, `hub compare`, `sensors …` and
+`-p` use `/etc/vu1/vu1.toml`, and writing it then needs root; create the user
+file (or pass `--config`/`--sensors-config`) to keep your own. `--config` and
+`--sensors-config` skip the lookup.
 
 State never depends on the working directory. Each validated UID owns a
 `dials/<uid>.toml` metadata file and image repository entry. Metadata/image
@@ -175,7 +183,7 @@ stop through the SCM, see below).
 
 | `--target` / `-t` | Mode |
 | --- | --- |
-| Omitted | TCP RPC at `localhost:5340` only; as `-a` when `config.toml` sets `auto_serial = true` |
+| Omitted | TCP RPC at `localhost:5340` only; as `-a` when the `[daemon]` table of `vu1.toml` sets `auto_serial = true` |
 | `localhost:5340`, host/IP with optional port | TCP RPC; default port 5340 |
 | `[::1]:5340` or bracketed IPv6 without port | TCP RPC |
 | `http://localhost:5340` | HTTP commands and upgraded numeric streams |
@@ -189,20 +197,21 @@ stop through the SCM, see below).
 Regular files, directories, non-TTY devices, missing path-shaped targets,
 malformed addresses and invalid ports are usage errors. A failed connection
 never falls back to a different transport. Omitting the target never scans USB,
-unless `config.toml` asks for it (below). Direct access fails port-busy while
-the daemon owns that port.
+unless `vu1.toml` asks for it (below). Direct access fails port-busy while the
+daemon owns that port.
 
 `-a` / `--auto-serial` replaces `--target` with explicit discovery: it
 enumerates serial ports, selects the single attached VU1 hub (USB 0403:6015) and
 uses direct mode, e.g. `vu1ctl -a dial list`. No hub or several hubs is an
 error; select one with `-t PATH` instead. It cannot be combined with `-t`.
 
-`auto_serial = true` in `config.toml` (user, else machine config dir) makes `-a`
-the default of every command given neither `-t` nor `-a`, for setups without a
-daemon. `-t` still selects any target. The CLI checks the file's keys and values
-but not what the daemon needs, so the file needs no `serial_port`; the daemon
-ignores the key. Without the file or the key, commands go to `localhost:5340` as
-before.
+`auto_serial = true` in the `[daemon]` table of `vu1.toml` makes `-a` the
+default of every command given neither `-t` nor `-a`, for setups without a
+daemon; the file is the one the command reads (`sensors --config`, else
+`--sensors-config`, else the user, else the machine config dir). `-t` still
+selects any target. The CLI checks the table's keys and values but not what the
+daemon needs, so it needs no `serial_port`; the daemon ignores the key. Without
+the file, the table or the key, commands go to `localhost:5340`.
 
 ## Commands and delivery
 
@@ -358,13 +367,33 @@ listed for it is its default:
 | `sensors` (default) | Linux | `sensors -j` from lm-sensors | Matches `sensors` output, including `label`, `compute` and `ignore` from `/etc/sensors3.conf` and `/etc/sensors.d`; needs lm-sensors installed |
 | `hwmon` | Linux | `/sys/class/hwmon` directly | No lm-sensors needed, and each tick reads only the bound files; `sensors.conf` statements are not applied, so labels and some Super I/O voltages differ from `sensors` |
 | `smc` (default) | macOS | AppleSMC keys through IOKit, unprivileged; Intel and Apple Silicon | Chip `smc`, `temp<n>_input`/`fan<n>_input` numbered in sorted key order, label = key plus description (`TC0P CPU proximity`) |
-| `lhm` (default) | Windows | LibreHardwareMonitor's web server JSON at `lhm_url` (default `http://127.0.0.1:8085/data.json`) | Chip from the hardware id (`/amdcpu/0` → `lhm-amdcpu-0`), label = LHM sensor name |
+| `windows` (default) | Windows | CPU package temperature and power through [PawnIO](https://pawnio.eu); GPU temperature and fan through the WDDM driver (D3DKMT, as Task Manager); NVMe and SATA drive temperatures; ACPI thermal zones | Chips named after the Linux drivers reading the same values: `coretemp-pawnio-<package>` (`Package id N`), `k10temp-pawnio-0` (`Tctl`, `Tdie` on offset Zen 1 parts), `rapl-pawnio-<package>/power1_input`, `d3dkmt-pci-<BBDF>` (label = adapter), `nvme-disk-<n>` (`Composite`, `Sensor N`), `drivetemp-disk-<n>` (label = model), `acpitz-acpi-0` (label = zone) |
+| `lhm` | Windows | LibreHardwareMonitor's web server JSON at `lhm_url` (default `http://127.0.0.1:8085/data.json`) | Chip from the hardware id (`/amdcpu/0` → `lhm-amdcpu-0`), label = LHM sensor name |
+
+`windows` reads CPU temperature and power only with PawnIO installed (by
+`vu1ctl install --with-pawnio`, or its setup from pawnio.eu, which
+LibreHardwareMonitor also uses): Intel from Sandy Bridge on, and AMD Zen 1 to 5,
+whose Tctl is read for the first package only. vu1ctl ships no part of PawnIO:
+it loads PawnIO's signed IntelMSR or AMDFamily17 module, which `install` (or the
+first elevated use) downloads in process over HTTPS from the PawnIO.Modules
+0.2.12 release (or the one `install --pawnio-modules-version` picks), checks
+against its SHA-256 and keeps in `%ProgramFiles%\vu1\pawnio`, where only
+administrators may write, and uses from there as it is (LGPL-2.1-or-later,
+source at <https://github.com/namazso/PawnIO.Modules>); a failed download is
+tried again after 10 minutes. PawnIO opens only for SYSTEM and elevated
+administrators; elsewhere the CPU readings are listed without values, so presets
+and `bind` still find them for the service, and a warning says why. GPUs need a
+WDDM 2.4 driver (Windows 10 1803); drives are opened only while read, and `run`
+reads only the drives bound. ACPI thermal zones come from the
+`Thermal Zone Information` counters, which need no administrator (the WMI class
+does); they are the firmware's zones, rarely the CPU die, so no preset uses
+them. Motherboard (Super I/O) fans and voltages need `lhm`.
 
 For `lhm`, run LibreHardwareMonitor and enable Options → Remote Web Server; keep
-it on loopback (it is unauthenticated). Native WMI thermal zones were rejected:
-admin-only and usually wrong. `sensors_command` and `sysfs_root` are accepted
-only on Linux and `lhm_url` only on Windows; setting them, or a `source`, that
-the OS does not offer is a configuration error naming what it accepts.
+it on loopback (it is unauthenticated). `sensors_command` and `sysfs_root` are
+accepted only on Linux and `lhm_url` only on Windows; setting them, or a
+`source`, that the OS does not offer is a configuration error naming what it
+accepts.
 
 ```sh
 vu1ctl sensors list                # measurements; --all adds limits and alarms
@@ -374,6 +403,8 @@ vu1ctl sensors init cpu-temp,-,fan-speed=nct6687-isa-0a20/fan3_input,net-out=wla
 vu1ctl sensors presets            # each preset, its range and what it finds here
 vu1ctl sensors preset UID cpu-temp  # input, range, face and backlight in one go
 vu1ctl sensors preset UID net-out --interface wlan0  # transmit rate of wlan0
+vu1ctl sensors preset UID net-in --interface 'enp*'  # enp* interfaces added up
+vu1ctl sensors preset a:cpu cpu-temp  # the dial alias `cpu` names in [aliases]
 vu1ctl sensors preset UID fan-speed --sensor nct6687-isa-0a20/fan3_input
 vu1ctl sensors bind UID k10temp-pci-00c3/temp1_input --min 30 --max 90
 vu1ctl sensors bind UID k10temp-pci-00c3/temp1_input  # range: first reading ± 10 %
@@ -428,9 +459,7 @@ whose entry has no `backlight` key, preset dials included, and `default_value`
 own. `backlight = "none"` keeps a dial's backlight alone, and a dial's own
 `value` or input wins over `default_value`; `value` cannot be combined with a
 sensor, command or file, and `bind` removes it. `bind` creates entries that
-inherit, and `sensors backlight --inherit` makes existing ones do so. Files
-saved before defaults existed carry `backlight = "none"` on every dial, so those
-dials ignore a new default until `vu1ctl sensors backlight -g --inherit`. `show`
+inherit, and `sensors backlight --inherit` makes existing ones do so. `show`
 reports the defaults, and an inheriting dial's backlight mode as `inherit`.
 
 Online dials without a `[[dial]]` entry go dark (needle 0 %, backlight off) by
@@ -439,16 +468,17 @@ default. `unconfigured = "defaults"` gives them `default_value` and
 
 **Presets.** `preset = "NAME"` in a `[[dial]]` (or
 `vu1ctl sensors preset UID NAME`) gives the dial an input, a range, a face and
-an auto-range start margin; `cpu-load` also turns auto-range on and sets its
-ceiling. Presets set no backlight, so their dials take `default_backlight`
-unless they set `backlight`. Every other key of the dial overrides one of them:
-`sensor`, `command`, `file` or `interface` the input, `min` and `max` each bound
-on its own, each `face` value on its own (`face = "none"` for no generated
-face), each `auto_range` value on its own (`auto_range = "none"` to turn the
-preset's off), and `auto_range.start_around` and `auto_range.ceiling` the margin
-and ceiling. Rewrites keep `preset` and write only what differs from it, so the
-commands above act as overrides; `bind` without `--min`/`--max` keeps a preset
-dial's range. `value` cannot be combined with a preset.
+an auto-range start margin; `cpu-temp`, `cpu-load`, `net-in` and `net-out` also
+turn auto-range on, and `cpu-load` sets its ceiling. Presets set no backlight,
+so their dials take `default_backlight` unless they set `backlight`. Every other
+key of the dial overrides one of them: `sensor`, `command`, `file` or
+`interface` the input, `min` and `max` each bound on its own, each `face` value
+on its own (`face = "none"` for no generated face), each `auto_range` value on
+its own (`auto_range = "none"` to turn the preset's off), and
+`auto_range.start_around` and `auto_range.ceiling` the margin and ceiling.
+Rewrites keep `preset` and write only what differs from it, so the commands
+above act as overrides; `bind` without `--min`/`--max` keeps a preset dial's
+range. `value` cannot be combined with a preset.
 
 **Init.** `sensors init PRESET,PRESET,…` sets up several dials at once: it lists
 the online dials through `-t`/`-a` (as `dial list` does) and gives the first
@@ -457,13 +487,13 @@ item to the first of them, the second to the next and so on: dials with a
 the order the hub numbers the dials along its bus. Items are comma- or
 space-separated: a preset name; `PRESET=SENSOR` to read that sensor (needed by
 `fan-speed` and `temperature`, and by any preset that finds several);
-`net-in=IFACE` or `net-out=IFACE` for an interface; `-` to leave that dial as it
-is. Each dial gets what `sensors preset` gives it, and dials past the list keep
-their entries. Every item is checked on this machine first: a preset that finds
-no input or several, an unknown sensor, or more items than online dials saves
-nothing, and the error names each failing dial. The result lists each dial with
-its order and the input it now reads. A running `sensors run` picks the file up
-within a tick; otherwise start it.
+`net-in=IFACE` or `net-out=IFACE` for an interface or a pattern of them (see
+below); `-` to leave that dial as it is. Each dial gets what `sensors preset`
+gives it, and dials past the list keep their entries. Every item is checked on
+this machine first: a preset that finds no input or several, an unknown sensor,
+or more items than online dials saves nothing, and the error names each failing
+dial. The result lists each dial with its order and the input it now reads. A
+running `sensors run` picks the file up within a tick; otherwise start it.
 
 **Order.** The order of the `[[dial]]` entries in `vu1.toml` is the order of the
 dials. A dial's UID never changes, also across power cycles, so each entry keeps
@@ -476,12 +506,38 @@ lists the entries in file order. `vu1ctl dial list` reads
 dials with an entry in file order, each with its place there as `order`, and
 puts the others last, by bus index.
 
+**Patterns and aliases.** A `[[dial]]` entry's `uid` is a dial's UID, a pattern
+in which `*` stands for any run of hex digits (`"0042*"`), or `"a:NAME"` for a
+name given in an `[aliases]` table of `vu1.toml`:
+
+```toml
+[aliases]
+cpu = "000102030405060708090a0b"   # a UID
+spare = "0c0d*"                     # or a pattern
+
+[[dial]]
+uid = "a:cpu"
+preset = "cpu-temp"
+```
+
+Names start with a letter or `_` and go on with letters, digits and `_`; an
+alias names a UID or a pattern, not another alias. Commands take the same forms
+where they take a `UID` (`vu1ctl sensors preset a:cpu cpu-load`), and editing a
+dial by its UID changes the entry that names it through an alias. Each time
+`sensors run` sees the online dials, an entry naming a UID drives that dial, and
+an entry with a pattern drives the one online dial it matches that no entry
+names by UID. A pattern matching several of them, or a dial two patterns match,
+is an error: `run --once` fails, and `run` reports it and leaves those dials
+alone (not even as unconfigured) until the dials or the file change. Two entries
+naming the same UID or pattern, directly or through an alias, are a
+configuration error.
+
 `vu1ctl hub compare` finds UIDs that do not match: it rescans the bus like
-`hub scan` and lists the UIDs configured in the same `vu1.toml` (file order),
-the dials found (bus index), the configured UIDs not on the bus, and the dials
-on the bus without an entry. A missing `vu1.toml` is an error. Without a user
-`vu1.toml` it compares with `/etc/vu1/vu1.toml`, the file of the service
-installed on Linux.
+`hub scan` and lists the `uid` of every `[[dial]]` entry in the same `vu1.toml`
+(file order), the dials found (bus index), the entries no dial on the bus
+matches, the dials on the bus no entry drives, and the patterns that match
+several. A missing `vu1.toml` is an error. Without a user `vu1.toml` it compares
+with `/etc/vu1/vu1.toml`, the file of the service installed on Linux.
 
 Preset faces are blank with drawn title and unit text. `--icons` on `init` or
 `preset` uses the stock face with its icon instead, for the presets that have
@@ -492,8 +548,8 @@ two on the fan face); the file then records
 
 | Preset | Finds | Range | Face | Auto-range start |
 | --- | --- | --- | --- | --- |
-| `cpu-temp` | k10temp `Tdie`, else `Tctl`; zenpower likewise; coretemp `Package id`; `cpu_thermal`; `soc_thermal` | 30–90 °C | CPU TEMP, DEGREES C | ± 5 |
-| `cpu-load` | the CPU time counters of the OS: all logical CPUs together | 0–100 %, auto-range on | CPU LOAD, PERCENT | ± 4 |
+| `cpu-temp` | k10temp `Tdie`, else `Tctl`; zenpower likewise; coretemp `Package id`; `cpu_thermal`; `soc_thermal` | 30–90 °C, auto-range on, at least 30 wide | CPU TEMP, DEGREES C | ± 5 |
+| `cpu-load` | the CPU time counters of the OS: all logical CPUs together | 0–100 %, auto-range on, at least 0–20 | CPU LOAD, PERCENT | ± 4 |
 | `gpu-temp` | amdgpu `edge` of a card with a `junction` sensor; nouveau; `nvidia-smi` on PATH (first GPU); radeon; amdgpu `edge` (APU); xe `pkg` | 30–90 °C | GPU TEMP, DEGREES C | ± 5 |
 | `coolant-temp` | a temperature labelled coolant, liquid or water | 24–48 °C | COOLANT, DEGREES C | ± 5 |
 | `coolant-flow` | a fan-type reading labelled flow (aquacomputer drivers report dL/h) | 0–2400 | FLOW, DL/H | ± 200 |
@@ -501,7 +557,7 @@ two on the fan face); the file then records
 | `fan-speed` | nothing: needs `sensor` | 0–2000 RPM | FAN SPEED, RPM | ± 400 |
 | `drive-temp` | NVMe `Composite`; drivetemp | 20–80 °C | DRIVE TEMP, DEGREES C | ± 5 |
 | `temperature` | nothing: needs `sensor` | 20–80 °C | no title, DEGREES C | ± 5 |
-| `net-in`, `net-out` | the interface of the IPv4 default route (lowest metric) | 0–1 Mbit/s | NET IN / NET OUT, MBIT/S | ± 0.5 |
+| `net-in`, `net-out` | the interface of the IPv4 default route (lowest metric) | 0–2 Mbit/s, auto-range on, at least 0–2 | NET IN / NET OUT, MBIT/S | ± 0.5 |
 
 The search steps run in the order listed and the first one that matches anything
 decides: one match is the input, several (two sockets, two drives, two loops)
@@ -518,7 +574,14 @@ search, and `show` and `run --once` report the input found as e.g.
 tick in Mbit/s (10^6 bit/s). The first read of a counter waits 250 ms for a
 second one, so a single `show` or `run --once` already has a rate; a counter
 that restarts (driver reload) stalls the dial for one tick. The default route
-comes from `/proc/net/route`, so IPv6-only hosts set `interface`.
+comes from `/proc/net/route`, so IPv6-only hosts set `interface`. In
+`interface`, `*` stands for any run of characters (`"enp*"`, `"Ethernet*"`): the
+interfaces it matches are added up, an interface that appears counting from its
+second read. `sum_interfaces = false` (`--sum-interfaces false` on `preset`)
+makes more than one match an error naming them instead; a pattern that matches
+nothing is an error too. On Windows, the filter interfaces stacked on an adapter
+(`Ethernet-WFP Native MAC Layer LightWeight Filter-0000`) are left out, since
+they repeat its counts.
 
 `cpu-load` shows the share of CPU time spent busy since the previous tick, over
 all logical CPUs together, so 100 % means every one of them busy whatever their
@@ -528,10 +591,13 @@ and I/O wait: on Linux the `cpu` line of `/proc/stat`, on macOS the Mach host's
 the first read waits 250 ms for a second one (one wait covers both), and
 counters that go back stall the dial for one tick. Light loads barely move a
 0–100 % needle, so the preset zooms: auto-range with a 1 min window, a 3 s
-settle time, a `min_zoom` of 8 and a ceiling of 100, so an idle machine shows
-about 0–8 %, a burst widens the range within 3 s, a quiet minute zooms back in,
-and full load sits at the top of the dial. `auto-range UID` changes single
-values (the others stay the preset's), `auto-range UID --off` turns it off.
+settle time, a `min_zoom` of 20 and a ceiling of 100, so an idle machine shows
+about 0–20 %, a burst widens the range within 3 s, a quiet minute zooms back in,
+and full load sits at the top of the dial. `cpu-temp`, `net-in` and `net-out`
+zoom the same way, `cpu-temp` to no less than 30 °C across and the network rates
+to no less than 0–2 Mbit/s, so an idle link shows 0–2. `auto-range UID` changes
+single values (the others stay the preset's), `auto-range UID --off` turns it
+off.
 
 `-g`/`--global` in place of a `UID` applies a command to every dial in
 `vu1.toml`; `face`, `auto-range`, `poll-interval` and `preview` take those with
@@ -753,7 +819,7 @@ enables it.
 ```sh
 # Linux
 install -m755 vu1ctl /usr/local/bin/vu1ctl
-journalctl -u vu1 -f
+vu1ctl service logs -f
 ```
 
 Without `--serial-port` the service passes `--auto-serial` and finds the single
@@ -784,9 +850,9 @@ modules, logs and control groups. It keeps device access (without
 
 `vu1ctl service` drives the service manager on the service `install` set up.
 Changing the service needs root, or on Windows a terminal opened with "Run as
-administrator"; `status` does not. Each command prints the service's state,
-whether it starts with the system and its command line (`--json`: `services`
-with `state`, `enabled` and `command`).
+administrator"; `status` and `logs` do not. Each command but `logs` prints the
+service's state, whether it starts with the system and its command line
+(`--json`: `services` with `state`, `enabled` and `command`).
 
 | `vu1ctl service …` | Linux (systemd) | macOS (launchd) | Windows (SCM) |
 | --- | --- | --- | --- |
@@ -797,9 +863,19 @@ with `state`, `enabled` and `command`).
 | `enable` | `systemctl enable` | `launchctl enable` | automatic (delayed) start |
 | `disable` | `systemctl disable` | `launchctl disable` | manual start |
 | `edit -- ARGS…` | rewrites `ExecStart=`, `daemon-reload` | rewrites the plist | changes the command line |
+| `logs [-f] [-n N]` | `journalctl --unit vu1.service` | `/Library/Logs/vu1.log` | the `--log-file` of its command line |
 
 On Linux `start`, `restart` and `enable` first run `systemctl daemon-reload`
 when the unit changed on disk, so they also apply a fresh `install`.
+
+`service logs` prints the service's log as text (not with `--json`): every
+line, or the last `-n N`, and with `-f` the last 10 (unless `-n` says
+otherwise), then what the service logs next, until Ctrl+C. A log file is read
+together with the `PATH.1` that a log over 10 MiB is renamed to, and following
+it continues in the new file after that rename. The logs stay after
+`uninstall`; on Windows `logs` needs the installed service to find its file. On
+Linux reading a system service's journal may need membership in the
+`systemd-journal` or `adm` group (or root).
 
 `service edit -- ARGS…` replaces every argument after `vu1ctl` and keeps the
 rest of the definition:
@@ -855,8 +931,10 @@ From a terminal opened with "Run as administrator":
 
 ```powershell
 .\vu1ctl-windows-x86_64.exe install   # or: vu1ctl install
+vu1ctl install --with-pawnio           # also install PawnIO, for CPU sensors
+vu1ctl install --with-pawnio --pawnio-version 2.3.0 --pawnio-sha 9f…
 vu1ctl service status
-Get-Content -Wait "$env:LOCALAPPDATA\vu1\logs\vu1.log"
+vu1ctl service logs -f
 vu1ctl uninstall                       # stop and delete the service
 ```
 
@@ -867,16 +945,27 @@ vu1ctl uninstall                       # stop and delete the service
   that directory to the machine `Path` (open a new terminal to use it);
 - creates an empty `vu1.toml` when it is missing; one it keeps must load on
   Windows, or `install` fails before changing anything;
+- with `--with-pawnio` (x86-64), installs PawnIO 2.2.0 unless some PawnIO is
+  installed: downloads its official setup from
+  <https://github.com/namazso/PawnIO.Setup/releases> in process over HTTPS,
+  checks its pinned SHA-256, runs it silently and deletes it; a failed download
+  or setup stops `install` before the service is registered. Whenever PawnIO is
+  installed, `install` also downloads the CPU's PawnIO module, so the service
+  needs no network to start; `uninstall` deletes it and leaves PawnIO. When a
+  SHA-256 differs from the pinned one (an upstream rebuild, say), `install`
+  stops and says so; `--insecure` uses the download anyway, with a warning, and
+  the service keeps using that module;
+- `--pawnio-version TAG` picks another PawnIO.Setup release for `--with-pawnio`,
+  and `--pawnio-modules-version TAG` another PawnIO.Modules release for the
+  module (the tag's `release_<TAG with _ for .>.zip`). Each needs its SHA-256,
+  `--pawnio-sha` of `PawnIO_setup.exe` and `--pawnio-modules-sha` of this CPU's
+  `IntelMSR.bin` or `AMDFamily17.bin`, unless `--insecure` takes the download
+  unchecked;
 - registers and starts the SCM service `vu1`, which runs
   `vu1ctl sensors --config … run` directly on the hub's serial port, no daemon:
   `--auto-serial` finds the single attached hub at every start,
   `--serial-port COM3` names one instead; it reports a service that stops right
   after starting, with its log.
-
-Earlier versions installed a daemon as `vu1` and `sensors run` as `vu1-sensors`,
-its client. `install` turns them into the one direct service and deletes
-`vu1-sensors`; their `config.toml` and state directory are no longer used, and
-stay. `uninstall` removes both names.
 
 Windows has no per-user services for third-party programs, so both scopes are
 SCM services. `--scope user` (default) keeps the installing user's
@@ -884,17 +973,24 @@ SCM services. `--scope user` (default) keeps the installing user's
 and `-p` act on the file the service reads; elevate as the user whose files
 these are. `--scope machine` uses `%ProgramData%\vu1\{vu1.toml,logs}`.
 `uninstall` keeps configuration and logs, and removes the installed executable
-unless it is the one running.
+unless it is the one running. It leaves PawnIO, which other programs may use;
+remove it under Settings > Apps.
 
 The service runs as its virtual account `NT SERVICE\vu1` with only
 `SeChangeNotifyPrivilege`, Modify on its log directory and Read on its
-`vu1.toml` (and on files later written in its place). It starts
+`vu1.toml` (and on files later written in its place). When PawnIO is installed,
+`install` registers it as LocalSystem instead, still holding only
+`SeChangeNotifyPrivilege`, since only SYSTEM and administrators may open PawnIO;
+re-run `install` after installing or removing PawnIO to switch. As LocalSystem
+it also runs `--command` inputs as SYSTEM, so whatever can write its `vu1.toml`
+(with `--scope user`, any program of that user) can run a command as SYSTEM; use
+`--scope machine` or leave out PawnIO where that matters. It starts
 delayed-automatically (`vu1ctl service disable` makes it manual); a failed run
 restarts after 5 s, a clean stop does not. It holds the hub's port while it
 runs, so other commands that reach the hub fail port-busy: `vu1ctl service stop`
-first, `vu1ctl service start` after. It runs `--command` inputs as
-`NT SERVICE\vu1`, without the user's profile or `PATH` additions: use absolute
-paths. Its source is LibreHardwareMonitor: run it with its remote web server
+first, `vu1ctl service start` after. It runs `--command` inputs without the
+user's profile or `PATH` additions: use absolute paths. Its default source is
+`windows`; with `lhm`, run LibreHardwareMonitor with its remote web server
 enabled on port 8085 (its loopback server works from a service, as does
 `nvidia-smi`). Scheduled tasks at logon were rejected: "End task" kills without
 a stop event, a console task opens a window, and the minimum restart interval is

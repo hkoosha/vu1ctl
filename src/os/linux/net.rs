@@ -1,4 +1,5 @@
 //! Network counters from sysfs and the default route from `/proc/net/route`.
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -49,6 +50,20 @@ impl NetStats for Sysfs {
             self.read(interface, "tx_bytes")?,
         ))
     }
+    /// Every interface under `class/net` whose counters read; one that goes
+    /// away while listed is left out.
+    fn all_counters(&self) -> Result<BTreeMap<Interface, (u64, u64)>, String> {
+        let entries = fs::read_dir(&self.root)
+            .map_err(|error| format!("{}: {error}", self.root.display()))?;
+        Ok(entries
+            .filter_map(|entry| {
+                let name = entry.ok()?.file_name();
+                let interface = Interface::try_from_str(name.to_str()?).ok()?;
+                let counters = self.counters(&interface).ok()?;
+                Some((interface, counters))
+            })
+            .collect())
+    }
     fn default_route(&self) -> Result<Interface, String> {
         let routes = fs::read_to_string(ROUTES)
             .map_err(|error| format!("{ROUTES}: {error}"))?;
@@ -83,6 +98,19 @@ mod tests {
         assert!(missing.contains("eth9"), "{missing}");
 
         fs::write(statistics.join("tx_bytes"), "many\n").unwrap();
+        let eth0 = root.join("class/net/eth0/statistics");
+        fs::create_dir_all(&eth0).unwrap();
+        fs::write(eth0.join("rx_bytes"), "7\n").unwrap();
+        fs::write(eth0.join("tx_bytes"), "8\n").unwrap();
+        // An interface whose counters do not read is left out.
+        assert_eq!(
+            stats
+                .all_counters()
+                .unwrap()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            [(Interface::try_from_str("eth0").unwrap(), (7, 8))]
+        );
         let garbage = stats.counters(&wlan0).unwrap_err();
         assert!(
             garbage.contains("tx_bytes")

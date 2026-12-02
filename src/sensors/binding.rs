@@ -16,10 +16,10 @@ use serde::{
 
 use super::face::Face;
 use super::input::Input;
+use super::matching::DialMatch;
 use super::preset::Preset;
 use super::range::AutoRange;
 use crate::serial::backlight::Rgb;
-use crate::serial::device::DialUid;
 use crate::serial::needle::Percent;
 use crate::server::rpc::RpcError;
 
@@ -268,7 +268,8 @@ impl Backlight {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DialBinding {
-    pub uid: DialUid,
+    /// The `[[dial]]` entry's `uid`: a dial's UID, a UID pattern or an alias.
+    pub uid: DialMatch,
     /// Prints input diagnostics and the computed needle percentage.
     pub debug: bool,
     /// What the needle shows, and on which scale.
@@ -292,10 +293,11 @@ pub struct DialBinding {
 }
 impl DialBinding {
     pub fn new(
-        uid: DialUid,
+        uid: impl Into<DialMatch>,
         input: Option<(Input, ScaleSetting)>,
         backlight: Backlight,
     ) -> Result<Self, RpcError> {
+        let uid = uid.into();
         if input.is_none() && matches!(backlight, Backlight::Rules { .. }) {
             return Err(RpcError::validation(format!(
                 "dial {uid}: backlight rules need a bound input"

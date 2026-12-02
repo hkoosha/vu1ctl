@@ -40,7 +40,7 @@ const LABEL: &str = "com.vu1";
 /// The job in launchd's system domain.
 const TARGET: &str = "system/com.vu1";
 const PLIST: &str = "/Library/LaunchDaemons/com.vu1.plist";
-const LOG: &str = "/Library/Logs/vu1.log";
+pub(super) const LOG: &str = "/Library/Logs/vu1.log";
 /// Where launchd looks for `vu1ctl`: Intel and Apple Silicon Homebrew too.
 const PATH: &str =
     "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin";

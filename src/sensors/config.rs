@@ -3,6 +3,10 @@
     clippy::manual_range_contains,
     reason = "typekin's duration serde modules check their domain bounds by hand"
 )]
+use std::collections::{
+    BTreeMap,
+    BTreeSet,
+};
 use std::path::{
     Path,
     PathBuf,
@@ -40,6 +44,10 @@ use super::input::{
     External,
     Input,
     Origin,
+};
+use super::matching::{
+    AliasName,
+    DialMatch,
 };
 use super::network::{
     Interface,
@@ -104,6 +112,9 @@ pub enum SourceKind {
     Hwmon,
     /// AppleSMC keys (macOS)
     Smc,
+    /// Windows itself: GPUs, drives and ACPI thermal zones, and CPU
+    /// temperature and power through PawnIO (Windows)
+    Windows,
     /// LibreHardwareMonitor's web server (Windows)
     Lhm,
 }
@@ -114,6 +125,7 @@ impl SourceKind {
             Self::Sensors => "sensors",
             Self::Hwmon => "hwmon",
             Self::Smc => "smc",
+            Self::Windows => "windows",
             Self::Lhm => "lhm",
         }
     }
@@ -228,6 +240,9 @@ pub struct Config {
     pub sensors_timeout: Duration,
     pub sysfs_root: PathBuf,
     pub lhm_url: LhmUrl,
+    /// Names `[[dial]]` entries may use as `uid = "a:NAME"`: each a UID or a
+    /// UID pattern.
+    pub aliases: BTreeMap<AliasName, DialMatch>,
     pub dials: Vec<DialBinding>,
     /// What dials without settings of their own use.
     pub defaults: Defaults,
@@ -239,6 +254,9 @@ pub struct Config {
     /// Where auto-range dials without an `aim` of their own put the needle
     /// after a zoom; unset, the middle.
     pub default_aim: Option<Percent>,
+    /// The `[daemon]` table, as written: the daemon reads it from the file,
+    /// rewrites keep it; loading checks it.
+    pub daemon: toml::Table,
     /// Kept in step with the faces through `set_face_layout`.
     face_layout: LayoutPatch,
     /// `face_layout` over the built-in default.
@@ -253,11 +271,13 @@ impl Default for Config {
             sensors_timeout: DEFAULT_TIMEOUT,
             sysfs_root: default_sysfs_root(),
             lhm_url: LhmUrl::default(),
+            aliases: BTreeMap::new(),
             dials: Vec::new(),
             defaults: Defaults::default(),
             unconfigured: Unconfigured::Off,
             provision: true,
             default_aim: None,
+            daemon: toml::Table::new(),
             face_layout: LayoutPatch::default(),
             base_layout: Layout::DEFAULT,
         }
@@ -302,10 +322,11 @@ impl Config {
             .map(Some)
             .map_err(|e| invalid(format!("{}: {}", path.display(), e.message)))
     }
-    /// Parse and validate TOML text.
+    /// Parse and validate TOML text, its `[daemon]` table included.
     pub fn parse(text: &str) -> Result<Self, RpcError> {
         let file: File = toml::from_str(text)
             .map_err(|e| invalid(e.to_string().trim_end().to_owned()))?;
+        crate::server::config::Config::parse(text)?;
         file.validate()
     }
     /// Serialize; fails if the configuration would not load back.
@@ -322,26 +343,138 @@ impl Config {
         }
         Ok(text)
     }
+    /// The entry whose `uid` is `key`, as written.
+    pub fn entry(
+        &self,
+        key: &DialMatch,
+    ) -> Option<&DialBinding> {
+        self.dials.iter().find(|d| d.uid == *key)
+    }
+    /// What `key` names: its alias's UID or pattern, or itself; None for an
+    /// alias without an entry in `aliases`.
+    pub fn target(
+        &self,
+        key: &DialMatch,
+    ) -> Option<DialMatch> {
+        match key {
+            DialMatch::Alias(name) => self.aliases.get(name).cloned(),
+            _ => Some(key.clone()),
+        }
+    }
+    /// The key of the entry naming exactly `uid`, its UID or an alias of it;
+    /// `uid` itself when none does, for a new entry.
+    pub fn key_for(
+        &self,
+        uid: DialUid,
+    ) -> DialMatch {
+        let exact = DialMatch::Uid(uid);
+        self.dials
+            .iter()
+            .map(|d| &d.uid)
+            .find(|key| self.target(key).as_ref() == Some(&exact))
+            .cloned()
+            .unwrap_or(exact)
+    }
+    /// `given` as the entries name it: a UID with an alias entry is that
+    /// alias, so an edit changes the entry rather than adding another.
+    pub fn key(
+        &self,
+        given: DialMatch,
+    ) -> DialMatch {
+        match given {
+            DialMatch::Uid(uid) => self.key_for(uid),
+            other => other,
+        }
+    }
+    /// The entry of dial `uid` named exactly, by its UID or an alias of it.
     pub fn binding(
         &self,
         uid: DialUid,
     ) -> Option<&DialBinding> {
-        self.dials.iter().find(|d| d.uid == uid)
+        self.entry(&self.key_for(uid))
     }
-    /// Where dial `uid`'s `[[dial]]` entry stands in the file, counting from 1.
-    pub fn order(
+    /// Which dial each entry drives among the `online` ones: an entry naming a
+    /// UID drives that dial, online or not; one naming a pattern drives the
+    /// single online dial no UID entry names that it matches. A pattern
+    /// matching several such dials, or a dial matched by several patterns, is
+    /// an error; those dials are left alone.
+    pub fn resolve(
         &self,
-        uid: DialUid,
-    ) -> Option<usize> {
-        self.dials
-            .iter()
-            .position(|d| d.uid == uid)
-            .map(|place| place + 1)
+        online: &BTreeSet<DialUid>,
+    ) -> Resolution {
+        let mut resolution = Resolution::default();
+        let mut patterns = Vec::new();
+        for (index, entry) in self.dials.iter().enumerate() {
+            match self.target(&entry.uid) {
+                Some(DialMatch::Uid(uid)) => {
+                    resolution.dials.push((uid, index));
+                    if !online.contains(&uid) {
+                        resolution.unmatched.push(index);
+                    }
+                }
+                Some(DialMatch::Glob(glob)) => patterns.push((index, glob)),
+                // Validation rejects unknown aliases and aliases of aliases.
+                Some(DialMatch::Alias(_)) | None => {}
+            }
+        }
+        let named: BTreeSet<DialUid> =
+            resolution.dials.iter().map(|&(uid, _)| uid).collect();
+        let mut matched: BTreeMap<DialUid, usize> = BTreeMap::new();
+        for (index, glob) in patterns {
+            let shown = self.shown(index);
+            let candidates: Vec<DialUid> = online
+                .iter()
+                .copied()
+                .filter(|uid| glob.matches(*uid) && !named.contains(uid))
+                .collect();
+            match candidates[..] {
+                [] => resolution.unmatched.push(index),
+                [uid] => {
+                    if let Some(earlier) = matched.insert(uid, index) {
+                        resolution.problems.push(format!(
+                            "dial {uid} matches both {} and {shown}; make one pattern match it alone",
+                            self.shown(earlier)
+                        ));
+                        resolution.contested.insert(uid);
+                    }
+                }
+                _ => {
+                    resolution.problems.push(format!(
+                        "{shown} matches several online dials ({}); make it match one",
+                        candidates
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                    resolution.contested.extend(candidates);
+                }
+            }
+        }
+        resolution.dials.extend(
+            matched
+                .into_iter()
+                .filter(|(uid, _)| !resolution.contested.contains(uid)),
+        );
+        resolution.dials.sort_by_key(|&(_, index)| index);
+        resolution
     }
-    /// What `sensors run` gives online dial `uid` when it has no entry: needle at
-    /// 0 % and backlight off, or with `unconfigured = "defaults"` the needle at
-    /// `default_value` and the backlight at `default_backlight` (each else 0 % or
-    /// off). None when it has an entry, or with `unconfigured = "leave"`.
+    /// Entry `index`'s `uid` for messages, with its alias's target.
+    fn shown(
+        &self,
+        index: usize,
+    ) -> String {
+        let key = &self.dials[index].uid;
+        match (key, self.target(key)) {
+            (DialMatch::Alias(_), Some(target)) => format!("{key} ({target})"),
+            _ => key.to_string(),
+        }
+    }
+    /// What `sensors run` gives online dial `uid` when no entry drives it:
+    /// needle at 0 % and backlight off, or with `unconfigured = "defaults"`
+    /// the needle at `default_value` and the backlight at
+    /// `default_backlight` (each else 0 % or off). None with
+    /// `unconfigured = "leave"`, or when an entry names it exactly.
     pub fn unconfigured_binding(
         &self,
         uid: DialUid,
@@ -378,7 +511,7 @@ impl Config {
             .timeout
             .map_or_else(|| self.command_timeout(), CommandTimeout::get)
     }
-    /// Replace the dial's binding in place, or append it.
+    /// Replace the entry with the binding's `uid` in place, or append it.
     pub fn set_binding(
         &mut self,
         binding: DialBinding,
@@ -388,12 +521,13 @@ impl Config {
             None => self.dials.push(binding),
         }
     }
+    /// Removes the entry whose `uid` is `key`; whether there was one.
     pub fn remove(
         &mut self,
-        uid: DialUid,
+        key: &DialMatch,
     ) -> bool {
         let before = self.dials.len();
-        self.dials.retain(|d| d.uid != uid);
+        self.dials.retain(|d| d.uid != *key);
         self.dials.len() != before
     }
     /// Layout values every face inherits unless it sets its own.
@@ -437,6 +571,48 @@ impl Config {
         self.face_layout = patch;
         self.base_layout = base;
         Ok(())
+    }
+}
+
+/// Which dial each `[[dial]]` entry drives among the online ones (see
+/// `Config::resolve`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Resolution {
+    /// `(dial, entry index)` of each entry that drives a dial, in file order.
+    pub dials: Vec<(DialUid, usize)>,
+    /// Entries whose dial is not online: a UID that is offline, a pattern
+    /// that matches none.
+    pub unmatched: Vec<usize>,
+    /// Patterns that match several dials, and dials several patterns match.
+    pub problems: Vec<String>,
+    /// The online dials those problems concern, which are left alone.
+    pub contested: BTreeSet<DialUid>,
+}
+impl Resolution {
+    /// The index of the entry driving `uid`.
+    pub fn entry(
+        &self,
+        uid: DialUid,
+    ) -> Option<usize> {
+        self.dials
+            .iter()
+            .find(|&&(dial, _)| dial == uid)
+            .map(|&(_, index)| index)
+    }
+    /// Where the entry driving `uid` stands in the file, counting from 1.
+    pub fn order(
+        &self,
+        uid: DialUid,
+    ) -> Option<usize> {
+        self.entry(uid).map(|index| index + 1)
+    }
+    /// Whether some entry drives `uid` or contends for it, so it is not
+    /// unconfigured.
+    pub fn claims(
+        &self,
+        uid: DialUid,
+    ) -> bool {
+        self.entry(uid).is_some() || self.contested.contains(&uid)
     }
 }
 
@@ -485,6 +661,12 @@ struct File {
     default_auto_range_aim: Option<Percent>,
     #[serde(default, skip_serializing_if = "LayoutPatch::is_empty")]
     face_layout: LayoutPatch,
+    /// Settings of `vu1ctl daemon`, and the CLI's `auto_serial`.
+    #[serde(default, skip_serializing_if = "toml::Table::is_empty")]
+    daemon: toml::Table,
+    /// Names for dial UIDs and UID patterns, used as `uid = "a:NAME"`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    aliases: BTreeMap<AliasName, DialMatch>,
     #[serde(default, rename = "dial", skip_serializing_if = "Vec::is_empty")]
     dials: Vec<DialFile>,
 }
@@ -517,7 +699,7 @@ enum Mode {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DialFile {
-    uid: DialUid,
+    uid: DialMatch,
     #[serde(default, skip_serializing_if = "is_false")]
     debug: bool,
     /// Settings to start from; the keys below override them.
@@ -562,6 +744,10 @@ struct DialFile {
     /// Needle percentage of a dial without an input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     value: Option<Percent>,
+    /// With an `interface` pattern, whether the interfaces it matches are
+    /// added up (the default) rather than more than one refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sum_interfaces: Option<bool>,
 }
 
 /// A dial's `face` or `auto_range`: a table, or `"none"` to drop what its
@@ -690,7 +876,7 @@ impl File {
             .iter()
             .map(|d| {
                 let preset = d.preset;
-                let uid = d.uid;
+                let uid = d.uid.clone();
                 let unwritable = |what: String| {
                     invalid(format!(
                         "dial {uid}: {what} cannot be written to the file"
@@ -730,7 +916,7 @@ impl File {
                             None,
                             None,
                             None,
-                            Some(network.interface.clone()),
+                            Some(network),
                         )
                     }
                     Some(input) => {
@@ -865,7 +1051,10 @@ impl File {
                     command,
                     file,
                     filter,
-                    interface,
+                    interface: interface.map(|network| network.interface.clone()),
+                    sum_interfaces: interface
+                        .filter(|network| !network.sum)
+                        .map(|_| false),
                     min,
                     max,
                     backlight,
@@ -905,6 +1094,8 @@ impl File {
             unconfigured: config.unconfigured,
             provision: config.provision,
             face_layout: config.face_layout,
+            daemon: config.daemon.clone(),
+            aliases: config.aliases.clone(),
             dials,
         })
     }
@@ -936,13 +1127,36 @@ impl File {
         }
         let lhm_url = self.lhm_url.unwrap_or_default();
         let base = resolve_base(self.face_layout)?;
+        for (name, target) in &self.aliases {
+            if let DialMatch::Alias(_) = target {
+                return Err(invalid(format!(
+                    "alias {name} names another alias; give a UID or UID pattern"
+                )));
+            }
+        }
         let mut dials: Vec<DialBinding> = Vec::with_capacity(self.dials.len());
+        let mut targets = BTreeMap::new();
         for dial in self.dials {
             let uid = dial.uid;
-            if dials.iter().any(|d| d.uid == uid) {
-                return Err(invalid(format!(
-                    "dial {uid} is configured more than once"
-                )));
+            let target = match &uid {
+                DialMatch::Alias(name) => {
+                    self.aliases.get(name).cloned().ok_or_else(|| {
+                        invalid(format!(
+                            "dial {uid}: no alias {name} in [aliases]"
+                        ))
+                    })?
+                }
+                other => other.clone(),
+            };
+            if let Some(earlier) = targets.insert(target.clone(), uid.clone()) {
+                return Err(invalid(if earlier == uid {
+                    format!("dial {uid} is configured more than once")
+                }
+                else {
+                    format!(
+                        "dial {uid} and dial {earlier} both name {target}; keep one entry"
+                    )
+                }));
             }
             let dial_error = |e: RpcError| {
                 invalid(format!(
@@ -961,11 +1175,19 @@ impl File {
                 dial.interface,
                 dial.preset.and_then(Preset::direction),
             ) {
-                (None, _) => None,
+                (None, _) => {
+                    if dial.sum_interfaces.is_some() {
+                        return Err(invalid(format!(
+                            "dial {uid}: sum_interfaces needs interface"
+                        )));
+                    }
+                    None
+                }
                 (Some(interface), Some(direction)) => {
                     Some(Input::Network(Network {
                         interface,
                         direction,
+                        sum: dial.sum_interfaces.unwrap_or(true),
                     }))
                 }
                 (Some(_), None) => {
@@ -1160,7 +1382,7 @@ impl File {
                 }
             };
             dials.push(
-                DialBinding::new(uid, input, backlight)
+                DialBinding::new(uid.clone(), input, backlight)
                     .map(|binding| binding.with_debug(dial.debug))
                     .map(|binding| binding.with_critical(dial.critical.into()))
                     .and_then(|binding| binding.with_preset(dial.preset))
@@ -1181,6 +1403,7 @@ impl File {
             sensors_timeout: self.sensors_timeout,
             sysfs_root,
             lhm_url,
+            aliases: self.aliases,
             dials,
             defaults: Defaults {
                 backlight: self.default_backlight,
@@ -1189,6 +1412,7 @@ impl File {
             unconfigured: self.unconfigured,
             provision: self.provision,
             default_aim: self.default_auto_range_aim,
+            daemon: self.daemon,
             face_layout: self.face_layout,
             base_layout: base,
         })

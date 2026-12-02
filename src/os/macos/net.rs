@@ -1,7 +1,10 @@
 //! Network counters and the default route from the routing socket's sysctl
 //! tables: 64-bit `if_data64` counters (`getifaddrs` has 32-bit ones that
 //! wrap) and the IPv4 routing table.
-use std::collections::BTreeSet;
+use std::collections::{
+    BTreeMap,
+    BTreeSet,
+};
 use std::ffi::{
     CStr,
     CString,
@@ -45,6 +48,28 @@ impl NetStats for RoutingSocket {
         .map_err(|e| format!("{name}: cannot read the interface list: {e}"))?;
         interface_counters(&table, index)
             .ok_or_else(|| format!("{name}: no such interface"))
+    }
+
+    fn all_counters(&self) -> Result<BTreeMap<Interface, (u64, u64)>, String> {
+        let table = sysctl([
+            libc::CTL_NET,
+            libc::PF_ROUTE,
+            0,
+            0,
+            libc::NET_RT_IFLIST2,
+            0,
+        ])
+        .map_err(|e| format!("cannot read the interface list: {e}"))?;
+        Ok(messages(&table)
+            .filter(|(kind, _)| *kind == libc::RTM_IFINFO2)
+            .filter_map(|(_, message)| header::<libc::if_msghdr2>(message))
+            .filter_map(|info| {
+                let name = interface_name(info.ifm_index)?;
+                let interface = Interface::try_from_str(&name).ok()?;
+                let data = info.ifm_data;
+                Some((interface, (data.ifi_ibytes, data.ifi_obytes)))
+            })
+            .collect())
     }
 
     fn default_route(&self) -> Result<Interface, String> {

@@ -9,7 +9,7 @@
 		<string>@HOME@/.local/bin/vu1ctl</string>
 		<string>daemon</string>
 		<string>--config</string>
-		<string>@HOME@/.config/vu1/config.toml</string>
+		<string>@HOME@/.config/vu1/vu1.toml</string>
 		<string>--state-dir</string>
 		<string>@HOME@/.local/state/vu1</string>
 	</array>

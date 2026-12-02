@@ -47,6 +47,7 @@ use super::input::{
     Input,
     Origin,
 };
+use super::matching::DialMatch;
 use super::network::{
     Interface,
     Network,
@@ -72,12 +73,11 @@ use super::{
 };
 use crate::args::{
     ColorNames,
-    dial_uid,
+    dial_match,
     parse_color,
     percent,
 };
 use crate::serial::backlight::Rgb;
-use crate::serial::device::DialUid;
 use crate::serial::needle::Percent;
 use crate::server::rpc::RpcError;
 use crate::server::target::Target;
@@ -142,8 +142,8 @@ pub enum SensorsCommand {
     ///
     /// A command runs without a shell and a file is read whole, once per tick; their output must be a number Rust can parse, or with --filter JSON that the jq filter reduces to one. Without a usable reading the dial shows ERROR and its needle stays at the last usable reading. Rewrites the config file without its comments.
     Bind {
-        /// Dial UID, from `vu1ctl dial list`; left out with --global
-        #[arg(add = crate::completion::UidCompletion::Uid)]
+        /// Dial UID from `vu1ctl dial list`, a UID pattern with `*`, or a:ALIAS; left out with --global
+        #[arg(add = crate::completion::UidCompletion::Dial)]
         uid: Option<String>,
         /// Sensor identifier as printed by `vu1ctl sensors list`, e.g. k10temp-pci-00c3/temp1_input; left out with --file or --command
         sensor: Option<String>,
@@ -275,17 +275,20 @@ pub enum SensorsCommand {
     ///
     /// The preset finds its sensor or network interface on this machine where that can be done reliably (`vu1ctl sensors presets` shows what each finds); --sensor or --interface names one instead, and fan-speed and temperature need --sensor. `bind`, `backlight`, `face` and `auto-range` then override single settings, which the file keeps next to `preset`. Keeps the dial's auto-range and own face layout values and replaces the rest. Rewrites the config file without its comments.
     Preset {
-        /// Dial UID, from `vu1ctl dial list`
-        #[arg(value_parser = dial_uid, add = crate::completion::UidCompletion::Uid)]
-        uid: DialUid,
+        /// Dial UID from `vu1ctl dial list`, a UID pattern with `*` matching one online dial, or a:ALIAS from [aliases]
+        #[arg(value_parser = dial_match, add = crate::completion::UidCompletion::Dial)]
+        uid: DialMatch,
         #[arg(value_enum)]
         preset: Preset,
         /// Sensor identifier to read instead of the one the preset finds, as printed by `vu1ctl sensors list`
         #[arg(long, conflicts_with = "interface")]
         sensor: Option<String>,
-        /// Network interface of net-in or net-out, e.g. wlan0, instead of the default route's
+        /// Network interface of net-in or net-out, e.g. wlan0, instead of the default route's; `*` matches any run of characters, e.g. 'enp*'
         #[arg(long)]
         interface: Option<String>,
+        /// With an --interface pattern: add up the interfaces it matches (true, the default), or refuse more than one (false)
+        #[arg(long, value_name = "BOOL", requires = "interface")]
+        sum_interfaces: Option<bool>,
         /// Draw the stock face with its icon for cpu-temp, gpu-temp, pump-speed and fan-speed, instead of a blank face with text
         #[arg(long)]
         icons: bool,
@@ -315,32 +318,34 @@ pub struct BacklightMode {
     rule: Vec<Rule>,
 }
 
-/// One configured dial by UID, or with --global every dial the command applies to.
-#[derive(Args, Clone, Copy)]
+/// One configured dial by UID, pattern or alias, or with --global every dial
+/// the command applies to.
+#[derive(Args, Clone)]
 pub struct Dials {
-    /// Dial UID, from `vu1ctl dial list`
-    #[arg(required_unless_present = "global", conflicts_with = "global", value_parser = dial_uid, add = crate::completion::UidCompletion::Uid)]
-    uid: Option<DialUid>,
+    /// Dial UID from `vu1ctl dial list`, a UID pattern with `*`, or a:ALIAS from [aliases]
+    #[arg(required_unless_present = "global", conflicts_with = "global", value_parser = dial_match, add = crate::completion::UidCompletion::Dial)]
+    uid: Option<DialMatch>,
     /// Apply to every dial in the configuration (face, auto-range, poll-interval: those with a bound input; preview: those with a face)
     #[arg(short = 'g', long)]
     global: bool,
 }
 impl Dials {
-    /// The given dial, or with --global every configured dial that `applies`.
+    /// The given dial as its entry names it, or with --global every
+    /// configured entry that `applies`.
     fn select(
-        self,
+        &self,
         config: &Config,
         applies: impl Fn(&DialBinding) -> bool,
         what: &str,
-    ) -> Result<Vec<DialUid>, RpcError> {
-        if let Some(uid) = self.uid {
-            return Ok(vec![uid]);
+    ) -> Result<Vec<DialMatch>, RpcError> {
+        if let Some(uid) = &self.uid {
+            return Ok(vec![config.key(uid.clone())]);
         }
         let uids: Vec<_> = config
             .dials
             .iter()
             .filter(|dial| applies(dial))
-            .map(|dial| dial.uid)
+            .map(|dial| dial.uid.clone())
             .collect();
         if uids.is_empty() {
             return Err(RpcError::validation(format!(
@@ -354,8 +359,8 @@ impl Dials {
 #[derive(Args)]
 pub struct LayoutArgs {
     /// Dial whose own values to set; without it, the default every face inherits
-    #[arg(conflicts_with = "global", value_parser = dial_uid, add = crate::completion::UidCompletion::Uid)]
-    uid: Option<DialUid>,
+    #[arg(conflicts_with = "global", value_parser = dial_match, add = crate::completion::UidCompletion::Dial)]
+    uid: Option<DialMatch>,
     /// Set the default every face inherits, the same as giving no UID
     #[arg(short = 'g', long)]
     global: bool,
@@ -366,36 +371,38 @@ pub struct LayoutArgs {
     values: LayoutPatch,
 }
 
-/// `FILE-UID.ext` beside `path`, for commands writing one file per dial.
+/// `FILE-DIAL.ext` beside `path`, for commands writing one file per dial; a
+/// pattern's `*` becomes `_` and an alias's `:` `-`.
 pub fn per_dial_path(
     path: &Path,
-    uid: DialUid,
+    uid: &DialMatch,
 ) -> PathBuf {
     let stem = path
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let dial = uid.to_string().replace('*', "_").replace(':', "-");
     path.with_file_name(match path.extension() {
         Some(extension) => {
-            format!("{stem}-{uid}.{}", extension.to_string_lossy())
+            format!("{stem}-{dial}.{}", extension.to_string_lossy())
         }
-        None => format!("{stem}-{uid}"),
+        None => format!("{stem}-{dial}"),
     })
 }
 
-/// Replaces each selected dial's binding by `change` and saves once. With
-/// --global, an error names its dial and nothing is saved.
+/// Replaces each selected entry's binding by `change` and saves once. With
+/// `global`, an error names its dial and nothing is saved.
 fn edit_each(
     path: &Path,
     config: &mut Config,
-    dials: Dials,
-    uids: Vec<DialUid>,
-    change: impl Fn(&Config, DialUid) -> Result<DialBinding, RpcError>,
+    global: bool,
+    uids: Vec<DialMatch>,
+    change: impl Fn(&Config, DialMatch) -> Result<DialBinding, RpcError>,
 ) -> Result<Value, RpcError> {
     let mut saved = Vec::with_capacity(uids.len());
     for uid in uids {
-        let binding = change(config, uid).map_err(|error| {
-            if dials.global {
+        let binding = change(config, uid.clone()).map_err(|error| {
+            if global {
                 RpcError {
                     message: format!("dial {uid}: {}", error.message),
                     ..error
@@ -409,7 +416,7 @@ fn edit_each(
         config.set_binding(binding);
     }
     config_store::save(path, config)?;
-    Ok(if dials.global {
+    Ok(if global {
         json!({"config": path, "bindings": saved})
     }
     else {
@@ -488,10 +495,12 @@ fn parse_slot(text: &str) -> Result<Slot, String> {
     Ok(Slot::Preset(preset, choice))
 }
 
-/// Interface `name` of a net-in or net-out dial.
+/// Interface `name` of a net-in or net-out dial, a pattern with `*` whose
+/// interfaces are added up with `sum`.
 fn interface_input(
     preset: Preset,
     name: &str,
+    sum: bool,
 ) -> Result<Input, RpcError> {
     let direction = preset.direction().ok_or_else(|| {
         RpcError::validation("an interface needs preset net-in or net-out")
@@ -504,6 +513,7 @@ fn interface_input(
     Ok(Input::Network(Network {
         interface,
         direction,
+        sum,
     }))
 }
 
@@ -512,12 +522,12 @@ fn interface_input(
 /// auto-range and own face layout values.
 fn preset_binding(
     config: &Config,
-    uid: DialUid,
+    uid: DialMatch,
     preset: Preset,
     input: Input,
     icons: bool,
 ) -> Result<DialBinding, RpcError> {
-    let existing = config.binding(uid);
+    let existing = config.entry(&uid);
     let timeout = existing
         .and_then(|binding| binding.timeout)
         .filter(|_| input.may_run_command());
@@ -595,7 +605,7 @@ pub fn execute(
                 }
                 (true, first, second) => (None, first.or(second)),
                 (false, Some(uid), sensor) => (
-                    Some(dial_uid(&uid).map_err(RpcError::validation)?),
+                    Some(dial_match(&uid).map_err(RpcError::validation)?),
                     sensor,
                 ),
                 (false, None, _) => {
@@ -646,8 +656,8 @@ pub fn execute(
                 }
             };
             let uids = dials.select(&config, |_| true, "dials")?;
-            edit_each(&path, &mut config, dials, uids, |config, uid| {
-                let existing = config.binding(uid);
+            edit_each(&path, &mut config, dials.global, uids, |config, uid| {
+                let existing = config.entry(&uid);
                 let preset = existing.and_then(|binding| binding.preset);
                 // A preset dial keeps its range unless --min and --max are given.
                 let kept = existing
@@ -690,7 +700,7 @@ pub fn execute(
             let mut config = Config::load_or_default(&path)?;
             let uids = dials.select(&config, |_| true, "dials")?;
             for uid in &uids {
-                if !config.remove(*uid) {
+                if !config.remove(uid) {
                     return Err(RpcError::validation(format!(
                         "dial {uid} has no entry in {}",
                         path.display()
@@ -724,8 +734,8 @@ pub fn execute(
                 Backlight::rules(mode.rule, fallback)?
             };
             let uids = dials.select(&config, |_| true, "dials")?;
-            edit_each(&path, &mut config, dials, uids, |config, uid| {
-                let existing = config.binding(uid);
+            edit_each(&path, &mut config, dials.global, uids, |config, uid| {
+                let existing = config.entry(&uid);
                 DialBinding::new(
                     uid,
                     existing.and_then(|binding| binding.input.clone()),
@@ -767,7 +777,7 @@ pub fn execute(
             // when some selected dial reads a sensor.
             let reads_sensor = uids.iter().any(|uid| {
                 config
-                    .binding(*uid)
+                    .entry(uid)
                     .and_then(|binding| binding.input.as_ref())
                     .is_some_and(|(input, _)| input.sensor().is_some())
             });
@@ -787,8 +797,8 @@ pub fn execute(
             else {
                 None
             };
-            edit_each(&path, &mut config, dials, uids, |config, uid| {
-                let binding = bound(config, uid)?;
+            edit_each(&path, &mut config, dials.global, uids, |config, uid| {
+                let binding = bound(config, &uid)?;
                 let face = if off {
                     None
                 }
@@ -860,7 +870,8 @@ pub fn execute(
             ..
         }) => {
             let mut config = Config::load_or_default(&path)?;
-            let binding = bound(&config, uid)?;
+            let uid = config.key(uid);
+            let binding = bound(&config, &uid)?;
             let face = binding.face.clone().ok_or_else(|| RpcError::validation(format!("dial {uid} has no generated face; enable it with `vu1ctl sensors face {uid}`")))?;
             let overrides = if reset {
                 LayoutPatch::default()
@@ -914,9 +925,9 @@ pub fn execute(
                 |dial| dial.input.is_some(),
                 "dial with a bound input",
             )?;
-            let given = |config: &Config, uid: DialUid| {
+            let given = |config: &Config, uid: &DialMatch| {
                 config
-                    .binding(uid)
+                    .entry(uid)
                     .and_then(|binding| binding.preset)
                     .and_then(Preset::auto_range)
             };
@@ -924,7 +935,7 @@ pub fn execute(
             // span; a ±10 % range only has one once the input has been read.
             let samples = if !off
                 && min_zoom.is_none()
-                && uids.iter().any(|uid| given(&config, *uid).is_none())
+                && uids.iter().any(|uid| given(&config, uid).is_none())
             {
                 bound_samples(
                     &config,
@@ -938,9 +949,9 @@ pub fn execute(
             else {
                 BTreeMap::new()
             };
-            edit_each(&path, &mut config, dials, uids, |config, uid| {
-                let binding = bound(config, uid)?;
-                let given = given(config, uid);
+            edit_each(&path, &mut config, dials.global, uids, |config, uid| {
+                let binding = bound(config, &uid)?;
+                let given = given(config, &uid);
                 let auto_range = if off {
                     None
                 }
@@ -993,8 +1004,8 @@ pub fn execute(
                 |dial| dial.input.is_some(),
                 "dial with a bound input",
             )?;
-            edit_each(&path, &mut config, dials, uids, |config, uid| {
-                bound(config, uid)?.with_poll_interval(every)
+            edit_each(&path, &mut config, dials.global, uids, |config, uid| {
+                bound(config, &uid)?.with_poll_interval(every)
             })
         }
         SensorsCommand::Preview { dials, output } => {
@@ -1012,7 +1023,7 @@ pub fn execute(
             )?;
             let mut written = Vec::with_capacity(uids.len());
             for uid in uids {
-                let binding = bound(&config, uid)?;
+                let binding = bound(&config, &uid)?;
                 let face = binding.face.as_ref()
                     .ok_or_else(|| RpcError::validation(format!("dial {uid} has no generated face; enable it with `vu1ctl sensors face {uid}`")))?;
                 let scale =
@@ -1023,7 +1034,7 @@ pub fn execute(
                     })?;
                 let png = face.render(scale, &binding.critical)?;
                 let file = if dials.global {
-                    per_dial_path(&output, uid)
+                    per_dial_path(&output, &uid)
                 }
                 else {
                     output.clone()
@@ -1095,6 +1106,7 @@ pub fn execute(
             preset,
             sensor,
             interface,
+            sum_interfaces,
             icons,
         } => {
             let mut config = Config::load_or_default(&path)?;
@@ -1105,7 +1117,11 @@ pub fn execute(
                     check_reported(&config, kind, &sensor)?;
                     Input::Sensor(sensor)
                 }
-                (None, Some(name)) => interface_input(preset, &name)?,
+                (None, Some(name)) => interface_input(
+                    preset,
+                    &name,
+                    sum_interfaces.unwrap_or(true),
+                )?,
                 (None, None) => preset
                     .input()
                     .ok_or_else(|| RpcError::validation(preset.missing()))?,
@@ -1115,6 +1131,7 @@ pub fn execute(
                     ));
                 }
             };
+            let uid = config.key(uid);
             let binding = preset_binding(&config, uid, preset, input, icons)?;
             // What the preset finds here, for the record; another machine may differ.
             let mut source = Source::from_config(&config, kind);
@@ -1171,8 +1188,10 @@ pub fn execute(
             let mut listed = listed?;
             closed?;
             // Dials with an entry first, in file order; the rest follow in bus order.
+            let resolution =
+                config.resolve(&listed.iter().map(|&(_, uid)| uid).collect());
             listed.sort_by_key(|&(index, uid)| {
-                let order = config.order(uid);
+                let order = resolution.order(uid);
                 (order.is_none(), order, index)
             });
             if slots.len() > listed.len() {
@@ -1204,8 +1223,10 @@ pub fn execute(
                     continue;
                 };
                 let input = match (choice, preset.direction()) {
-                    (Some(name), Some(_)) => interface_input(*preset, name)
-                        .map_err(|error| error.message),
+                    (Some(name), Some(_)) => {
+                        interface_input(*preset, name, true)
+                            .map_err(|error| error.message)
+                    }
                     (Some(sensor), None) => sensor
                         .parse::<SensorId>()
                         .and_then(|sensor| {
@@ -1254,8 +1275,13 @@ pub fn execute(
                 })
                 .collect();
             for (index, uid, preset, input) in assigned {
+                // The entry driving the dial, when one does, else a new one.
+                let key = resolution.entry(uid).map_or_else(
+                    || config.key_for(uid),
+                    |entry| config.dials[entry].uid.clone(),
+                );
                 let binding =
-                    preset_binding(&config, uid, preset, input, icons)?;
+                    preset_binding(&config, key, preset, input, icons)?;
                 let (input, _) =
                     binding.input.as_ref().expect("a preset dial has an input");
                 if let Some(entry) = described
@@ -1268,8 +1294,10 @@ pub fn execute(
                 config.set_binding(binding);
             }
             // New entries were appended as listed; report where each now stands.
+            let resolution =
+                config.resolve(&listed.iter().map(|&(_, uid)| uid).collect());
             for (entry, (_, uid)) in described.iter_mut().zip(&listed) {
-                entry["order"] = json!(config.order(*uid));
+                entry["order"] = json!(resolution.order(*uid));
             }
             config_store::save(&path, &config)?;
             Ok(json!({"config": path, "assigned": described}))
@@ -1315,6 +1343,7 @@ fn source_name(kind: SourceKind) -> &'static str {
         SourceKind::Sensors => "`sensors`",
         SourceKind::Hwmon => "hwmon",
         SourceKind::Smc => "SMC",
+        SourceKind::Windows => "Windows",
         SourceKind::Lhm => "LibreHardwareMonitor",
     }
 }
@@ -1455,9 +1484,9 @@ fn describe_layout(layout: Layout) -> Value {
 
 fn bound(
     config: &Config,
-    uid: DialUid,
+    uid: &DialMatch,
 ) -> Result<DialBinding, RpcError> {
-    config.binding(uid).cloned().ok_or_else(|| RpcError::validation(format!("dial {uid} has no entry; bind a sensor first with `vu1ctl sensors bind`")))
+    config.entry(uid).cloned().ok_or_else(|| RpcError::validation(format!("dial {uid} has no entry; bind a sensor first with `vu1ctl sensors bind`")))
 }
 
 /// The stock face matching a sensor, by chip driver and quantity.

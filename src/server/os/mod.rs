@@ -116,10 +116,10 @@ pub trait PrivateFs: Sync {
 
 /// Default locations; all are absolute.
 pub trait UserDirs: Sync {
-    /// Where the user's `config.toml` and `vu1.toml` live.
+    /// Where the user's `vu1.toml` lives.
     fn config_dir(&self) -> Result<PathBuf, String>;
-    /// Where machine-wide `config.toml` and `vu1.toml` live, those `install`
-    /// sets up; used for each file missing from `config_dir`.
+    /// Where the machine-wide `vu1.toml` lives, the one `install` sets up;
+    /// used when `config_dir` has none.
     fn machine_config_dir(&self) -> Result<PathBuf, String>;
     /// The daemon's state directory.
     fn state_dir(&self) -> Result<PathBuf, String>;

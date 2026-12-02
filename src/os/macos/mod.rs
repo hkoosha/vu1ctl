@@ -130,6 +130,17 @@ impl ServiceInstaller for Host {
     ) -> Result<Value, RpcError> {
         install::set_arguments(arguments)
     }
+    fn logs(
+        &self,
+        lines: Option<usize>,
+        follow: bool,
+    ) -> Result<(), RpcError> {
+        crate::log_file::print(
+            std::path::Path::new(install::LOG),
+            lines,
+            follow,
+        )
+    }
     fn service_name(&self) -> Option<&'static str> {
         None
     }

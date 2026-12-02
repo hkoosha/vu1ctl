@@ -1,14 +1,24 @@
 //! Windows host: child trees in Job Objects, `PATHEXT` lookup, IP Helper
-//! network counters, `GetSystemTimes` CPU times, LibreHardwareMonitor as the
-//! sensor source, the SCM service dispatcher and the service installer.
+//! network counters, `GetSystemTimes` CPU times, the `windows` sensor source
+//! (PawnIO, D3DKMT, storage and ACPI thermal zone readings) and
+//! LibreHardwareMonitor's, the SCM service dispatcher and the service
+//! installer.
 mod cpu;
+mod disk;
 mod exec;
+mod fetch;
+mod gpu;
 mod install;
 mod net;
+mod pawnio;
 mod process;
+mod sensors;
 mod service;
+mod thermal;
 
+use std::ffi::OsStr;
 use std::io;
+use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
@@ -41,6 +51,11 @@ use crate::server::rpc::RpcError;
 /// Longest interface alias (`NDIS_IF_MAX_STRING_SIZE`), in UTF-16 units.
 const MAX_ALIAS: usize = 256;
 
+/// `text` NUL-terminated in UTF-16, for wide-string APIs.
+fn wide(text: &OsStr) -> Vec<u16> {
+    text.encode_wide().chain([0]).collect()
+}
+
 /// Every capability of this crate on Windows.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Host;
@@ -62,7 +77,10 @@ impl Processes for Host {
 
 impl HardwareSensors for Host {
     fn sources(&self) -> &'static [SourceKind] {
-        &[SourceKind::Lhm]
+        &[
+            SourceKind::Windows,
+            SourceKind::Lhm,
+        ]
     }
     fn accepts(
         &self,
@@ -76,6 +94,7 @@ impl HardwareSensors for Host {
         config: &Config,
     ) -> Result<Box<dyn SensorBackend>, RpcError> {
         match kind {
+            SourceKind::Windows => Ok(Box::new(sensors::Native::new())),
             SourceKind::Lhm => Ok(Box::new(Lhm::new(
                 config.lhm_url.clone(),
                 config.command_timeout(),
@@ -83,8 +102,8 @@ impl HardwareSensors for Host {
             other => Err(RpcError::new(
                 "configuration",
                 format!(
-                    "sensor source {} is not available on Windows: use lhm",
-                    format!("{other:?}").to_lowercase()
+                    "sensor source {} is not available on Windows: use windows or lhm",
+                    other.name()
                 ),
             )),
         }
@@ -146,6 +165,13 @@ impl ServiceInstaller for Host {
         arguments: &[String],
     ) -> Result<Value, RpcError> {
         install::set_arguments(arguments)
+    }
+    fn logs(
+        &self,
+        lines: Option<usize>,
+        follow: bool,
+    ) -> Result<(), RpcError> {
+        install::logs(lines, follow)
     }
     fn service_name(&self) -> Option<&'static str> {
         Some(install::SERVICE)

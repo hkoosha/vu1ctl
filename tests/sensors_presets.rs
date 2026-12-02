@@ -75,6 +75,17 @@ impl NetStats for FakeNet {
             .copied()
             .ok_or_else(|| format!("{name}: no such interface"))
     }
+    fn all_counters(&self) -> Result<BTreeMap<Interface, (u64, u64)>, String> {
+        Ok(self
+            .bytes
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, counts)| {
+                (Interface::try_from_str(name).unwrap(), *counts)
+            })
+            .collect())
+    }
     fn default_route(&self) -> Result<Interface, String> {
         default_interface(&self.routes)
     }
@@ -276,6 +287,7 @@ fn the_default_route_names_the_interface() {
         Ok(Input::Network(Network {
             interface: Interface::try_from_str("eth0").unwrap(),
             direction: Direction::Transmit,
+            sum: true,
         }))
     );
     let tie = format!(
@@ -297,10 +309,12 @@ fn counters_give_megabits_per_second_between_reads() {
     let out = Network {
         interface: Interface::try_from_str("wlan0").unwrap(),
         direction: Direction::Transmit,
+        sum: true,
     };
     let missing = Network {
         interface: Interface::try_from_str("eth9").unwrap(),
         direction: Direction::Receive,
+        sum: true,
     };
     let mut counters = Counters::new(Box::new(stats.clone()));
     // The first read waits for a second one, so it already has a rate.
@@ -323,6 +337,55 @@ fn counters_give_megabits_per_second_between_reads() {
     stats.set("wlan0", 0, 5);
     let restarted = counters.rates(&BTreeSet::from([&out]));
     assert!(restarted[&out].as_ref().unwrap_err().contains("restarted"));
+}
+
+#[test]
+fn interface_patterns_add_up_what_they_match() {
+    let stats = FakeNet::default();
+    stats.set("enp3s0", 1_000_000, 0);
+    stats.set("enp4s0", 2_000_000, 0);
+    stats.set("wlan0", 9_000_000, 0);
+    let pattern = |sum| Network {
+        interface: Interface::try_from_str("enp*").unwrap(),
+        direction: Direction::Receive,
+        sum,
+    };
+    let (summed, single) = (pattern(true), pattern(false));
+    let mut counters = Counters::new(Box::new(stats.clone()));
+    let first = counters.rates(&BTreeSet::from([
+        &summed,
+        &single,
+    ]));
+    assert_eq!(first[&summed], Ok(SensorValue::try_make(0.0).unwrap()));
+    // Without summing, more than one match is refused, naming them.
+    let refused = first[&single].as_ref().unwrap_err();
+    assert!(
+        refused.contains("enp3s0, enp4s0")
+            && refused.contains("sum_interfaces"),
+        "{refused}"
+    );
+    // Both grow; an interface that appears only counts from its next read.
+    stats.set("enp3s0", 2_000_000, 0);
+    stats.set("enp4s0", 3_000_000, 0);
+    stats.set("enp5s0", 50_000_000, 0);
+    std::thread::sleep(Duration::from_millis(100));
+    let rate = counters.rates(&BTreeSet::from([&summed]))[&summed]
+        .as_ref()
+        .unwrap()
+        .raw();
+    // 16 Mbit over at least 0.1 s, nothing of wlan0 or enp5s0's first count.
+    assert!(rate > 1.0 && rate <= 160.0, "{rate}");
+    let none = Network {
+        interface: Interface::try_from_str("eth*").unwrap(),
+        direction: Direction::Receive,
+        sum: true,
+    };
+    let error = counters.rates(&BTreeSet::from([&none]))[&none].clone();
+    assert!(
+        error
+            .unwrap_err()
+            .contains("no network interface matches eth*")
+    );
 }
 
 #[test]
@@ -422,6 +485,7 @@ fn a_preset_dial_takes_the_preset_settings_and_writes_only_its_own() {
         Input::Network(Network {
             interface: Interface::try_from_str("wlan0").unwrap(),
             direction: Direction::Transmit,
+            sum: true,
         })
     );
     assert_eq!(bare.dials[0].face, None);

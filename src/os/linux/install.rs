@@ -12,7 +12,9 @@ use std::collections::BTreeMap;
 use std::ffi::CStr;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
+use std::process::Command;
 
 use serde_json::{
     Value,
@@ -36,6 +38,7 @@ use crate::os::unix::install::{
     require_machine_scope,
     run,
     storage,
+    succeeded,
 };
 use crate::server::rpc::RpcError;
 use crate::server::target::Target;
@@ -321,6 +324,35 @@ pub(super) fn control(action: ServiceAction) -> Result<Value, RpcError> {
         ],
     )?;
     status()
+}
+
+/// The journal of the unit, which also holds what systemd says about it.
+pub(super) fn logs(
+    lines: Option<usize>,
+    follow: bool,
+) -> Result<(), RpcError> {
+    let lines = format!(
+        "--lines={}",
+        lines.map_or_else(|| "all".to_owned(), |lines| lines.to_string())
+    );
+    let mut arguments = vec![
+        "--unit",
+        SERVICE,
+        "--no-pager",
+        lines.as_str(),
+    ];
+    if follow {
+        arguments.push("--follow");
+    }
+    // A closed stdout (SIGPIPE) ends it as success.
+    let status = Command::new("journalctl")
+        .args(&arguments)
+        .status()
+        .map_err(|e| RpcError::new("service", format!("journalctl: {e}")))?;
+    if status.signal() == Some(libc::SIGPIPE) {
+        return Ok(());
+    }
+    succeeded("journalctl", &arguments, status)
 }
 
 pub(super) fn set_arguments(arguments: &[String]) -> Result<Value, RpcError> {

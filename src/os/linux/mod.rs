@@ -80,7 +80,7 @@ impl HardwareSensors for Host {
             SourceKind::Hwmon => {
                 Ok(Box::new(hwmon::Hwmon::new(config.sysfs_root.clone())))
             }
-            SourceKind::Smc | SourceKind::Lhm => {
+            SourceKind::Smc | SourceKind::Windows | SourceKind::Lhm => {
                 Err(RpcError::validation(unavailable(kind)))
             }
         }
@@ -138,6 +138,13 @@ impl ServiceInstaller for Host {
         arguments: &[String],
     ) -> Result<Value, RpcError> {
         install::set_arguments(arguments)
+    }
+    fn logs(
+        &self,
+        lines: Option<usize>,
+        follow: bool,
+    ) -> Result<(), RpcError> {
+        install::logs(lines, follow)
     }
     fn service_name(&self) -> Option<&'static str> {
         None

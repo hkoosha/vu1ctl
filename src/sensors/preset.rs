@@ -52,11 +52,11 @@ use crate::os::NetStats;
 )]
 #[serde(rename_all = "kebab-case")]
 pub enum Preset {
-    /// CPU package temperature: k10temp, zenpower, coretemp, cpu_thermal, soc_thermal; LibreHardwareMonitor CPU Package or Core (Tctl/Tdie); SMC CPU proximity/die keys
+    /// CPU package temperature: k10temp, zenpower, coretemp (Linux, or Windows through PawnIO), cpu_thermal, soc_thermal; LibreHardwareMonitor CPU Package or Core (Tctl/Tdie); SMC CPU proximity/die keys
     CpuTemp,
     /// CPU utilisation in percent, of all logical CPUs together: /proc/stat, Mach host statistics or GetSystemTimes
     CpuLoad,
-    /// GPU temperature: amdgpu, nouveau, radeon, xe, LibreHardwareMonitor GPU Core, or nvidia-smi for NVIDIA's driver
+    /// GPU temperature: amdgpu, nouveau, radeon, xe, the WDDM driver's own (Windows), LibreHardwareMonitor GPU Core, or nvidia-smi for NVIDIA's driver
     GpuTemp,
     /// Water-cooling coolant temperature: a temperature labelled coolant, liquid or water
     CoolantTemp,
@@ -66,7 +66,7 @@ pub enum Preset {
     PumpSpeed,
     /// A fan's speed; needs `sensor`
     FanSpeed,
-    /// Drive temperature: NVMe Composite, drivetemp (SATA) or a LibreHardwareMonitor drive temperature
+    /// Drive temperature: NVMe Composite or drivetemp (Linux or Windows), or a LibreHardwareMonitor drive temperature
     DriveTemp,
     /// Any temperature; needs `sensor`
     Temperature,
@@ -211,7 +211,9 @@ const GPU_TEMP: &[Tier] = &[
     Tier::Sensor(|r, _| {
         r.id.chip().starts_with("lhm-gpu-nvidia-") && labelled(r, "GPU Core")
     }),
-    // NVIDIA's own driver has no hwmon chip; it goes before integrated graphics.
+    // Windows: what the WDDM driver reports, whatever the vendor.
+    Tier::Sensor(|r, _| driver(r) == "d3dkmt"),
+    // NVIDIA's driver has no hwmon chip; it goes before integrated graphics.
     Tier::NvidiaSmi,
     Tier::Sensor(|r, _| {
         driver(r) == "radeon" && subfeature(r) == "temp1_input"
@@ -340,10 +342,10 @@ impl Preset {
         };
         let looked = match self {
             Self::CpuTemp => {
-                "looked for k10temp and zenpower Tdie/Tctl, coretemp package, cpu_thermal and soc_thermal temperatures, LibreHardwareMonitor CPU Package and Core (Tctl/Tdie), and SMC CPU proximity/die keys"
+                "looked for k10temp and zenpower Tdie/Tctl, coretemp package (on Windows through PawnIO), cpu_thermal and soc_thermal temperatures, LibreHardwareMonitor CPU Package and Core (Tctl/Tdie), and SMC CPU proximity/die keys"
             }
             Self::GpuTemp => {
-                "looked for amdgpu, nouveau, radeon and xe temperatures, LibreHardwareMonitor GPU Core and for nvidia-smi on PATH"
+                "looked for amdgpu, nouveau, radeon and xe temperatures, Windows WDDM (D3DKMT) GPU temperatures, LibreHardwareMonitor GPU Core and for nvidia-smi on PATH"
             }
             Self::CoolantTemp => {
                 "looked for temperatures labelled coolant, liquid or water"
@@ -463,11 +465,12 @@ impl Preset {
         Ok(Input::Network(Network {
             interface,
             direction,
+            sum: true,
         }))
     }
     /// The range: min reads as 0 %, max as 100 %. Each spans a multiple of 4,
     /// so the numbers on the 25 %, 50 % and 75 % ticks are whole, except
-    /// the network rates' 0–1 Mbit/s, labelled 0.25, 0.5 and 0.75.
+    /// the network rates' 0–2 Mbit/s, labelled 0.5, 1 and 1.5.
     pub fn scale(self) -> Scale {
         let (min, max) = match self {
             Self::CpuTemp | Self::GpuTemp => (30.0, 90.0),
@@ -477,7 +480,7 @@ impl Preset {
             Self::FanSpeed => (0.0, 2000.0),
             Self::DriveTemp | Self::Temperature => (20.0, 80.0),
             Self::CpuLoad => (0.0, 100.0),
-            Self::NetIn | Self::NetOut => (0.0, 1.0),
+            Self::NetIn | Self::NetOut => (0.0, 2.0),
         };
         Scale::new(value(min), value(max)).expect("preset bounds differ")
     }
@@ -503,11 +506,15 @@ impl Preset {
         matches!(self, Self::CpuLoad).then(|| value(100.0))
     }
     /// Auto-range settings the preset turns on unless the dial gives its own
-    /// or `auto_range = "none"`: CPU load zooms in on light loads, at least
-    /// 0–8 %, and widens within 3 s of a burst, zooming back a minute later.
+    /// or `auto_range = "none"`, each widening within 3 s of a jump and
+    /// zooming back a minute later: CPU temperature to no less than 30 °C
+    /// across, CPU load to no less than 0–20 %, network rates to no less than
+    /// 0–2 Mbit/s.
     pub fn auto_range(self) -> Option<AutoRange> {
         let (window, settle, min_zoom) = match self {
-            Self::CpuLoad => (60, 3, 8.0),
+            Self::CpuTemp => (60, 3, 30.0),
+            Self::CpuLoad => (60, 3, 20.0),
+            Self::NetIn | Self::NetOut => (60, 3, 2.0),
             _ => return None,
         };
         Some(

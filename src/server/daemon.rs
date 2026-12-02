@@ -12,10 +12,10 @@ use std::time::{
 
 use serde_json::json;
 
+use crate::sensors::config::default_path;
 use crate::serial::controller::Controller;
 use crate::server::config::{
     Config,
-    default_config_path,
     default_state_dir,
 };
 use crate::server::http::run_listeners;
@@ -71,7 +71,7 @@ pub fn run(
 ) -> Result<(), RpcError> {
     let path = match config {
         Some(path) => path,
-        None => default_config_path()?,
+        None => default_path()?,
     };
     let root = match state_dir {
         Some(path) => path,

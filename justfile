@@ -31,7 +31,7 @@ test:
   cargo test
 
 test-windows:
-  docker build -f windows.Dockerfile .
+  docker build -f windows.Dockerfile --output type=cacheonly .
 
 clippy: fmt
   cargo clippy --offline --locked --frozen

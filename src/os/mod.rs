@@ -102,6 +102,10 @@ pub trait NetStats: Send + Debug {
         &self,
         interface: &Interface,
     ) -> Result<(u64, u64), String>;
+    /// Bytes `(received, transmitted)` of every interface so far, by name;
+    /// on Windows without its filter interfaces, which repeat their
+    /// adapter's counts.
+    fn all_counters(&self) -> Result<BTreeMap<Interface, (u64, u64)>, String>;
     /// The interface of the IPv4 default route with the lowest metric; an
     /// error says why there is none or which ones tie.
     fn default_route(&self) -> Result<Interface, String>;
@@ -186,8 +190,7 @@ pub trait ServiceInstaller: Sync {
     /// Validates a kept `vu1.toml` first. Windows: installs this executable,
     /// creates a missing `vu1.toml` and registers, configures and starts the
     /// SCM service `vu1`, which runs `sensors run` directly on the hub under
-    /// its virtual account; re-running updates it and removes the
-    /// `vu1-sensors` service of earlier versions. Linux and macOS: writes one
+    /// its virtual account; re-running updates it. Linux and macOS: writes one
     /// systemd unit or LaunchDaemon that runs `sensors run` directly on the
     /// hub, and its root-owned `vu1.toml` when missing; the service manager
     /// is not touched. Either way re-running restores the default definition.
@@ -212,6 +215,14 @@ pub trait ServiceInstaller: Sync {
         &self,
         arguments: &[String],
     ) -> Result<Value, RpcError>;
+    /// Writes the service's log to stdout: its last `lines` lines (all with
+    /// `None`), then with `follow` what it logs next until interrupted. The
+    /// log stays after `uninstall`, and reading it needs no elevation.
+    fn logs(
+        &self,
+        lines: Option<usize>,
+        follow: bool,
+    ) -> Result<(), RpcError>;
     /// The `--service NAME` the arguments must carry, when the service
     /// manager needs the process to register under its name (Windows).
     fn service_name(&self) -> Option<&'static str>;

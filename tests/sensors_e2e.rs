@@ -50,8 +50,9 @@ fn daemon_config(
     hub: &Hub,
     address: &str,
 ) -> PathBuf {
+    // The daemon's own vu1.toml, apart from the one `sensors` commands edit.
     let path = directory.join("daemon.toml");
-    std::fs::write(&path, format!("serial_port = {:?}\ntcp_bind = {address:?}\nupdate_interval_ms = 1\nserial_operation_timeout_ms = 2000\nshutdown_timeout_ms = 2000\n", hub.path.to_str().unwrap())).unwrap();
+    std::fs::write(&path, format!("[daemon]\nserial_port = {:?}\ntcp_bind = {address:?}\nupdate_interval_ms = 1\nserial_operation_timeout_ms = 2000\nshutdown_timeout_ms = 2000\n", hub.path.to_str().unwrap())).unwrap();
     path
 }
 /// A stand-in for lm-sensors printing `sensors -j` output, including its non-JSON `NaN`.
@@ -2264,6 +2265,71 @@ fn dials_stand_in_the_order_of_their_entries() {
     let saved = std::fs::read_to_string(&path).unwrap();
     assert!(
         saved.find(UID).unwrap() < saved.find(OFFLINE).unwrap(),
+        "{saved}"
+    );
+}
+
+#[test]
+fn an_alias_of_a_pattern_drives_the_one_dial_it_matches() {
+    let hub = Hub::new();
+    let directory = TempDir::new();
+    let path = directory.0.join("vu1.toml");
+    let config = path.to_str().unwrap();
+    let serial = hub.path.to_str().unwrap();
+    std::fs::write(
+        &path,
+        format!(
+            "version = 1\n\n[aliases]\nmine = \"{}*\"\n\n[[dial]]\nuid = \"a:mine\"\nvalue = 70\n",
+            &UID[..4]
+        ),
+    )
+    .unwrap();
+    let once = json(&[
+        "--json",
+        "-t",
+        serial,
+        "sensors",
+        "--config",
+        config,
+        "run",
+        "--once",
+    ]);
+    assert_eq!(once["bindings"][0]["uid"], UID, "{once}");
+    assert_eq!(
+        count(
+            &hub,
+            PERCENT,
+            &[
+                0,
+                70
+            ]
+        ),
+        1
+    );
+    let listed = json(&[
+        "--json",
+        "-t",
+        serial,
+        "--sensors-config",
+        config,
+        "dial",
+        "list",
+    ]);
+    assert_eq!(listed["dials"][0]["order"], 1, "{listed}");
+    // Editing by the alias changes its entry rather than adding one.
+    json(&[
+        "--json",
+        "sensors",
+        "--config",
+        config,
+        "preset",
+        "a:mine",
+        "cpu-load",
+    ]);
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(saved.matches("[[dial]]").count(), 1, "{saved}");
+    assert!(
+        saved.contains("uid = \"a:mine\"\npreset = \"cpu-load\""),
         "{saved}"
     );
 }

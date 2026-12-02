@@ -2,8 +2,9 @@
 //! range, needle, backlight and face, and deliver only what changed. A dial whose
 //! input has no usable reading shows ERROR, its needle left at the last reading
 //! that had one. What a dial does not set itself
-//! comes from the defaults; online dials without an entry go dark (see
-//! `Config::unconfigured_binding`).
+//! comes from the defaults. Entries naming a UID pattern drive the one online
+//! dial it matches (see `Config::resolve`); online dials no entry drives go
+//! dark (see `Config::unconfigured_binding`).
 use std::collections::{
     BTreeMap,
     BTreeSet,
@@ -40,6 +41,7 @@ use super::binding::{
 };
 use super::config::{
     Config,
+    Resolution,
     SourceKind,
 };
 use super::face::{
@@ -177,6 +179,8 @@ struct Stream<'a> {
     path: &'a Path,
     kind: Option<SourceKind>,
     config: Config,
+    /// Which dial each entry of `config` drives among `online`.
+    resolution: Resolution,
     stamp: Option<(SystemTime, u64)>,
     source: Source,
     output: Output,
@@ -191,9 +195,40 @@ struct Stream<'a> {
     report: Reporter,
 }
 
+/// The entry of `config` that drives `uid` by `resolution`.
+fn driven<'a>(
+    config: &'a Config,
+    resolution: &Resolution,
+    uid: DialUid,
+) -> Option<&'a DialBinding> {
+    resolution.entry(uid).map(|index| &config.dials[index])
+}
+
 impl Stream<'_> {
     fn source_kind(&self) -> SourceKind {
         self.kind.unwrap_or(self.config.source)
+    }
+    /// Works out again which dial each entry drives, reporting patterns that
+    /// match several dials.
+    fn resolve(&mut self) {
+        self.resolution = self.config.resolve(&self.online);
+        if self.resolution.problems.is_empty() {
+            self.report.clear("dial entries");
+        }
+        else {
+            self.report.problem(
+                "dial entries",
+                format!(
+                    "leaving dials alone: {}",
+                    self.resolution.problems.join("; ")
+                ),
+            );
+        }
+    }
+    /// Whether some entry's dial is not online, which provisioning may bring
+    /// back.
+    fn missing(&self) -> bool {
+        !self.resolution.unmatched.is_empty()
     }
     /// Applies an edited config; an invalid edit keeps the previous one active.
     /// Nothing is reset: each dial gets only what now differs from what it last
@@ -208,18 +243,27 @@ impl Stream<'_> {
         match Config::load(self.path) {
             Ok(config) => {
                 let previous = std::mem::replace(&mut self.config, config);
+                let before = self.resolution.clone();
+                self.resolve();
+                let (config, after) = (&self.config, &self.resolution);
                 self.trackers.retain(|uid, _| {
-                    match (previous.binding(*uid), self.config.binding(*uid)) {
+                    match (
+                        driven(&previous, &before, *uid),
+                        driven(config, after, *uid),
+                    ) {
                         (Some(old), Some(new)) => {
                             old.input == new.input
                                 && auto_range(old, &previous)
-                                    == auto_range(new, &self.config)
+                                    == auto_range(new, config)
                         }
                         _ => false,
                     }
                 });
                 self.anchors.retain(|uid, _| {
-                    match (previous.binding(*uid), self.config.binding(*uid)) {
+                    match (
+                        driven(&previous, &before, *uid),
+                        driven(config, after, *uid),
+                    ) {
                         (Some(old), Some(new)) => {
                             old.input == new.input
                                 && matches!(
@@ -248,6 +292,7 @@ impl Stream<'_> {
             self.sent.remove(uid);
         }
         self.online = online;
+        self.resolve();
         Ok(())
     }
     /// Reads every bound input, except those only dials in `held` read.
@@ -255,18 +300,19 @@ impl Stream<'_> {
         &mut self,
         held: &BTreeMap<DialUid, Result<SensorValue, String>>,
     ) -> BTreeMap<Input, Result<SensorValue, String>> {
-        super::sample(
-            &mut self.source,
-            self.config
-                .dials
-                .iter()
-                .filter(|dial| !held.contains_key(&dial.uid))
-                .filter_map(|dial| {
-                    dial.input.as_ref().map(|(input, _)| {
-                        (input, dial.debug, self.config.input_timeout(dial))
-                    })
-                }),
-        )
+        let config = &self.config;
+        let inputs = self
+            .resolution
+            .dials
+            .iter()
+            .filter(|(uid, _)| !held.contains_key(uid))
+            .filter_map(|&(_, index)| {
+                let dial = &config.dials[index];
+                dial.input.as_ref().map(|(input, _)| {
+                    (input, dial.debug, config.input_timeout(dial))
+                })
+            });
+        super::sample(&mut self.source, inputs)
     }
     /// The readings of dials whose `poll_interval` has not passed since their
     /// input was last read; a changed input or interval reads it again.
@@ -274,22 +320,22 @@ impl Stream<'_> {
         &mut self,
         now: Instant,
     ) -> BTreeMap<DialUid, Result<SensorValue, String>> {
-        let config = &self.config;
+        let (config, resolution) = (&self.config, &self.resolution);
         self.held.retain(|uid, _| {
-            config
-                .binding(*uid)
+            driven(config, resolution, *uid)
                 .is_some_and(|binding| binding.poll_interval.is_some())
         });
-        config
+        resolution
             .dials
             .iter()
-            .filter_map(|binding| {
+            .filter_map(|&(uid, index)| {
+                let binding = &config.dials[index];
                 let (input, _) = binding.input.as_ref()?;
-                let held = self.held.get(&binding.uid)?;
+                let held = self.held.get(&uid)?;
                 (held.input == *input
                     && Some(held.poll_interval) == binding.poll_interval
                     && now < held.until)
-                    .then(|| (binding.uid, held.reading.clone()))
+                    .then(|| (uid, held.reading.clone()))
             })
             .collect()
     }
@@ -303,12 +349,24 @@ impl Stream<'_> {
         let unconfigured: Vec<DialBinding> = self
             .online
             .iter()
+            .filter(|uid| !self.resolution.claims(**uid))
             .filter_map(|uid| self.config.unconfigured_binding(*uid))
             .collect();
-        let mut outcomes =
-            Vec::with_capacity(self.config.dials.len() + unconfigured.len());
-        for binding in self.config.dials.iter().chain(&unconfigured) {
-            let uid = binding.uid;
+        let mut outcomes = Vec::with_capacity(
+            self.resolution.dials.len() + unconfigured.len(),
+        );
+        let driven: Vec<(DialUid, &DialBinding)> = self
+            .resolution
+            .dials
+            .iter()
+            .map(|&(uid, index)| (uid, &self.config.dials[index]))
+            .chain(unconfigured.iter().map(|binding| {
+                let uid =
+                    binding.uid.uid().expect("an unconfigured dial has a UID");
+                (uid, binding)
+            }))
+            .collect();
+        for (uid, binding) in driven {
             let reading = binding.input.as_ref().map(|(input, _)| {
                 if let Some(reading) = held.get(&uid) {
                     return reading.clone();
@@ -574,6 +632,7 @@ pub fn run(
         path,
         kind,
         stamp: stamp(path),
+        resolution: config.resolve(&BTreeSet::new()),
         config,
         source,
         output,
@@ -610,11 +669,7 @@ fn run_once(
             Provisioning::Forced => true,
             Provisioning::Default => {
                 let online = stream.output.online()?;
-                stream
-                    .config
-                    .dials
-                    .iter()
-                    .any(|dial| !online.contains(&dial.uid))
+                !stream.config.resolve(&online).unmatched.is_empty()
             }
         };
         if provision {
@@ -623,6 +678,14 @@ fn run_once(
         }
     }
     stream.refresh()?;
+    // Which dial a pattern means is not guessed: no dial is updated.
+    if !stream.resolution.problems.is_empty() {
+        return Err(RpcError::validation(format!(
+            "{}: {}",
+            stream.path.display(),
+            stream.resolution.problems.join("; ")
+        )));
+    }
     let outcomes = stream.tick();
     let total = outcomes.len();
     let mut bindings = Vec::with_capacity(total);
@@ -664,12 +727,14 @@ fn run_once(
         if !matches!(status, "unchanged" | "delivered") {
             failed += 1;
         }
-        let input = stream.config.binding(uid).and_then(|binding| {
-            binding
-                .input
-                .as_ref()
-                .map(|(input, _)| stream.source.describe(input))
-        });
+        let input = driven(&stream.config, &stream.resolution, uid).and_then(
+            |binding| {
+                binding
+                    .input
+                    .as_ref()
+                    .map(|(input, _)| stream.source.describe(input))
+            },
+        );
         bindings.push(json!({"uid": uid, "input": input, "value": value, "min": scale.map(|scale| scale.min()), "max": scale.map(|scale| scale.max()), "percent": percent, "color": color, "status": status, "error": error}));
     }
     let result = json!({"source": stream.source.kind(), "bindings": bindings});
@@ -704,6 +769,7 @@ fn run_loop(
                     // A reconnected daemon may have restarted with zeroed dials.
                     stream.sent.clear();
                     stream.online.clear();
+                    stream.resolve();
                     backoff = RECONNECT_MIN;
                     next_refresh = now;
                 }
@@ -715,11 +781,7 @@ fn run_loop(
             }
         }
         if stream.output.connected() {
-            let missing = stream
-                .config
-                .dials
-                .iter()
-                .any(|dial| !stream.online.contains(&dial.uid));
+            let missing = stream.missing();
             let provisioning =
                 Provisioning::chosen(provisioning, &stream.config);
             let wanted = match provisioning {

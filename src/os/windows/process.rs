@@ -54,14 +54,26 @@ use super::super::{
 const KILLED: u32 = 1;
 
 /// An owned kernel handle, closed on drop.
-struct Handle(HANDLE);
+pub(super) struct Handle(HANDLE);
 impl Handle {
     /// `raw`, or the last OS error when it is null or invalid.
-    fn new(raw: HANDLE) -> io::Result<Self> {
+    pub(super) fn new(raw: HANDLE) -> io::Result<Self> {
         if raw.is_null() || raw == INVALID_HANDLE_VALUE {
             return Err(io::Error::last_os_error());
         }
         Ok(Self(raw))
+    }
+    /// The handle, still owned by `self`.
+    pub(super) fn raw(&self) -> HANDLE {
+        self.0
+    }
+}
+impl std::fmt::Debug for Handle {
+    fn fmt(
+        &self,
+        f: &mut std::fmt::Formatter<'_>,
+    ) -> std::fmt::Result {
+        write!(f, "Handle({:p})", self.0)
     }
 }
 impl Drop for Handle {

@@ -11,6 +11,7 @@ use clap::builder::{
     TypedValueParser,
 };
 
+use crate::sensors::matching::DialMatch;
 use crate::serial::backlight::{
     ColorChannel,
     Rgb,
@@ -83,6 +84,16 @@ pub fn dial_uid(text: &str) -> Result<DialUid, String> {
     text.trim().parse().map_err(|_| {
         format!(
             "`{text}` is not a dial UID: give its 24 hexadecimal characters, as `vu1ctl dial list` shows them"
+        )
+    })
+}
+
+/// `text` as the dial of a `[[dial]]` entry: a UID, a UID pattern with `*`,
+/// or `a:ALIAS`.
+pub fn dial_match(text: &str) -> Result<DialMatch, String> {
+    text.trim().parse().map_err(|_| {
+        format!(
+            "`{text}` is not a dial: give its 24 hexadecimal characters as `vu1ctl dial list` shows them, a pattern of them with `*`, or a:ALIAS from [aliases]"
         )
     })
 }

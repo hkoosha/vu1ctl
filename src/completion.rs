@@ -24,6 +24,7 @@ use crate::sensors::config::{
     self,
     Config,
 };
+use crate::sensors::matching::DialMatch;
 
 /// The private shell callback switch; checked before CLI parsing or logging.
 pub const ENV: &str = "_VU1CTL_COMPLETE";
@@ -157,6 +158,8 @@ fn protect_values(
 pub enum UidCompletion {
     Uid,
     UidOrColor,
+    /// A `[[dial]]` entry's dial: a UID or `a:ALIAS`.
+    Dial,
 }
 impl ArgExt for UidCompletion {}
 
@@ -241,14 +244,26 @@ fn candidates(
         return Vec::new();
     };
     let mut candidates = Vec::new();
-    if current.len() <= 24
-        && current.bytes().all(|byte| byte.is_ascii_hexdigit())
-        && let Some(config) = path.and_then(|path| Config::load(path).ok())
-    {
-        for dial in config.dials {
-            let uid = dial.uid.to_string();
-            if uid[..current.len()].eq_ignore_ascii_case(current) {
-                candidates.push(CompletionCandidate::new(uid));
+    if let Some(config) = path.and_then(|path| Config::load(path).ok()) {
+        // UIDs the entries name, directly or through an alias.
+        if current.len() <= 24
+            && current.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            for dial in &config.dials {
+                if let Some(DialMatch::Uid(uid)) = config.target(&dial.uid) {
+                    let uid = uid.to_string();
+                    if uid[..current.len()].eq_ignore_ascii_case(current) {
+                        candidates.push(CompletionCandidate::new(uid));
+                    }
+                }
+            }
+        }
+        if matches!(kind, UidCompletion::Dial) {
+            for name in config.aliases.keys() {
+                let alias = format!("{}{name}", DialMatch::ALIAS);
+                if alias.starts_with(current) {
+                    candidates.push(CompletionCandidate::new(alias));
+                }
             }
         }
     }

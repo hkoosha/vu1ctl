@@ -12,7 +12,11 @@ use std::net::{
     TcpStream,
     UdpSocket,
 };
-use std::path::PathBuf;
+use std::ops::Deref;
+use std::path::{
+    Path,
+    PathBuf,
+};
 use std::sync::atomic::{
     AtomicBool,
     AtomicU64,
@@ -249,16 +253,31 @@ pub fn listen(
         }
     }
 }
+/// The harness state directory, removed when dropped. Declared after
+/// `service` in `Harness` so the store's open owner lock is released first:
+/// Windows refuses to delete an open file.
+pub struct Root(PathBuf);
+impl Deref for Root {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+impl Drop for Root {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 pub struct Harness {
     pub service: Service,
     pub config: Config,
     pub stop: Arc<AtomicBool>,
     pub handles: Vec<thread::JoinHandle<()>>,
-    pub root: PathBuf,
+    pub root: Root,
 }
 impl Harness {
     pub fn new(unix: bool) -> Self {
-        let root = root();
+        let root = Root(root());
         let (controller, _) = controller(false);
         let store = Store::open(
             &root,
@@ -323,7 +342,7 @@ impl Drop for Harness {
             .controller()
             .shutdown(false, Duration::from_secs(2))
             .unwrap();
-        let _ = fs::remove_dir_all(&self.root);
+        // `root` is removed after this, once the fields have dropped.
     }
 }
 pub fn http_response(reader: &mut impl BufRead) -> (u16, Value) {

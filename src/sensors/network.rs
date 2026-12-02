@@ -1,6 +1,6 @@
-//! Network throughput: an interface's byte counter, as the OS reports it,
-//! turned into a rate between two reads, and the interface of the default
-//! route.
+//! Network throughput: an interface's byte counter, or the sum of those of
+//! the interfaces a pattern with `*` matches, as the OS reports it, turned
+//! into a rate between two reads, and the interface of the default route.
 use std::collections::{
     BTreeMap,
     BTreeSet,
@@ -13,6 +13,10 @@ use std::{
 
 use super::PRIME;
 use super::binding::SensorValue;
+use super::matching::{
+    glob_matches,
+    is_glob,
+};
 use crate::os::{
     HardwareSensors,
     NetStats,
@@ -20,7 +24,8 @@ use crate::os::{
 
 /// A network interface name as this OS accepts it: on Linux and macOS the
 /// kernel's rule (1..=15 bytes, not `.` or `..`, without `/`, `:` or
-/// whitespace), on Windows the interface alias.
+/// whitespace), on Windows the interface alias. In a dial's `interface`, `*`
+/// stands for any run of characters.
 #[typekin::text(valid = valid_interface, error = InterfaceError, with = serde)]
 pub struct Interface(String);
 fn valid_interface(name: &str) -> bool {
@@ -36,11 +41,15 @@ pub enum Direction {
     Transmit,
 }
 
-/// Throughput of one interface in one direction, in Mbit/s.
+/// Throughput in one direction, in Mbit/s, of an interface, or of the ones
+/// a pattern with `*` matches: one, or with `sum` all of them added up.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Network {
     pub interface: Interface,
     pub direction: Direction,
+    /// Whether several interfaces a pattern matches are added up rather than
+    /// refused.
+    pub sum: bool,
 }
 impl fmt::Display for Network {
     fn fmt(
@@ -51,19 +60,26 @@ impl fmt::Display for Network {
             Direction::Receive => "receive",
             Direction::Transmit => "transmit",
         };
-        write!(
-            f,
-            "{direction} rate of interface {}",
-            self.interface.as_str()
-        )
+        let name = self.interface.as_str();
+        if is_glob(name) {
+            write!(f, "{direction} rate of interfaces {name}")?;
+            if self.sum {
+                f.write_str(" (summed)")?;
+            }
+            Ok(())
+        }
+        else {
+            write!(f, "{direction} rate of interface {name}")
+        }
     }
 }
 
-/// The last counter value of each interface read, to rate the next one against.
+/// The last counts of each network read, by interface, to rate the next ones
+/// against.
 #[derive(Debug)]
 pub struct Counters {
     stats: Box<dyn NetStats>,
-    last: BTreeMap<Network, (Instant, u64)>,
+    last: BTreeMap<Network, (Instant, BTreeMap<Interface, u64>)>,
 }
 impl Counters {
     pub fn new(stats: Box<dyn NetStats>) -> Self {
@@ -76,16 +92,44 @@ impl Counters {
     pub fn stats(&self) -> &dyn NetStats {
         &*self.stats
     }
+    /// The network's count in its direction, by interface: its interface's,
+    /// or those of the interfaces its pattern matches.
     fn read(
         &self,
         network: &Network,
-    ) -> Result<u64, String> {
-        let (received, transmitted) =
-            self.stats.counters(&network.interface)?;
-        Ok(match network.direction {
+    ) -> Result<BTreeMap<Interface, u64>, String> {
+        let pick = |(received, transmitted): (u64, u64)| match network.direction
+        {
             Direction::Receive => received,
             Direction::Transmit => transmitted,
-        })
+        };
+        let pattern = network.interface.as_str();
+        if !is_glob(pattern) {
+            let counters = self.stats.counters(&network.interface)?;
+            return Ok(BTreeMap::from([
+                (network.interface.clone(), pick(counters)),
+            ]));
+        }
+        let matching: BTreeMap<Interface, u64> = self
+            .stats
+            .all_counters()?
+            .into_iter()
+            .filter(|(name, _)| glob_matches(pattern, name.as_str()))
+            .map(|(name, counters)| (name, pick(counters)))
+            .collect();
+        match matching.len() {
+            0 => Err(format!("no network interface matches {pattern}")),
+            1 => Ok(matching),
+            _ if network.sum => Ok(matching),
+            _ => Err(format!(
+                "interfaces {} match {pattern}; set sum_interfaces = true to add them up, or name one",
+                matching
+                    .keys()
+                    .map(Interface::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+        }
     }
     /// Forgets the counters of networks not in `networks` and reads those of
     /// networks read for the first time; whether it read any.
@@ -97,18 +141,18 @@ impl Counters {
         let mut primed = false;
         for network in networks {
             if !self.last.contains_key(*network)
-                && let Ok(bytes) = self.read(network)
+                && let Ok(counts) = self.read(network)
             {
                 self.last
-                    .insert((*network).clone(), (Instant::now(), bytes));
+                    .insert((*network).clone(), (Instant::now(), counts));
                 primed = true;
             }
         }
         primed
     }
-    /// Mbit/s since each network's previous read. Networks read for the first
-    /// time are read twice, `PRIME` apart; counters of networks not asked for
-    /// are forgotten.
+    /// Mbit/s since each network's previous read, over the interfaces read
+    /// both times. Networks read for the first time are read twice, `PRIME`
+    /// apart; counters of networks not asked for are forgotten.
     pub fn rates(
         &mut self,
         networks: &BTreeSet<&Network>,
@@ -124,32 +168,57 @@ impl Counters {
                         self.last.remove(*network);
                         Err(error)
                     }
-                    Ok(bytes) => {
+                    Ok(counts) => {
                         let now = Instant::now();
-                        match self.last.insert((*network).clone(), (now, bytes)) {
-                            Some((at, before)) if bytes >= before => {
-                                let seconds =
-                                    now.duration_since(at).as_secs_f64();
-                                let mbits = (bytes - before) as f64 * 8.0
-                                    / 1e6
-                                    / seconds;
-                                SensorValue::try_make(mbits).map_err(|_| {
-                                    format!("{network}: no rate over {seconds} s")
-                                })
+                        let rate = match self.last.get(*network) {
+                            Some((at, before)) => {
+                                rate(network, &counts, before, now - *at)
                             }
-                            Some(_) => Err(format!(
-                                "{network}: the byte counter restarted; the rate resumes next tick"
-                            )),
                             None => Err(format!(
                                 "{network}: no earlier count to rate against"
                             )),
-                        }
+                        };
+                        self.last.insert((*network).clone(), (now, counts));
+                        rate
                     }
                 };
                 ((*network).clone(), rate)
             })
             .collect()
     }
+}
+
+/// Mbit/s over `elapsed` from the `before` counts to `counts`, of the
+/// interfaces in both: one that appeared since counts from the next read.
+fn rate(
+    network: &Network,
+    counts: &BTreeMap<Interface, u64>,
+    before: &BTreeMap<Interface, u64>,
+    elapsed: std::time::Duration,
+) -> Result<SensorValue, String> {
+    let mut bytes = 0u64;
+    let mut compared = false;
+    for (interface, count) in counts {
+        let Some(earlier) = before.get(interface)
+        else {
+            continue;
+        };
+        if count < earlier {
+            return Err(format!(
+                "{network}: the byte counter of {} restarted; the rate resumes next tick",
+                interface.as_str()
+            ));
+        }
+        bytes = bytes.saturating_add(count - earlier);
+        compared = true;
+    }
+    if !compared {
+        return Err(format!("{network}: no earlier count to rate against"));
+    }
+    let seconds = elapsed.as_secs_f64();
+    let mbits = bytes as f64 * 8.0 / 1e6 / seconds;
+    SensorValue::try_make(mbits)
+        .map_err(|_| format!("{network}: no rate over {seconds} s"))
 }
 
 /// The interface of the IPv4 default route in `/proc/net/route` text: the up

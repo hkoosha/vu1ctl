@@ -1,6 +1,9 @@
 //! Network counters and the default route through the IP Helper API:
 //! interfaces are named by alias (`Ethernet`, `Wi-Fi 2`).
-use std::collections::BTreeSet;
+use std::collections::{
+    BTreeMap,
+    BTreeSet,
+};
 use std::{
     ptr,
     slice,
@@ -28,6 +31,8 @@ use crate::sensors::network::Interface;
 
 /// Room for the longest alias and its terminating NUL.
 const ALIAS_UNITS: usize = super::MAX_ALIAS + 1;
+/// `MIB_IF_ROW2`'s FilterInterface flag, in `InterfaceAndOperStatusFlags`.
+const FILTER: u8 = 1 << 1;
 
 /// Counters from `GetIfTable2`, the default route from `GetIpForwardTable2`.
 #[derive(Debug)]
@@ -55,6 +60,23 @@ impl NetStats for IpHelper {
             })
             .ok_or_else(|| format!("no network interface named {wanted:?}"))?;
         Ok((row.InOctets, row.OutOctets))
+    }
+    /// Every interface by alias, without the filter interfaces stacked on
+    /// an adapter, which repeat its counts.
+    fn all_counters(&self) -> Result<BTreeMap<Interface, (u64, u64)>, String> {
+        let table = IfTable::get()?;
+        Ok(table
+            .rows()
+            .iter()
+            .filter(|row| {
+                row.InterfaceAndOperStatusFlags._bitfield & FILTER == 0
+            })
+            .filter_map(|row| {
+                let interface =
+                    Interface::try_from_str(&alias(&row.Alias)?).ok()?;
+                Some((interface, (row.InOctets, row.OutOctets)))
+            })
+            .collect())
     }
     /// The interface of the `0.0.0.0/0` route with the lowest route plus
     /// interface metric, as Windows chooses it.

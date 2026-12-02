@@ -87,7 +87,7 @@ impl Target {
         Ok(Self::Tcp { host, port })
     }
 
-    /// `--auto-serial`, or `auto_serial = true` in config.toml for commands
+    /// `--auto-serial`, or `auto_serial = true` in vu1.toml's `[daemon]` for commands
     /// given no target: the only USB discovery the CLI performs, never a
     /// fallback for a failed target.
     pub fn auto_serial() -> Result<Self, RpcError> {

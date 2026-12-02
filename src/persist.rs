@@ -51,16 +51,17 @@ pub fn persist(
     config_store::save(path, &config).map(|_| ())
 }
 
-/// Changes one setting of `uid`'s entry, creating it if needed; an entry left
-/// with nothing of its own is removed.
+/// Changes one setting of `uid`'s entry (by its UID or an alias of it),
+/// creating one if needed; an entry left with nothing of its own is removed.
 fn apply(
     config: &mut Config,
     uid: DialUid,
     change: Change,
 ) -> Result<(), RpcError> {
-    let mut binding = match config.binding(uid) {
+    let key = config.key_for(uid);
+    let mut binding = match config.entry(&key) {
         Some(binding) => binding.clone(),
-        None => DialBinding::new(uid, None, Backlight::Inherit)?,
+        None => DialBinding::new(key.clone(), None, Backlight::Inherit)?,
     };
     match change {
         Change::Backlight(color) => {
@@ -75,7 +76,7 @@ fn apply(
         && binding.critical.is_empty()
         && !binding.debug
     {
-        config.remove(uid);
+        config.remove(&key);
     }
     else {
         config.set_binding(binding);

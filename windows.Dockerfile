@@ -42,4 +42,11 @@ RUN --mount=type=cache,target=/opt/cargo/registry \
     --mount=type=cache,target=/opt/cargo/git \
     --mount=type=cache,target=/src/target \
     cargo xwin test --locked --target x86_64-pc-windows-msvc \
- && cargo xwin test --locked --target x86_64-pc-windows-msvc --features tls
+ && cargo xwin test --locked --target x86_64-pc-windows-msvc --features tls \
+ && touch /tests-passed
+
+# The exported image: only an empty marker file. Copying it makes the test
+# stage run while keeping its toolchain, sources and Wine prefix out of the
+# export.
+FROM scratch
+COPY --from=test /tests-passed /

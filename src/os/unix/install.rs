@@ -25,6 +25,7 @@ use std::os::unix::fs::{
 use std::path::Path;
 use std::process::{
     Command,
+    ExitStatus,
     Stdio,
 };
 
@@ -47,10 +48,18 @@ pub(in crate::os) fn storage(
 }
 
 /// Linux and macOS install a machine-wide service only: its configuration
-/// must not be something a user account can change.
+/// must not be something a user account can change. PawnIO is a Windows
+/// driver.
 pub(in crate::os) fn require_machine_scope(
     options: &Options
 ) -> Result<(), RpcError> {
+    if options.pawnio() {
+        return Err(RpcError::validation(
+            "--with-pawnio, --insecure and the other PawnIO options are for \
+             Windows, where they install PawnIO; Linux reads CPU sensors \
+             through hwmon and macOS through the SMC",
+        ));
+    }
     match options.scope {
         Some(Scope::User) => Err(RpcError::validation(
             "--scope user is for Windows; on Linux and macOS install sets up a \
@@ -212,6 +221,15 @@ pub(in crate::os) fn run(
         .stdout(Stdio::null())
         .status()
         .map_err(|e| RpcError::new("service", format!("{program}: {e}")))?;
+    succeeded(program, arguments, status)
+}
+
+/// Succeeds when `status` reports success, else names what failed.
+pub(in crate::os) fn succeeded(
+    program: &str,
+    arguments: &[&str],
+    status: ExitStatus,
+) -> Result<(), RpcError> {
     if status.success() {
         Ok(())
     }

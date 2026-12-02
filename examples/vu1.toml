@@ -1,4 +1,4 @@
-# vu1ctl sensors configuration: vu1.toml in the user's vu1 config directory
+# vu1ctl configuration: vu1.toml in the user's vu1 config directory
 # ($XDG_CONFIG_HOME/vu1 on Linux and macOS, %APPDATA%\vu1 on Windows) when it
 # exists there, else in the machine one (/etc/vu1, /Library/Application
 # Support/vu1, %ProgramData%\vu1), where `vu1ctl install` puts it.
@@ -16,6 +16,8 @@ interval_ms = 500
 # macOS:
 #   "smc":     AppleSMC temperatures and fans through IOKit (unprivileged).
 # Windows:
+#   "windows": GPUs (WDDM driver), drives and ACPI thermal zones, plus CPU
+#              temperature and power when PawnIO (https://pawnio.eu) is installed.
 #   "lhm":     LibreHardwareMonitor's web server JSON at lhm_url.
 # Selecting another OS's source, or setting a key below on an OS that does not
 # accept it, is a configuration error, so they are left at this OS's defaults.
@@ -71,7 +73,62 @@ arc_diameter = 290
 major_tick_length = 15
 minor_tick_length = 8
 
-# One [[dial]] per dial UID (24 hex characters from `vu1ctl dial list`).
+# Settings of `vu1ctl daemon`, which owns the hub and serves other clients; the
+# daemon reads only this table, and `sensors run` does not need a daemon. The
+# values shown are the defaults, except serial_port, which the daemon needs.
+[daemon]
+# Linux:   prefer "/dev/serial/by-id/usb-..." (stable across replugs).
+# macOS:   "/dev/cu.usbserial-XXXX" (cu.*, not tty.*, which blocks on DCD).
+# Windows: "COM3", or the literal string '\\.\COM3'.
+# serial_port = "/dev/ttyUSB0"
+# CLI only: true makes commands given neither -t nor -a use the single attached
+# hub directly, as with -a (for setups without a daemon). The daemon ignores it.
+# auto_serial = false
+# tcp_bind = "127.0.0.1:5340"
+# udp_bind omitted: same address/port as TCP.
+# Unix only (Linux, macOS); rejected on Windows.
+# unix_socket = "/run/user/1000/vu1.sock"
+# allow_remote_udp = false
+# update_interval_ms = 200
+# serial_reply_timeout_ms = 500          # percent and backlight ACKs
+# serial_command_reply_timeout_ms = 5000 # every other hub command
+# serial_operation_timeout_ms = 10000
+# serial_write_timeout_ms = 1000
+# retry_initial_ms = 1000
+# retry_max_ms = 30000
+# serial_capacity = 64
+# delivery_result_capacity = 1024
+# io_timeout_ms = 1000
+# max_connections = 32
+# max_sessions = 64
+# max_header_bytes = 16384
+# max_body_bytes = 8388608
+# keepalive_ms = 5000
+# idle_timeout_ms = 30000
+# delivery_timeout_ms = 10000
+# store_capacity = 32
+# store_timeout_ms = 10000
+# startup_provision = true
+# startup_timeout_ms = 120000
+# shutdown_timeout_ms = 15000
+# TLS requires cargo --features tls (not enabled by default).
+# Replace tcp_bind when enabling a remote TLS listener.
+# tcp_bind = "0.0.0.0:5340"
+# udp_bind = "127.0.0.1:5340" # Keep UDP local when making TCP remote.
+# tls_cert = "/etc/vu1/server.crt"
+# tls_key = "/etc/vu1/server.key"
+
+# Optional: names for dials, given as uid = "a:NAME" in a [[dial]] and in place
+# of a UID on the command line (`vu1ctl sensors preset a:cpu cpu-temp`). A name
+# starts with a letter or _ and goes on with letters, digits and _; it names a
+# UID or a pattern like those of `uid` below, not another alias.
+[aliases]
+cpu = "303132333435363738393a3b"
+
+# One [[dial]] per dial: its UID (24 hex characters from `vu1ctl dial list`),
+# a pattern in which * stands for any run of hex digits ("3031*"), or "a:NAME".
+# A pattern drives the one online dial it matches that no entry names by UID;
+# matching several is an error, and those dials are left alone.
 [[dial]]
 uid = "000102030405060708090a0b"
 # Optional: log this dial's reading, active min/max and final needle percentage,
@@ -131,12 +188,13 @@ auto_range = { window_ms = 1800000, settle_ms = 5000, min_zoom = 10.0, start_aro
 # backlight; `vu1ctl sensors presets` lists them and what each finds on this
 # machine. cpu-temp finds k10temp, zenpower, coretemp, cpu_thermal or
 # soc_thermal by itself, cpu-load reads the OS's CPU time counters (0-100 % of
-# all logical CPUs) and zooms in on light loads with auto-range (window 1 min,
-# settle 3 s, min_zoom 8, ceiling 100; `auto_range = "none"` turns it off, an
-# `auto_range` table overrides single values); fan-speed and temperature need
-# `sensor`.
+# all logical CPUs). cpu-temp, cpu-load, net-in and net-out zoom in with
+# auto-range (window 1 min, settle 3 s; min_zoom 30 for cpu-temp, 20 and
+# ceiling 100 for cpu-load, 2 for the network rates; `auto_range = "none"` turns
+# it off, an `auto_range` table overrides single values); fan-speed and
+# temperature need `sensor`.
 [[dial]]
-uid = "303132333435363738393a3b"
+uid = "a:cpu"
 preset = "cpu-temp"
 
 # Any other key overrides the preset's value: here the sensor, the top of the
@@ -151,7 +209,10 @@ fixed = { red = 0, green = 128, blue = 255 }
 face = { title = "LOOP" }
 
 # net-in/net-out: receive/transmit rate in Mbit/s, of the default route's
-# interface unless `interface` is set. `face = "none"` drops the preset's face.
+# interface unless `interface` is set. In `interface`, * stands for any run of
+# characters: "enp*" adds up every interface it matches, unless
+# sum_interfaces = false makes more than one an error. `face = "none"` drops
+# the preset's face.
 [[dial]]
 uid = "48494a4b4c4d4e4f50515253"
 preset = "net-out"

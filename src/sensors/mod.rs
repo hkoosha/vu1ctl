@@ -9,6 +9,7 @@ pub mod face;
 pub mod input;
 pub mod lhm;
 pub mod lmsensors;
+pub mod matching;
 pub mod network;
 pub mod output;
 pub mod preset;
@@ -16,6 +17,7 @@ pub mod range;
 pub mod reading;
 pub mod smc;
 pub mod stream;
+pub mod windows;
 
 use std::collections::{
     BTreeMap,

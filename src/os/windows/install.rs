@@ -2,13 +2,11 @@
 //! to `%ProgramFiles%\vu1`, puts that directory on the machine `PATH`, and
 //! registers the SCM service `vu1`, which runs `sensors run` directly on the
 //! hub's serial port (no daemon) under its virtual account `NT SERVICE\vu1`
-//! with access to just its own files.
+//! with access to just its own files, or as LocalSystem when PawnIO is
+//! installed, since only SYSTEM and administrators may open its device.
 //!
 //! It starts delayed-automatically, restarts 5 s after a failed run (not
-//! after a clean stop) and holds only `SeChangeNotifyPrivilege`. Earlier
-//! versions ran a daemon as `vu1` and `sensors run` as `vu1-sensors`, its
-//! client; `install` turns those into the one service and `uninstall`
-//! removes both.
+//! after a clean stop) and holds only `SeChangeNotifyPrivilege` either way.
 use std::ffi::{
     OsStr,
     OsString,
@@ -46,6 +44,7 @@ use windows_service::service::{
     ServiceAccess,
     ServiceAction,
     ServiceActionType,
+    ServiceConfig,
     ServiceErrorControl,
     ServiceExitCode,
     ServiceFailureActions,
@@ -103,6 +102,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_SETTINGCHANGE,
 };
 
+use super::{
+    pawnio,
+    wide,
+};
 use crate::install::{
     self,
     Options,
@@ -113,9 +116,6 @@ use crate::server::rpc::RpcError;
 
 /// The service, and the `--service` name its arguments carry.
 pub(super) const SERVICE: &str = "vu1";
-/// The `sensors run` service of earlier versions, a client of the daemon
-/// that `vu1` then was.
-const LEGACY_SENSORS: &str = "vu1-sensors";
 /// The registry key of the machine environment.
 const ENVIRONMENT: &str =
     r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
@@ -150,7 +150,8 @@ fn folder(variable: &str) -> Result<PathBuf, RpcError> {
         })
 }
 
-fn bin_dir() -> Result<PathBuf, RpcError> {
+/// `%ProgramFiles%\vu1`, which only administrators may write.
+pub(super) fn bin_dir() -> Result<PathBuf, RpcError> {
     Ok(folder("ProgramFiles")?.join("vu1"))
 }
 
@@ -347,10 +348,18 @@ struct Definition {
     display_name: &'static str,
     description: &'static str,
     arguments: Vec<OsString>,
+    /// Runs as LocalSystem, which may open PawnIO's device, rather than as
+    /// its virtual account.
+    system: bool,
 }
 impl Definition {
     fn account(&self) -> String {
-        format!(r"NT SERVICE\{}", self.name)
+        if self.system {
+            "LocalSystem".to_owned()
+        }
+        else {
+            format!(r"NT SERVICE\{}", self.name)
+        }
     }
 }
 
@@ -372,7 +381,8 @@ fn register(
         launch_arguments: definition.arguments.clone(),
         dependencies: Vec::new(),
         account_name: Some(definition.account().into()),
-        account_password: None,
+        // A virtual account takes none, LocalSystem an empty one.
+        account_password: definition.system.then(OsString::new),
     };
     let service = match existing {
         Some(service) => {
@@ -632,10 +642,6 @@ impl Drop for EnvironmentKey {
     }
 }
 
-fn wide(text: &OsStr) -> Vec<u16> {
-    text.encode_wide().chain([0]).collect()
-}
-
 /// The `;`-separated entries of `path` other than `directory`, compared
 /// case-insensitively and ignoring a trailing backslash.
 fn other_entries(
@@ -736,21 +742,30 @@ fn split_command_line(line: &OsStr) -> Result<Vec<OsString>, RpcError> {
     Ok(split)
 }
 
+/// The words of the service's command line, from its configuration.
+fn command(config: &ServiceConfig) -> Result<Vec<String>, RpcError> {
+    Ok(split_command_line(config.executable_path.as_os_str())?
+        .iter()
+        .map(|word| word.to_string_lossy().into_owned())
+        .collect())
+}
+
+/// The `--log-file` of service command line `command`.
+fn log_file(command: &[String]) -> Option<&str> {
+    command
+        .windows(2)
+        .find(|pair| pair[0] == "--log-file")
+        .map(|pair| pair[1].as_str())
+}
+
 /// The service's state, whether it starts with Windows, and its command
 /// line with the log it names.
 fn describe(service: &Service) -> Result<Value, RpcError> {
     let query = |e| failed(format!("cannot query service {SERVICE}"), e);
     let status = service.query_status().map_err(query)?;
     let config = service.query_config().map_err(query)?;
-    let command: Vec<String> =
-        split_command_line(config.executable_path.as_os_str())?
-            .iter()
-            .map(|word| word.to_string_lossy().into_owned())
-            .collect();
-    let log = command
-        .windows(2)
-        .find(|pair| pair[0] == "--log-file")
-        .map(|pair| pair[1].clone());
+    let command = command(&config)?;
+    let log = log_file(&command).map(str::to_owned);
     Ok(json!({
         "name": SERVICE,
         "state": state_name(status.current_state),
@@ -824,20 +839,43 @@ pub(super) fn install(options: &Options) -> Result<Value, RpcError> {
     let layout = layout(options.scope.unwrap_or(Scope::User))?;
     // Everything that can fail without side effects comes first.
     let hub_args = hub_args(options)?;
+    if options.pawnio() && !pawnio::setup_available() {
+        return Err(RpcError::validation(
+            "--with-pawnio and the other PawnIO options: PawnIO's CPU modules \
+             run on x86-64 Windows only",
+        ));
+    }
+    let (setup_release, modules_release) = options.pawnio_releases()?;
+    if modules_release.is_some() && !options.with_pawnio && !pawnio::installed()
+    {
+        return Err(RpcError::validation(
+            "--pawnio-modules-version picks the module of an installed PawnIO, \
+             and none is installed: add --with-pawnio",
+        ));
+    }
     install::check_sensors_config(&layout.sensors)?;
     let manager = manager()?;
     let existing = open(&manager, SERVICE, ACCESS)?;
-    let legacy = open(&manager, LEGACY_SENSORS, ACCESS)?;
-    // An update replaces the executable the services run.
-    for (service, name) in [
-        (&legacy, LEGACY_SENSORS),
-        (&existing, SERVICE),
-    ] {
-        if let Some(service) = service {
-            stop(service, name)?;
-        }
+    // An update replaces the executable the service runs.
+    if let Some(service) = &existing {
+        stop(service, SERVICE)?;
     }
     let copied = copy_self(&layout.binary)?;
+    // PawnIO's setup refuses to run over an installed PawnIO. It runs from the
+    // program directory, which only administrators may write.
+    let pawnio_setup = options.with_pawnio && !pawnio::installed();
+    if pawnio_setup {
+        pawnio::setup(
+            layout.binary.parent().unwrap_or(&layout.binary),
+            setup_release.as_ref(),
+            options.insecure,
+        )
+        .map_err(|e| RpcError::new("service", e))?;
+    }
+    let pawnio_running = pawnio::installed();
+    // The module now, so the service needs no network when it starts.
+    let prefetched = (pawnio_setup || pawnio_running)
+        .then(|| pawnio::prefetch(modules_release.as_ref(), options.insecure));
     let mut created = Vec::new();
     if !layout.sensors.try_exists().unwrap_or(false) {
         install::create(&layout.sensors, install::SENSORS_CONFIG)?;
@@ -862,25 +900,53 @@ pub(super) fn install(options: &Options) -> Result<Value, RpcError> {
         display_name: "VU1 dials",
         description: "Streams sensor readings to VU1 dials directly over the hub's serial port.",
         arguments,
+        system: pawnio_setup || pawnio_running,
     };
     let service = register(&manager, existing, &definition, &layout.binary)?;
     let mut notes = Vec::new();
-    if let Some(legacy) = legacy {
-        legacy.delete().map_err(|e| {
-            failed(format!("cannot delete service {LEGACY_SENSORS}"), e)
-        })?;
+    if pawnio_setup {
         notes.push(format!(
-            "Removed {LEGACY_SENSORS}: {SERVICE} now runs `sensors run` directly on the hub, without a daemon, so config.toml and the state directory are no longer used."
+            "Installed PawnIO {}{}",
+            setup_release
+                .as_ref()
+                .map_or(pawnio::SETUP_VERSION, |release| &release.version),
+            if pawnio_running {
+                "."
+            }
+            else {
+                ", but its driver does not run yet: restart Windows."
+            }
         ));
     }
-    // The virtual account exists once its service does.
-    grant(&layout.logs, &definition.account(), "(OI)(CI)M")?;
-    grant_read(&layout.sensors, &definition.account())?;
+    else if options.with_pawnio {
+        notes.push(
+            "PawnIO was already installed and is left as it is.".to_owned(),
+        );
+    }
+    if let Some(Err(error)) = prefetched {
+        notes.push(format!(
+            "Could not download PawnIO's CPU module yet ({error}); the service tries again while it runs."
+        ));
+    }
+    // LocalSystem reaches the user's files anyway; the virtual account
+    // exists once its service does.
+    if !definition.system {
+        grant(&layout.logs, &definition.account(), "(OI)(CI)M")?;
+        grant_read(&layout.sensors, &definition.account())?;
+    }
     let on_path =
         add_to_path(layout.binary.parent().unwrap_or(&layout.binary))?;
     let services = vec![start(&service)?];
+    notes.push(if definition.system {
+        "PawnIO is installed, so the service runs as LocalSystem (holding only SeChangeNotifyPrivilege) and the windows source reads CPU temperature and power too. It also runs `--command` inputs as LocalSystem: whatever can write vu1.toml decides them.".to_owned()
+    }
+    else {
+        format!(
+            "The service runs as NT SERVICE\\{SERVICE}: the windows source reads GPU, drive and ACPI thermal zone temperatures. For CPU temperature and power, run `vu1ctl install --with-pawnio`, which installs PawnIO (https://pawnio.eu)."
+        )
+    });
     notes.extend([
-        "Sensor readings come from LibreHardwareMonitor: run it with Options > Remote Web Server enabled (port 8085).".to_owned(),
+        "With `source = \"lhm\"`, run LibreHardwareMonitor with Options > Remote Web Server enabled (port 8085).".to_owned(),
         "Bind dials with `vu1ctl sensors preset` or `vu1ctl sensors bind`; open a new terminal first so vu1ctl is on PATH.".to_owned(),
         "The service holds the hub's port while it runs: `vu1ctl service stop` before other commands that reach the hub, `vu1ctl service start` after.".to_owned(),
     ]);
@@ -891,6 +957,8 @@ pub(super) fn install(options: &Options) -> Result<Value, RpcError> {
         "sensors_config": layout.sensors,
         "log_dir": layout.logs,
         "created": created,
+        "account": definition.account(),
+        "pawnio_installed": pawnio_setup,
         "services": services,
         "notes": notes,
     }))
@@ -899,26 +967,22 @@ pub(super) fn install(options: &Options) -> Result<Value, RpcError> {
 pub(super) fn uninstall() -> Result<Value, RpcError> {
     require_elevation("uninstall")?;
     let manager = manager()?;
-    let mut services = Vec::new();
-    for name in [
-        LEGACY_SENSORS,
-        SERVICE,
-    ] {
-        let state = match open(&manager, name, ACCESS)? {
-            Some(service) => {
-                stop(&service, name)?;
-                service.delete().map_err(|e| {
-                    failed(format!("cannot delete service {name}"), e)
-                })?;
-                "deleted"
-            }
-            None if name == LEGACY_SENSORS => continue,
-            None => "not installed",
-        };
-        services.push(json!({"name": name, "state": state}));
-    }
+    let state = match open(&manager, SERVICE, ACCESS)? {
+        Some(service) => {
+            stop(&service, SERVICE)?;
+            service.delete().map_err(|e| {
+                failed(format!("cannot delete service {SERVICE}"), e)
+            })?;
+            "deleted"
+        }
+        None => "not installed",
+    };
+    let services = vec![json!({"name": SERVICE, "state": state})];
     let directory = bin_dir()?;
     let removed_from_path = remove_from_path(&directory)?;
+    if let Ok(modules) = pawnio::module_dir() {
+        let _ = fs::remove_dir_all(modules);
+    }
     let binary = directory.join("vu1ctl.exe");
     let current = env::current_exe().and_then(fs::canonicalize).ok();
     let running_installed = fs::canonicalize(&binary)
@@ -932,6 +996,11 @@ pub(super) fn uninstall() -> Result<Value, RpcError> {
             Err(_) => false,
         };
     let mut notes = vec!["Configuration and logs were kept.".to_owned()];
+    if pawnio::installed() {
+        notes.push(
+            "PawnIO stays, since other programs may use it; remove it under Settings > Apps if nothing does.".to_owned(),
+        );
+    }
     if running_installed {
         notes.push(format!(
             "Delete {} yourself: it is the running executable.",
@@ -947,18 +1016,39 @@ pub(super) fn uninstall() -> Result<Value, RpcError> {
     }))
 }
 
+fn query_manager() -> Result<ServiceManager, RpcError> {
+    ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+        .map_err(|e| failed("cannot open the service control manager", e))
+}
+
 /// Needs no elevation: querying is open to every user.
 pub(super) fn status() -> Result<Value, RpcError> {
-    let manager = ServiceManager::local_computer(
-        None::<&str>,
-        ServiceManagerAccess::CONNECT,
-    )
-    .map_err(|e| failed("cannot open the service control manager", e))?;
     let service = installed(
-        &manager,
+        &query_manager()?,
         ServiceAccess::QUERY_STATUS | ServiceAccess::QUERY_CONFIG,
     )?;
     Ok(json!({"services": [describe(&service)?]}))
+}
+
+/// The `--log-file` the service's command line names; needs no elevation.
+pub(super) fn logs(
+    lines: Option<usize>,
+    follow: bool,
+) -> Result<(), RpcError> {
+    let service = installed(&query_manager()?, ServiceAccess::QUERY_CONFIG)?;
+    let config = service
+        .query_config()
+        .map_err(|e| failed(format!("cannot query service {SERVICE}"), e))?;
+    let command = command(&config)?;
+    let log = log_file(&command).ok_or_else(|| {
+        RpcError::new(
+            "service",
+            format!(
+                "service {SERVICE} runs without --log-file, so it keeps no log: `vu1ctl install` restores it"
+            ),
+        )
+    })?;
+    crate::log_file::print(Path::new(log), lines, follow)
 }
 
 pub(super) fn control(

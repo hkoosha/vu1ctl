@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{
@@ -37,6 +38,7 @@ use vu1ctl::sensors::input::{
     Input,
 };
 use vu1ctl::sensors::lhm::LhmUrl;
+use vu1ctl::sensors::matching::DialMatch;
 use vu1ctl::serial::backlight::{
     ColorChannel,
     Rgb,
@@ -222,8 +224,8 @@ fn plan_example_parses_and_round_trips() {
         ]
     );
     assert_eq!(edited.binding(uid(UID)), Some(&replacement));
-    assert!(edited.remove(uid("ffffffffffffffffffffffff")));
-    assert!(!edited.remove(uid("ffffffffffffffffffffffff")));
+    assert!(edited.remove(&uid("ffffffffffffffffffffffff").into()));
+    assert!(!edited.remove(&uid("ffffffffffffffffffffffff").into()));
     assert_eq!(
         edited
             .dials
@@ -1293,6 +1295,173 @@ fn critical_ranges_reject_malformed_nonfinite_and_reversed_bounds() {
         );
         assert!(Config::parse(&text).is_err(), "{ranges}");
     }
+}
+
+#[test]
+fn patterns_and_aliases_pick_the_dials_entries_drive() {
+    let cpu = uid("aaaaaaaaaaaaaaaaaaaa0001");
+    let gpu = uid("aaaaaaaaaaaaaaaaaaaa0002");
+    let net = uid("bbbbbbbbbbbbbbbbbbbb0003");
+    let config = Config::parse(
+        "version = 1\n\n[aliases]\ncpu = \"aaaaaaaaaaaaaaaaaaaa0001\"\nrest = \"bbbb*\"\n\n\
+         [[dial]]\nuid = \"a:cpu\"\nvalue = 10\n\n\
+         [[dial]]\nuid = \"aaaa*\"\nvalue = 20\n\n\
+         [[dial]]\nuid = \"a:rest\"\nvalue = 30\n",
+    )
+    .unwrap();
+    let text = config.to_toml().unwrap();
+    assert!(text.contains("[aliases]\ncpu = \"aaaaaaaaaaaaaaaaaaaa0001\""));
+    assert_eq!(Config::parse(&text).unwrap(), config);
+    let alias: DialMatch = "a:cpu".parse().unwrap();
+    assert_eq!(config.key_for(cpu), alias);
+    assert_eq!(config.binding(cpu).map(|b| &b.uid), Some(&alias));
+    // The exact entry wins; the pattern takes the one dial left it matches.
+    let all = config.resolve(&BTreeSet::from([
+        cpu,
+        gpu,
+        net,
+    ]));
+    assert_eq!(
+        all.dials,
+        [
+            (cpu, 0),
+            (gpu, 1),
+            (net, 2)
+        ]
+    );
+    assert!(all.problems.is_empty() && all.unmatched.is_empty());
+
+    // A pattern matching two dials drives neither, and they are not
+    // unconfigured either; the alias of an absent pattern is unmatched.
+    let twin = uid("aaaaaaaaaaaaaaaaaaaa0004");
+    let ambiguous = config.resolve(&BTreeSet::from([
+        cpu,
+        gpu,
+        twin,
+    ]));
+    assert_eq!(ambiguous.dials, [(cpu, 0)]);
+    assert_eq!(ambiguous.unmatched, [2]);
+    assert_eq!(
+        ambiguous.contested,
+        BTreeSet::from([
+            gpu,
+            twin
+        ])
+    );
+    assert!(ambiguous.claims(twin) && ambiguous.entry(twin).is_none());
+    assert_eq!(ambiguous.problems.len(), 1);
+    assert!(
+        ambiguous.problems[0].contains("aaaa* matches several online dials"),
+        "{:?}",
+        ambiguous.problems
+    );
+    assert_eq!(
+        config.resolve(&BTreeSet::new()).unmatched,
+        [
+            0,
+            1,
+            2
+        ]
+    );
+
+    // A dial two patterns match is left alone.
+    let overlap = Config::parse(
+        "version = 1\n[[dial]]\nuid = \"*1\"\nvalue = 10\n\n[[dial]]\nuid = \"aaaa*\"\nvalue = 20\n",
+    )
+    .unwrap()
+    .resolve(&BTreeSet::from([cpu]));
+    assert!(overlap.dials.is_empty());
+    assert!(overlap.problems[0].contains("matches both *1 and aaaa*"));
+}
+
+#[test]
+fn aliases_and_patterns_are_checked() {
+    let error = |text: &str| Config::parse(text).unwrap_err().message;
+    let dial = |uid: &str| format!("[[dial]]\nuid = \"{uid}\"\nvalue = 10\n");
+    let cases = [
+        (
+            format!("version = 1\n{}", dial("a:cpu")),
+            "dial a:cpu: no alias cpu in [aliases]",
+        ),
+        (
+            format!(
+                "version = 1\n[aliases]\ncpu = \"a:gpu\"\ngpu = \"{UID}\"\n"
+            ),
+            "alias cpu names another alias",
+        ),
+        (
+            format!(
+                "version = 1\n[aliases]\ncpu = \"{UID}\"\n{}{}",
+                dial("a:cpu"),
+                dial(UID)
+            ),
+            "both name",
+        ),
+        (
+            format!("version = 1\n{}{}", dial("0*"), dial("0*")),
+            "more than once",
+        ),
+        (format!("version = 1\n{}", dial("0g*")), "0g*"),
+        (
+            format!("version = 1\n[aliases]\n1cpu = \"{UID}\"\n"),
+            "1cpu",
+        ),
+        (
+            format!("version = 1\n{}sum_interfaces = false\n", dial(UID)),
+            "sum_interfaces needs interface",
+        ),
+    ];
+    for (text, expected) in cases {
+        let message = error(&text);
+        assert!(message.contains(expected), "{text}: {message}");
+    }
+}
+
+#[test]
+fn the_daemon_table_is_checked_and_kept_by_rewrites() {
+    let text = format!(
+        "version = 1\n\n[daemon]\nserial_port = \"/dev/ttyUSB0\"\nauto_serial = true\n\n[[dial]]\nuid = \"{UID}\"\nvalue = 10\n"
+    );
+    let mut config = Config::parse(&text).unwrap();
+    config.remove(&uid(UID).into());
+    let rewritten = config.to_toml().unwrap();
+    assert!(
+        rewritten.contains(
+            "[daemon]\nserial_port = \"/dev/ttyUSB0\"\nauto_serial = true"
+        ),
+        "{rewritten}"
+    );
+    let error = Config::parse("version = 1\n[daemon]\nmax_connections = 0\n")
+        .unwrap_err()
+        .message;
+    assert!(
+        error.contains("max_connections = 0") && error.contains("1..=1024"),
+        "{error}"
+    );
+}
+
+#[test]
+fn interface_patterns_write_sum_interfaces_only_when_off() {
+    let parse = |extra: &str| {
+        Config::parse(&format!(
+            "version = 1\n[[dial]]\nuid = \"{UID}\"\npreset = \"net-in\"\ninterface = \"enp*\"\n{extra}"
+        ))
+        .unwrap()
+    };
+    let sum = |config: &Config| match &config.dials[0].input.as_ref().unwrap().0
+    {
+        Input::Network(network) => network.sum,
+        other => panic!("{other:?}"),
+    };
+    let summed = parse("");
+    assert!(sum(&summed));
+    assert!(!summed.to_toml().unwrap().contains("sum_interfaces"));
+    assert_eq!(parse("sum_interfaces = true\n"), summed);
+    let single = parse("sum_interfaces = false\n");
+    assert!(!sum(&single));
+    let text = single.to_toml().unwrap();
+    assert!(text.contains("sum_interfaces = false"), "{text}");
+    assert_eq!(Config::parse(&text).unwrap(), single);
 }
 
 /// `install` keeps an existing vu1.toml, so a copy of the example must start

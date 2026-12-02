@@ -143,9 +143,22 @@ fn close(store: &Store) {
 #[test]
 fn config_is_explicit_bounded_and_has_no_auth_fields() {
     let temp = Temp::new();
-    let path = temp.0.join("config.toml");
+    let path = temp.0.join("vu1.toml");
+    let daemon = |body: &str| format!("version = 1\n\n[daemon]\n{body}\n");
     assert!(Config::load(&path).is_err());
-    fs::write(&path, format!("serial_port = '{}'\n", port())).unwrap();
+    // Without a [daemon] table there is no serial port.
+    fs::write(&path, "version = 1\n").unwrap();
+    let error = Config::load(&path).unwrap_err().message;
+    assert!(error.contains("[daemon] serial_port must be"), "{error}");
+    // The daemon reads only its table: the sensors settings are not its own.
+    fs::write(
+        &path,
+        format!(
+            "version = 1\ninterval_ms = 500\n\n[daemon]\nserial_port = '{}'\n\n[[dial]]\nuid = \"000102030405060708090a0b\"\nvalue = 5\n",
+            port()
+        ),
+    )
+    .unwrap();
     let config = Config::load(&path).unwrap();
     assert_eq!(config.tcp_bind.as_str(), "127.0.0.1:5340");
     assert_eq!(config.update_interval, Duration::from_millis(200));
@@ -156,7 +169,7 @@ fn config_is_explicit_bounded_and_has_no_auth_fields() {
         format!("serial_port = '{}'\nkeepalive_ms = 30000", port()),
         "serial_port = 'dev/ttyUSB0'".to_owned(),
     ] {
-        fs::write(&path, &bad).unwrap();
+        fs::write(&path, daemon(&bad)).unwrap();
         assert!(Config::load(&path).is_err(), "accepted {bad}");
     }
     // Ranges owned by the field types fail TOML decoding, which names the line
@@ -208,7 +221,7 @@ fn config_is_explicit_bounded_and_has_no_auth_fields() {
         else {
             format!("serial_port = '{}'\n{field} = {bad}", port())
         };
-        fs::write(&path, &source).unwrap();
+        fs::write(&path, daemon(&source)).unwrap();
         let error = Config::load(&path).unwrap_err();
         assert!(
             error.message.contains(&format!("{field} = {bad}"))
@@ -217,7 +230,7 @@ fn config_is_explicit_bounded_and_has_no_auth_fields() {
             error.message
         );
     }
-    assert!(Config::load(std::path::Path::new("config.toml")).is_err());
+    assert!(Config::load(std::path::Path::new("vu1.toml")).is_err());
     let mut config = Config {
         serial_port: Some(serial_port(port())),
         udp_bind: Some(bind("0.0.0.0:5340")),

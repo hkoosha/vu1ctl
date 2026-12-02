@@ -1,6 +1,6 @@
 [package]
 name = "vu1ctl"
-version = "0.2.0"
+version = "0.3.0"
 description = "CLI, daemon, and sensor streaming for VU1 dials"
 edition = "2024"
 rust-version = "1.100"
@@ -27,7 +27,8 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 serialport = { version = "4", default-features = false }
 clap = { version = "4", features = ["derive"] }
 clap_complete = { version = "4.6.12", features = ["unstable-dynamic"] }
-toml = "0.9"
+# preserve_order: rewrites keep the keys of vu1.toml's [daemon] table in place.
+toml = { version = "0.9", features = ["preserve_order"] }
 base64 = "0.22"
 crc32fast = "1"
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"], optional = true }
@@ -38,6 +39,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 jaq-core = { version = "3", optional = true }
 jaq-std = { version = "3", optional = true }
 jaq-json = { version = "2", optional = true, features = ["serde"] }
+# Inflating the zip archive of PawnIO's modules (Windows); `image` builds it anyway.
+flate2 = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -50,21 +53,27 @@ mach2 = "0.4"
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.8"
 windows-sys = { version = "0.61", features = [
+  "Wdk_Graphics_Direct3D",
   "Win32_Devices_Communication",
   "Win32_Foundation",
   "Win32_NetworkManagement_IpHelper",
   "Win32_NetworkManagement_Ndis",
   "Win32_Networking_WinSock",
+  "Win32_Networking_WinHttp",
   "Win32_Security",
   "Win32_Security_Authorization",
+  "Win32_Security_Cryptography",
   "Win32_Storage_FileSystem",
   "Win32_System_Com",
   "Win32_System_Console",
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_IO",
+  "Win32_System_Ioctl",
   "Win32_System_JobObjects",
+  "Win32_System_Performance",
   "Win32_System_Registry",
   "Win32_System_Services",
+  "Win32_System_SystemInformation",
   "Win32_System_SystemServices",
   "Win32_System_Threading",
   "Win32_UI_Shell",

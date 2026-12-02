@@ -65,9 +65,9 @@ fn daemon_cli_and_direct_mode_use_same_real_tty_protocol() {
     let socket = directory.0.join("vu1.sock");
     let state = directory.0.join("state");
     let config = |address: &str| {
-        let path = directory.0.join("config.toml");
+        let path = directory.0.join("vu1.toml");
         std::fs::write(&path, format!(
-            "serial_port = {:?}\ntcp_bind = {address:?}\nunix_socket = {:?}\nupdate_interval_ms = 1\nserial_operation_timeout_ms = 2000\nshutdown_timeout_ms = 2000\n",
+            "version = 1\n\n[daemon]\nserial_port = {:?}\ntcp_bind = {address:?}\nunix_socket = {:?}\nupdate_interval_ms = 1\nserial_operation_timeout_ms = 2000\nshutdown_timeout_ms = 2000\n",
             hub.path.to_str().unwrap(), socket.to_str().unwrap()
         )).unwrap();
         path
@@ -1250,7 +1250,7 @@ fn completion_resolves_overrides_with_scope_and_incomplete_values() {
     std::fs::create_dir(&directory).unwrap();
     completion_config(&directory.join("vu1.toml"), &[UID]);
     let alternate = "0001aabbccddeeff00112233";
-    let selected = temp.0.join("selected config.toml");
+    let selected = temp.0.join("selected vu1.toml");
     completion_config(&selected, &[alternate]);
     let selected = selected.to_str().unwrap();
     assert_eq!(
@@ -1601,12 +1601,15 @@ fn config_auto_serial_is_the_default_of_commands_without_a_target() {
     let hub = Hub::new();
     let temp = TempDir::new();
     std::fs::create_dir(temp.0.join("vu1")).unwrap();
-    let config = temp.0.join("vu1").join("config.toml");
+    let config = temp.0.join("vu1").join("vu1.toml");
     let direct_only = "unavailable in direct serial mode";
+    let auto_serial = |value: &str| {
+        format!("version = 1\n\n[daemon]\nauto_serial = {value}\n")
+    };
 
     // Off: the daemon at localhost:5340. A user file is always there, so the
     // machine-wide one never decides.
-    std::fs::write(&config, "auto_serial = false\n").unwrap();
+    std::fs::write(&config, auto_serial("false")).unwrap();
     let daemon = configured(
         &temp.0,
         &[
@@ -1618,10 +1621,26 @@ fn config_auto_serial_is_the_default_of_commands_without_a_target() {
         !String::from_utf8_lossy(&daemon.stderr).contains(direct_only),
         "{daemon:?}"
     );
+    // The vu1.toml a command is given decides for it.
+    let other = temp.0.join("other.toml");
+    std::fs::write(&other, auto_serial("true")).unwrap();
+    let selected = configured(
+        &temp.0,
+        &[
+            "--sensors-config",
+            other.to_str().unwrap(),
+            "server",
+            "status",
+        ],
+    );
+    assert!(
+        String::from_utf8_lossy(&selected.stderr).contains(direct_only),
+        "{selected:?}"
+    );
 
     // Without serial_port: the CLI does not need what the daemon does. Daemon
     // state is refused before any hub is looked for.
-    std::fs::write(&config, "auto_serial = true\n").unwrap();
+    std::fs::write(&config, auto_serial("true")).unwrap();
     let direct = configured(
         &temp.0,
         &[
@@ -1646,7 +1665,7 @@ fn config_auto_serial_is_the_default_of_commands_without_a_target() {
     );
     assert!(listed.status.success(), "{listed:?}");
     // Commands without a target never read it.
-    std::fs::write(&config, "auto_serial = \"yes\"\n").unwrap();
+    std::fs::write(&config, auto_serial("\"yes\"")).unwrap();
     assert!(
         configured(
             &temp.0,

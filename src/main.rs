@@ -1,7 +1,4 @@
-use std::fs::{
-    self,
-    File,
-};
+use std::fs::File;
 use std::io::{
     self,
     Write,
@@ -111,7 +108,7 @@ struct Cli {
     /// Daemon or hub to use: host:port, http(s)://host:port, udp://host:port, a Unix socket or a serial device [default: localhost:5340]
     #[arg(short = 't', long, global = true)]
     target: Option<String>,
-    /// Use the single attached VU1 hub directly over serial; not combinable with --target. Commands given neither default to it when config.toml sets `auto_serial = true`
+    /// Use the single attached VU1 hub directly over serial; not combinable with --target. Commands given neither default to it when the [daemon] table of vu1.toml sets `auto_serial = true`
     #[arg(short = 'a', long, global = true)]
     auto_serial: bool,
     /// Print results as JSON
@@ -126,7 +123,7 @@ struct Cli {
     /// Instead of sending, remove what -p saves for `backlight`, `dial backlight` or `dial set`: the dial's own setting, or without a UID (or with -g) the default
     #[arg(long, global = true)]
     forget: bool,
-    #[arg(long, global = true, value_name = "PATH", help = default_help("The vu1.toml -p and --forget write; `dial list` lists its [[dial]] entries first, in file order, and `hub compare` compares them with the bus", vu1ctl::sensors::config::default_path(), "; `sensors` commands take `sensors --config` instead"))]
+    #[arg(long, global = true, value_name = "PATH", help = default_help("The vu1.toml -p and --forget write and whose [daemon] auto_serial applies; `dial list` lists its [[dial]] entries first, in file order, and `hub compare` compares them with the bus", vu1ctl::sensors::config::default_path(), "; `sensors` commands take `sensors --config` instead"))]
     sensors_config: Option<PathBuf>,
     /// Write diagnostics to this file instead of stderr; at startup a file over 10 MiB is renamed to PATH.1
     #[arg(long, global = true, value_name = "PATH")]
@@ -170,7 +167,7 @@ enum Top {
     ///
     /// The daemon owns the hub and serves socket, HTTP and UDP clients.
     Daemon {
-        #[arg(long, help = default_help("Daemon configuration file", vu1ctl::server::config::default_config_path(), ""))]
+        #[arg(long, help = default_help("The vu1.toml whose [daemon] table configures the daemon", vu1ctl::sensors::config::default_path(), ""))]
         config: Option<PathBuf>,
         #[arg(long, help = default_help("Directory for dial names and images", vu1ctl::server::config::default_state_dir(), ""))]
         state_dir: Option<PathBuf>,
@@ -182,7 +179,7 @@ enum Top {
     Completions { shell: clap_complete::Shell },
     /// Install the service that runs `vu1ctl sensors run` for you, directly on the hub (no daemon)
     ///
-    /// Fails first when a vu1.toml it would keep does not load on this OS. Windows (from a terminal opened with "Run as administrator"): copies this executable to %ProgramFiles%\vu1 and puts that on the machine PATH, creates vu1.toml when it is missing, registers the service vu1 to start with Windows and to restart 5 s after a failure, and starts it; running it again updates the installation and removes the vu1-sensors service of earlier versions. Linux: writes /etc/systemd/system/vu1.service, which runs as a transient account in the serial port's group without capabilities, and /etc/vu1/vu1.toml when it is missing. macOS: writes the disabled LaunchDaemon /Library/LaunchDaemons/com.vu1.plist doing the same as nobody, and /Library/Application Support/vu1/vu1.toml. On Linux and macOS only root can change the configuration, the executable is expected on the service manager's search path, and `vu1ctl service` starts and enables it. Everywhere, running it again restores the default service definition, undoing `service edit`.
+    /// Fails first when a vu1.toml it would keep does not load on this OS. Windows (from a terminal opened with "Run as administrator"): copies this executable to %ProgramFiles%\vu1 and puts that on the machine PATH, creates vu1.toml when it is missing, registers the service vu1 to start with Windows and to restart 5 s after a failure, and starts it; running it again updates the installation. Linux: writes /etc/systemd/system/vu1.service, which runs as a transient account in the serial port's group without capabilities, and /etc/vu1/vu1.toml when it is missing. macOS: writes the disabled LaunchDaemon /Library/LaunchDaemons/com.vu1.plist doing the same as nobody, and /Library/Application Support/vu1/vu1.toml. On Linux and macOS only root can change the configuration, the executable is expected on the service manager's search path, and `vu1ctl service` starts and enables it. Everywhere, running it again restores the default service definition, undoing `service edit`.
     Install {
         /// Windows only: user keeps vu1.toml in %APPDATA%\vu1 and logs in %LOCALAPPDATA%\vu1, the files the CLI uses by default; machine puts both in %ProgramData%\vu1. Linux and macOS install machine-wide only [default: user on Windows, machine elsewhere]
         #[arg(long, value_enum)]
@@ -190,12 +187,34 @@ enum Top {
         /// The hub's serial port the service opens, e.g. COM3 or /dev/serial/by-id/usb-… [default: the single attached hub, found again at each start]
         #[arg(long, value_name = "PORT")]
         serial_port: Option<String>,
+        /// Windows only: also install PawnIO 2.2.0 (https://pawnio.eu), the signed driver the windows sensor source reads CPU temperature and power through, unless it is installed; the service then runs as LocalSystem, which may open it
+        #[arg(long)]
+        with_pawnio: bool,
+        /// Windows only: use PawnIO's setup and module even when their SHA-256 is not the expected one (a new upstream build, say), and allow --pawnio-version and --pawnio-modules-version without their --…-sha; only the download over HTTPS from github.com vouches for them then
+        #[arg(long)]
+        insecure: bool,
+        /// Windows only: the PawnIO.Setup release (GitHub tag) --with-pawnio installs instead of 2.2.0; needs --pawnio-sha unless --insecure
+        #[arg(long, value_name = "TAG")]
+        pawnio_version: Option<String>,
+        /// The SHA-256 of that release's PawnIO_setup.exe
+        #[arg(long, value_name = "SHA256", requires = "pawnio_version")]
+        pawnio_sha: Option<String>,
+        /// Windows only: the PawnIO.Modules release (GitHub tag) whose CPU module is loaded instead of 0.2.12; needs --pawnio-modules-sha unless --insecure
+        #[arg(long, value_name = "TAG")]
+        pawnio_modules_version: Option<String>,
+        /// The SHA-256 of this CPU's module in that release: IntelMSR.bin on Intel, AMDFamily17.bin on AMD
+        #[arg(
+            long,
+            value_name = "SHA256",
+            requires = "pawnio_modules_version"
+        )]
+        pawnio_modules_sha: Option<String>,
     },
     /// Remove what `install` set up: Windows stops and deletes the service and removes the program and its PATH entry; Linux and macOS delete the unit or plist only. Configuration and logs stay
     Uninstall,
-    /// Run, stop or change the installed service through the OS service manager (systemctl, launchctl, the Windows SCM)
+    /// Run, stop or change the installed service through the OS service manager (systemctl, launchctl, the Windows SCM), or print its log
     ///
-    /// Changing the service needs root, or on Windows a terminal opened with "Run as administrator"; `status` does not.
+    /// Changing the service needs root, or on Windows a terminal opened with "Run as administrator"; `status` and `logs` do not.
     #[command(subcommand)]
     Service(ServiceCommand),
     /// Show random gauges on every dial until interrupted
@@ -221,6 +240,17 @@ enum ServiceCommand {
     Enable,
     /// No longer start the service with the system; `service start` still does
     Disable,
+    /// Print the service's log: the systemd journal of vu1.service, /Library/Logs/vu1.log on macOS, or the --log-file of its command line on Windows
+    ///
+    /// Without --lines it prints every line, the rotated PATH.1 of a log file first; with --follow the last 10, then what the service logs next, until interrupted. On Linux reading the journal of a system service may need the systemd-journal or adm group.
+    Logs {
+        /// Then print what the service logs next, until interrupted
+        #[arg(short = 'f', long)]
+        follow: bool,
+        /// Print only the last N lines [default: all, 10 with --follow]
+        #[arg(short = 'n', long, value_name = "N")]
+        lines: Option<usize>,
+    },
     /// Replace the arguments the service runs vu1ctl with, keeping the rest of its definition
     ///
     /// Give every argument after the program, after `--`, e.g. `vu1ctl service edit -- --target /dev/ttyUSB0 sensors --config /etc/vu1/vu1.toml run`. `service status` shows the current ones, `service restart` applies them and `vu1ctl install` restores the defaults. They must make a vu1ctl command line; on Windows one with `--service vu1`, which the service control manager needs.
@@ -819,6 +849,16 @@ fn daemon_only(command: &Top) -> bool {
 fn sensors_path(path: Option<PathBuf>) -> Result<PathBuf, RpcError> {
     path.map_or_else(vu1ctl::sensors::config::default_path, Ok)
 }
+/// The vu1.toml `cli` reads: `sensors --config` or `run --config`, else
+/// `--sensors-config`, else the default one.
+fn command_config(cli: &Cli) -> Result<PathBuf, RpcError> {
+    let given = match &cli.command {
+        Top::Sensors(args) => args.config.clone(),
+        Top::Run(args) => args.config.clone(),
+        _ => None,
+    };
+    sensors_path(given.or_else(|| cli.sensors_config.clone()))
+}
 /// Puts `dial list`'s dials in the order of their `[[dial]]` entries in
 /// `config`, each with its `order` there counting from 1; dials without an
 /// entry follow by bus index, with a null order.
@@ -830,12 +870,14 @@ fn arrange(
     else {
         return;
     };
-    for dial in dials.iter_mut() {
-        let order = dial
-            .get("uid")
+    let uid = |dial: &Value| {
+        dial.get("uid")
             .and_then(Value::as_str)
             .and_then(|uid| uid.parse::<DialUid>().ok())
-            .and_then(|uid| config.order(uid));
+    };
+    let resolution = config.resolve(&dials.iter().filter_map(uid).collect());
+    for dial in dials.iter_mut() {
+        let order = uid(dial).and_then(|uid| resolution.order(uid));
         if let Some(object) = dial.as_object_mut() {
             object.insert("order".into(), json!(order));
         }
@@ -845,8 +887,9 @@ fn arrange(
         (order.is_none(), order, dial["index"].as_u64())
     });
 }
-/// `hub compare`: the `[[dial]]` UIDs of `config` (read from `path`) in file
-/// order, the dials `scan` found by bus index, and the UIDs only one side has.
+/// `hub compare`: the `[[dial]]` entries of `config` (read from `path`) in
+/// file order, the dials `scan` found by bus index, the entries no found dial
+/// matches, the found dials no entry drives, and patterns that match several.
 fn compare(
     scan: &Value,
     path: &Path,
@@ -871,17 +914,22 @@ fn compare(
         })
         .collect::<Result<Vec<_>, RpcError>>()?;
     found.sort_by_key(|&(_, index)| index);
-    let configured: Vec<DialUid> =
-        config.dials.iter().map(|dial| dial.uid).collect();
-    let missing: Vec<DialUid> = configured
+    let online = found.iter().map(|&(uid, _)| uid).collect();
+    let resolution = config.resolve(&online);
+    let configured: Vec<String> = config
+        .dials
         .iter()
-        .copied()
-        .filter(|uid| found.iter().all(|(online, _)| online != uid))
+        .map(|dial| dial.uid.to_string())
+        .collect();
+    let missing: Vec<&String> = resolution
+        .unmatched
+        .iter()
+        .map(|&index| &configured[index])
         .collect();
     let unconfigured: Vec<DialUid> = found
         .iter()
         .map(|&(uid, _)| uid)
-        .filter(|&uid| config.binding(uid).is_none())
+        .filter(|&uid| !resolution.claims(uid))
         .collect();
     let found: Vec<Value> = found
         .iter()
@@ -893,6 +941,7 @@ fn compare(
         "found": found,
         "missing": missing,
         "unconfigured": unconfigured,
+        "ambiguous": resolution.problems,
     }))
 }
 /// Settings for a dial, or with `None` the defaults.
@@ -1252,7 +1301,7 @@ fn each_dial(
                     match invocation.output {
                         Some(output) => save_image(
                             result,
-                            &sensors::per_dial_path(&output, uid),
+                            &sensors::per_dial_path(&output, &uid.into()),
                         ),
                         None => Ok(result),
                     }
@@ -1557,6 +1606,12 @@ fn service(command: &ServiceCommand) -> Result<Value, RpcError> {
     let host = vu1ctl::os::host();
     let action = match command {
         ServiceCommand::Status => return host.status(),
+        ServiceCommand::Logs { .. } => {
+            return Err(error(
+                "internal",
+                "`service logs` is handled before reporting",
+            ));
+        }
         ServiceCommand::Edit { arguments } => {
             service_arguments(arguments, host.service_name())?;
             return host.set_arguments(arguments);
@@ -1568,6 +1623,27 @@ fn service(command: &ServiceCommand) -> Result<Value, RpcError> {
         ServiceCommand::Disable => ServiceAction::Disable,
     };
     host.control(action)
+}
+/// `vu1ctl service logs`: text on stdout, so not combinable with --json.
+fn service_logs(
+    lines: Option<usize>,
+    follow: bool,
+    json: bool,
+) -> u8 {
+    if json {
+        return fail(
+            &error(
+                "validation",
+                "`service logs` prints the log as it is: drop --json",
+            ),
+            json,
+        );
+    }
+    let lines = lines.or(follow.then_some(10));
+    match vu1ctl::os::host().logs(lines, follow) {
+        Ok(()) => 0,
+        Err(error) => fail(&error, json),
+    }
 }
 /// Fails unless `arguments` make a vu1ctl command line, with `--service
 /// NAME` when the service manager needs it, before the service is touched.
@@ -1613,23 +1689,12 @@ fn fail(
     }
     exit_code(error)
 }
-/// A log at least this large is renamed to `PATH.1` at startup.
-const LOG_ROTATE_BYTES: u64 = 10 * 1024 * 1024;
-/// Opens `--log-file` for appending, first moving a log over 10 MiB to `.1`.
-fn open_log(path: &PathBuf) -> io::Result<File> {
-    if fs::metadata(path).is_ok_and(|m| m.len() > LOG_ROTATE_BYTES) {
-        let mut rotated = path.clone().into_os_string();
-        rotated.push(".1");
-        fs::rename(path, rotated)?;
-    }
-    fs::OpenOptions::new().create(true).append(true).open(path)
-}
 /// How long the service manager should expect a stop to take.
 fn stop_wait(command: &Top) -> Duration {
     match command {
         Top::Daemon { config, .. } => config
             .clone()
-            .map_or_else(vu1ctl::server::config::default_config_path, Ok)
+            .map_or_else(vu1ctl::sensors::config::default_path, Ok)
             .and_then(|path| vu1ctl::server::config::Config::load(&path))
             .map_or_else(
                 |_| vu1ctl::server::config::Config::default().shutdown_timeout,
@@ -1703,7 +1768,7 @@ fn main() -> ExitCode {
                 .expect("the dial debug log directive is valid"),
         );
     match &cli.log_file {
-        Some(path) => match open_log(path) {
+        Some(path) => match vu1ctl::log_file::open(path) {
             Ok(file) => tracing_subscriber::fmt()
                 .with_writer(std::sync::Mutex::new(file))
                 .with_ansi(false)
@@ -1805,13 +1870,14 @@ fn execute(
             json,
         );
     }
-    // `auto_serial = true` in config.toml makes -a the default of commands
-    // given neither -t nor -a. Without a config directory there is no file.
+    // `auto_serial = true` in the [daemon] table of the vu1.toml the command
+    // reads makes -a the default of commands given neither -t nor -a.
+    // Without a config directory there is no file.
     if !cli.auto_serial
         && cli.target.is_none()
         && !cli.forget
         && uses_target(&cli.command)
-        && let Ok(path) = vu1ctl::server::config::default_config_path()
+        && let Ok(path) = command_config(&cli)
     {
         match vu1ctl::server::config::Config::auto_serial_default(&path) {
             Ok(auto) => cli.auto_serial = auto,
@@ -1829,17 +1895,35 @@ fn execute(
     }
     // Service registration: no target, signal handlers or dial traffic.
     match &cli.command {
-        Top::Install { scope, serial_port } => {
+        Top::Install {
+            scope,
+            serial_port,
+            with_pawnio,
+            insecure,
+            pawnio_version,
+            pawnio_sha,
+            pawnio_modules_version,
+            pawnio_modules_sha,
+        } => {
             return report(
                 vu1ctl::os::host().install(&vu1ctl::install::Options {
                     scope: *scope,
                     serial_port: serial_port.clone(),
+                    with_pawnio: *with_pawnio,
+                    insecure: *insecure,
+                    pawnio_version: pawnio_version.clone(),
+                    pawnio_sha: pawnio_sha.clone(),
+                    pawnio_modules_version: pawnio_modules_version.clone(),
+                    pawnio_modules_sha: pawnio_modules_sha.clone(),
                 }),
                 json,
             );
         }
         Top::Uninstall => {
             return report(vu1ctl::os::host().uninstall(), json);
+        }
+        Top::Service(ServiceCommand::Logs { lines, follow }) => {
+            return service_logs(*lines, *follow, json);
         }
         Top::Service(command) => return report(service(command), json),
         _ => {}
