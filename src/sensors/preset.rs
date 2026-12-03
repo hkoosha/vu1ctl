@@ -482,7 +482,7 @@ impl Preset {
             Self::DriveTemp | Self::Temperature => {
                 (sensor_value!(20.0), sensor_value!(80.0))
             }
-            Self::CpuLoad => (sensor_value!(0.0), sensor_value!(100.0)),
+            Self::CpuLoad => (sensor_value!(0.0), sensor_value!(40.0)),
             Self::NetIn | Self::NetOut => {
                 (sensor_value!(0.0), sensor_value!(2.0))
             }

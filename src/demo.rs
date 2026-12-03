@@ -84,7 +84,7 @@ const GAUGES: &[Gauge] = &[
         title: "",
         unit: "",
         low: sensor_value!(30.0),
-        high: sensor_value!(95.0),
+        high: sensor_value!(90.0),
         rest: 48.0,
     },
     Gauge {
@@ -100,7 +100,7 @@ const GAUGES: &[Gauge] = &[
         title: "",
         unit: "",
         low: sensor_value!(0.0),
-        high: sensor_value!(100.0),
+        high: sensor_value!(40.0),
         rest: 25.0,
     },
     Gauge {

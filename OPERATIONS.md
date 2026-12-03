@@ -549,7 +549,7 @@ two on the fan face); the file then records
 | Preset | Finds | Range | Face | Auto-range start |
 | --- | --- | --- | --- | --- |
 | `cpu-temp` | k10temp `Tdie`, else `Tctl`; zenpower likewise; coretemp `Package id`; `cpu_thermal`; `soc_thermal` | 30–90 °C, auto-range on, at least 30 wide | CPU TEMP, DEGREES C | ± 5 |
-| `cpu-load` | the CPU time counters of the OS: all logical CPUs together | 0–100 %, auto-range on, at least 0–20 | CPU LOAD, PERCENT | ± 4 |
+| `cpu-load` | the CPU time counters of the OS: all logical CPUs together | 0–40 %, auto-range on, at least 0–20 | CPU LOAD, PERCENT | ± 4 |
 | `gpu-temp` | amdgpu `edge` of a card with a `junction` sensor; nouveau; `nvidia-smi` on PATH (first GPU); radeon; amdgpu `edge` (APU); xe `pkg` | 30–90 °C | GPU TEMP, DEGREES C | ± 5 |
 | `coolant-temp` | a temperature labelled coolant, liquid or water | 24–48 °C | COOLANT, DEGREES C | ± 5 |
 | `coolant-flow` | a fan-type reading labelled flow (aquacomputer drivers report dL/h) | 0–2400 | FLOW, DL/H | ± 200 |
