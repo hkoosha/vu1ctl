@@ -63,16 +63,14 @@ use super::{
     DEBUG_LOG,
     Source,
 };
+use crate::control::rpc::RpcError;
+use crate::control::target::Target;
 use crate::serial::backlight::Rgb;
 use crate::serial::controller::DeliveryGeneration;
 use crate::serial::device::DialUid;
 use crate::serial::needle::Percent;
-use crate::server::rpc::RpcError;
-use crate::server::target::Target;
 
 const REFRESH: Duration = Duration::from_secs(10);
-const RECONNECT_MIN: Duration = Duration::from_secs(1);
-const RECONNECT_MAX: Duration = Duration::from_secs(30);
 
 /// What a dial's display shows, when vu1ctl draws it.
 #[derive(Clone, PartialEq)]
@@ -363,15 +361,14 @@ impl Stream<'_> {
             ),
         }
     }
-    fn refresh(&mut self) -> Result<(), RpcError> {
-        let online = self.output.online()?;
+    fn refresh(&mut self) {
+        let online = self.output.online();
         // A dial that reappears may have lost its state: resend everything to it.
         for uid in online.difference(&self.online) {
             self.sent.remove(uid);
         }
         self.online = online;
         self.resolve();
-        Ok(())
     }
     /// Reads every source's input, except those of sources in `held`.
     fn sample(
@@ -449,7 +446,6 @@ impl Stream<'_> {
                 debug,
             );
             let status = self.status(&key, generations, failure, wanted.stale);
-            let lost = !self.output.connected();
             outcomes.push(Outcome {
                 uid,
                 name: Some(name),
@@ -459,9 +455,6 @@ impl Stream<'_> {
                 sources: wanted.sources,
                 status,
             });
-            if lost {
-                return outcomes;
-            }
         }
         let unconfigured: Vec<(DialUid, Percent, Rgb)> = self
             .online
@@ -493,7 +486,6 @@ impl Stream<'_> {
                 failure,
                 None,
             );
-            let lost = !self.output.connected();
             outcomes.push(Outcome {
                 uid,
                 name: None,
@@ -503,9 +495,6 @@ impl Stream<'_> {
                 sources: Vec::new(),
                 status,
             });
-            if lost {
-                break;
-            }
         }
         outcomes
     }
@@ -744,7 +733,7 @@ impl Stream<'_> {
             {
                 Ok(generation) => {
                     sent.screen = Some(screen);
-                    generations.extend(generation);
+                    generations.push(generation);
                     if debug {
                         tracing::info!(target: DEBUG_LOG, dial = %label, "picture update admitted");
                     }
@@ -826,9 +815,8 @@ pub(crate) fn wait_until(
     }
 }
 
-/// Whether `run` provisions the bus in direct mode, where dials that lost their
-/// bus address come back only through provisioning. Through a daemon, the
-/// daemon provisions and this has no effect.
+/// Whether `run` provisions the bus, where dials that lost their bus address
+/// come back only through provisioning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Provisioning {
     /// Provision while a configured dial is missing (`provision = true`, the
@@ -867,16 +855,26 @@ impl Provisioning {
     }
 }
 
-/// Streams until `stop` is set. With `once`, performs a single tick, waits for
-/// delivery of what it admitted and fails when any bound dial was not updated.
-/// `provisioning` is the command line's choice; unset, the config's
-/// `provision` decides, as reloaded.
+/// How long `run` streams.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// A single tick, waiting for delivery of what it admitted; fails when any
+    /// bound dial was not updated.
+    Once,
+    /// Until `stop` is set; with `reload`, edits of the config file apply
+    /// within a tick.
+    Continuous { reload: bool },
+}
+
+/// Streams the config at `path` to the dials as `mode` says. `provisioning`
+/// is the command line's choice; unset, the config's `provision` decides, as
+/// reloaded.
 pub fn run(
     path: &Path,
     kind: Option<SourceKind>,
     target: Target,
     timeout: Duration,
-    once: bool,
+    mode: Mode,
     provisioning: Option<Provisioning>,
     stop: &AtomicBool,
 ) -> Result<Value, RpcError> {
@@ -901,11 +899,11 @@ pub fn run(
         logged_dials: BTreeMap::new(),
         report: Reporter::default(),
     };
-    let result = if once {
-        run_once(&mut stream, timeout, provisioning, stop)
-    }
-    else {
-        run_loop(&mut stream, provisioning, stop)
+    let result = match mode {
+        Mode::Once => run_once(&mut stream, timeout, provisioning, stop),
+        Mode::Continuous { reload } => {
+            run_loop(&mut stream, provisioning, reload, stop)
+        }
     };
     let closed = stream.output.close();
     let value = result?;
@@ -919,23 +917,20 @@ fn run_once(
     provisioning: Option<Provisioning>,
     stop: &AtomicBool,
 ) -> Result<Value, RpcError> {
-    stream.output.connect()?;
-    if stream.output.direct() {
-        let provisioning = Provisioning::chosen(provisioning, &stream.config);
-        let provision = match provisioning {
-            Provisioning::Skip => false,
-            Provisioning::Forced => true,
-            Provisioning::Default => {
-                let online = stream.output.online()?;
-                !stream.config.resolve(&online).unmatched.is_empty()
-            }
-        };
-        if provision {
-            provisioning.suggest_skipping();
-            stream.output.provision(stop)?;
+    let provisioning = Provisioning::chosen(provisioning, &stream.config);
+    let provision = match provisioning {
+        Provisioning::Skip => false,
+        Provisioning::Forced => true,
+        Provisioning::Default => {
+            let online = stream.output.online();
+            !stream.config.resolve(&online).unmatched.is_empty()
         }
+    };
+    if provision {
+        provisioning.suggest_skipping();
+        stream.output.provision(stop)?;
     }
-    stream.refresh()?;
+    stream.refresh();
     // Which dial a pattern means is not guessed: no dial is updated.
     if !stream.resolution.problems.is_empty() {
         return Err(RpcError::validation(format!(
@@ -962,7 +957,7 @@ fn run_once(
             Status::Unchanged => ("unchanged", None),
             Status::Admitted(generations) => {
                 match generations.into_iter().try_for_each(|generation| {
-                    stream.output.wait(generation, timeout, stop)
+                    stream.output.wait(generation, timeout)
                 }) {
                     Ok(()) => ("delivered", None),
                     Err(error) => ("failed", Some(error)),
@@ -972,7 +967,7 @@ fn run_once(
             Status::Stale(message, generations) => {
                 let error =
                     generations.into_iter().try_for_each(|generation| {
-                        stream.output.wait(generation, timeout, stop)
+                        stream.output.wait(generation, timeout)
                     });
                 (
                     "stale",
@@ -1011,84 +1006,47 @@ fn run_once(
 fn run_loop(
     stream: &mut Stream<'_>,
     provisioning: Option<Provisioning>,
+    reload: bool,
     stop: &AtomicBool,
 ) -> Result<Value, RpcError> {
-    let mut backoff = RECONNECT_MIN;
-    let mut next_connect = Instant::now();
     let mut next_refresh = Instant::now();
     let mut next_provision = Instant::now();
     let mut provisioned = false;
     let mut next_tick = Instant::now();
     while !stop.load(Ordering::Acquire) {
-        stream.reload();
+        if reload {
+            stream.reload();
+        }
         let now = Instant::now();
-        if !stream.output.connected() && now >= next_connect {
-            match stream.output.connect() {
-                Ok(()) => {
-                    stream.report.clear("connection");
-                    // A reconnected daemon may have restarted with zeroed dials.
-                    stream.sent.clear();
-                    stream.online.clear();
-                    stream.resolve();
-                    backoff = RECONNECT_MIN;
-                    next_refresh = now;
-                }
-                Err(error) => {
-                    stream.report.problem("connection", format!("cannot reach the target, retrying in {} s: {error}", backoff.as_secs()));
-                    next_connect = now + backoff;
-                    backoff = (backoff * 2).min(RECONNECT_MAX);
-                }
+        let missing = stream.missing();
+        let provisioning = Provisioning::chosen(provisioning, &stream.config);
+        let wanted = match provisioning {
+            Provisioning::Skip => false,
+            Provisioning::Forced => missing || !provisioned,
+            Provisioning::Default => missing,
+        };
+        if wanted && now >= next_provision {
+            if !provisioned {
+                provisioning.suggest_skipping();
             }
+            provisioned = true;
+            match stream.output.provision(stop) {
+                Ok(()) => stream.report.clear("provision"),
+                // Interrupted: leave at once, closing the output stops it.
+                Err(_) if stop.load(Ordering::Acquire) => break,
+                Err(error) => stream.report.problem(
+                    "provision",
+                    format!("provisioning failed: {error}"),
+                ),
+            }
+            next_provision = now + REFRESH;
+            next_refresh = now;
         }
-        if stream.output.connected() {
-            let missing = stream.missing();
-            let provisioning =
-                Provisioning::chosen(provisioning, &stream.config);
-            let wanted = match provisioning {
-                Provisioning::Skip => false,
-                Provisioning::Forced => missing || !provisioned,
-                Provisioning::Default => missing,
-            };
-            if stream.output.direct() && wanted && now >= next_provision {
-                if !provisioned {
-                    provisioning.suggest_skipping();
-                }
-                provisioned = true;
-                match stream.output.provision(stop) {
-                    Ok(()) => stream.report.clear("provision"),
-                    // Interrupted: leave at once, closing the output stops it.
-                    Err(_) if stop.load(Ordering::Acquire) => break,
-                    Err(error) => stream.report.problem(
-                        "provision",
-                        format!("provisioning failed: {error}"),
-                    ),
-                }
-                next_provision = now + REFRESH;
-                next_refresh = now;
-            }
-            if now >= next_refresh {
-                if let Err(error) = stream.refresh() {
-                    stream.report.problem(
-                        "dial list",
-                        format!("dial list refresh failed: {error}"),
-                    );
-                }
-                else {
-                    stream.report.clear("dial list");
-                }
-                next_refresh = now + REFRESH;
-            }
-            if stream.output.connected() {
-                stream.tick();
-            }
-            if !stream.output.connected() {
-                stream.report.problem(
-                    "connection",
-                    "connection to the target was lost".into(),
-                );
-                next_connect = Instant::now();
-            }
+        if now >= next_refresh {
+            stream.refresh();
+            next_refresh = now + REFRESH;
         }
+        stream.tick();
         // Fixed rate on a monotonic clock; skip ticks missed while a slow tick ran.
         let interval = stream.config.interval;
         next_tick += interval;

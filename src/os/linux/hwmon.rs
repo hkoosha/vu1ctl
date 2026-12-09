@@ -20,6 +20,7 @@ use std::path::{
     PathBuf,
 };
 
+use crate::control::rpc::RpcError;
 use crate::os::SensorBackend;
 use crate::sensors::binding::SensorValue;
 use crate::sensors::reading::{
@@ -32,7 +33,6 @@ use crate::sensors::reading::{
     SubfeatureName,
     describe,
 };
-use crate::server::rpc::RpcError;
 
 /// `ATTR_MAX` in libsensors: attribute values are short.
 const ATTR_MAX: u64 = 128;

@@ -79,6 +79,8 @@ use super::range::{
     WindowMillis,
 };
 use super::reading::SensorId;
+use crate::control::rpc::RpcError;
+use crate::control::store;
 use crate::os::HardwareSensors;
 use crate::sensors::lhm::LhmUrl;
 use crate::serial::backlight::{
@@ -90,8 +92,6 @@ use crate::serial::needle::{
     Percent,
     percent,
 };
-use crate::server::rpc::RpcError;
-use crate::server::store;
 
 /// The file format version. Any number reads, so an unknown one is reported as
 /// unsupported rather than as an invalid value.
@@ -273,9 +273,6 @@ pub struct Config {
     /// Where auto-range dials without an `aim` of their own put the needle
     /// after a zoom; unset, the middle.
     pub default_aim: Option<Percent>,
-    /// The `[daemon]` table, as written: the daemon reads it from the file,
-    /// rewrites keep it; loading checks it.
-    pub daemon: toml::Table,
     /// Kept in step with the faces through `set_face_layout`.
     face_layout: LayoutPatch,
     /// `face_layout` over the built-in default.
@@ -296,7 +293,6 @@ impl Default for Config {
             unconfigured: Unconfigured::Off,
             provision: true,
             default_aim: None,
-            daemon: toml::Table::new(),
             face_layout: LayoutPatch::default(),
             base_layout: Layout::DEFAULT,
         }
@@ -306,7 +302,7 @@ impl Default for Config {
 /// `vu1.toml` in the user's `vu1` configuration directory when it exists
 /// there, else in the machine-wide one.
 pub fn default_path() -> Result<PathBuf, RpcError> {
-    crate::server::config::default_file("vu1.toml")
+    crate::control::config::default_file("vu1.toml")
 }
 
 impl Config {
@@ -341,11 +337,10 @@ impl Config {
             .map(Some)
             .map_err(|e| invalid(format!("{}: {}", path.display(), e.message)))
     }
-    /// Parse and validate TOML text, its `[daemon]` table included.
+    /// Parse and validate TOML text.
     pub fn parse(text: &str) -> Result<Self, RpcError> {
         let file: File = toml::from_str(text)
             .map_err(|e| invalid(e.to_string().trim_end().to_owned()))?;
-        crate::server::config::Config::parse(text)?;
         file.validate()
     }
     /// What differs from `previous` as the file holds it, one line per
@@ -805,9 +800,6 @@ struct File {
     default_auto_range_aim: Option<Percent>,
     #[serde(default, skip_serializing_if = "LayoutPatch::is_empty")]
     face_layout: LayoutPatch,
-    /// Settings of `vu1ctl daemon`, and the CLI's `auto_serial`.
-    #[serde(default, skip_serializing_if = "toml::Table::is_empty")]
-    daemon: toml::Table,
     /// Dial names and the UID or UID pattern each stands for.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     uids: BTreeMap<EntryName, DialMatch>,
@@ -1222,7 +1214,6 @@ impl File {
             unconfigured: config.unconfigured,
             provision: config.provision,
             face_layout: config.face_layout,
-            daemon: config.daemon.clone(),
             uids: config.uids.clone(),
             dials,
         })
@@ -1324,7 +1315,6 @@ impl File {
             unconfigured: self.unconfigured,
             provision: self.provision,
             default_aim: self.default_auto_range_aim,
-            daemon: self.daemon,
             face_layout: self.face_layout,
             base_layout: base,
         })

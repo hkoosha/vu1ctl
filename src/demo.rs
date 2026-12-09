@@ -23,6 +23,8 @@ use serde_json::{
     json,
 };
 
+use crate::control::rpc::RpcError;
+use crate::control::target::Target;
 use crate::sensors::binding::{
     Scale,
     SensorValue,
@@ -46,12 +48,9 @@ use crate::serial::backlight::{
 };
 use crate::serial::device::DialUid;
 use crate::serial::needle::Percent;
-use crate::server::rpc::RpcError;
-use crate::server::target::Target;
 
 const TICK: Duration = Duration::from_millis(200);
 const REFRESH: Duration = Duration::from_secs(10);
-const RECONNECT: Duration = Duration::from_secs(2);
 const SCENE_SECONDS: (f64, f64) = (20.0, 45.0);
 
 /// Something a dial can pretend to measure, in its own units.
@@ -363,7 +362,7 @@ struct Sent {
 }
 
 fn deliver(
-    output: &mut Output,
+    output: &Output,
     uid: DialUid,
     scene: &Scene,
     sent: &mut Sent,
@@ -408,9 +407,9 @@ pub fn run(
     duration: Option<Duration>,
     stop: &AtomicBool,
 ) -> Result<Value, RpcError> {
-    let mut output = Output::open(target, timeout)?;
+    let output = Output::open(target, timeout)?;
     let result = show(
-        &mut output,
+        &output,
         duration.map(|duration| Instant::now() + duration),
         stop,
     );
@@ -419,7 +418,7 @@ pub fn run(
 }
 
 fn show(
-    output: &mut Output,
+    output: &Output,
     until: Option<Instant>,
     stop: &AtomicBool,
 ) -> Value {
@@ -433,29 +432,14 @@ fn show(
     );
     let mut count = 0u64;
     let start = Instant::now();
-    let (mut next_connect, mut next_refresh, mut next_tick, mut last) =
-        (start, start, start, start);
+    let (mut next_refresh, mut next_tick, mut last) = (start, start, start);
     while !stop.load(Ordering::Acquire)
         && until.is_none_or(|until| Instant::now() < until)
     {
         let now = Instant::now();
-        if !output.connected() && now >= next_connect {
-            match output.connect() {
-                Ok(()) => {
-                    report.clear("connection");
-                    // A reconnected daemon may have restarted with zeroed dials.
-                    sent.clear();
-                    next_refresh = now;
-                }
-                Err(error) => {
-                    report.problem("connection", format!("cannot reach the target, retrying in {} s: {error}", RECONNECT.as_secs()));
-                    next_connect = now + RECONNECT;
-                }
-            }
-        }
-        if output.connected() && now >= next_refresh {
+        if now >= next_refresh {
             next_refresh = now + REFRESH;
-            if output.direct() && online.is_empty() {
+            if online.is_empty() {
                 match output.provision(stop) {
                     Ok(()) => {}
                     // Interrupted: leave at once, closing the output stops it.
@@ -466,32 +450,22 @@ fn show(
                     ),
                 }
             }
-            match output.online() {
-                Ok(dials) => {
-                    // A dial that reappears may have lost its state: resend everything to it.
-                    for uid in dials.difference(&online) {
-                        sent.remove(uid);
-                    }
-                    online = dials;
-                    if online.is_empty() {
-                        report.problem("dial list", "no dials online".into());
-                    }
-                    else {
-                        report.clear("dial list");
-                    }
-                }
-                Err(error) => report.problem(
-                    "dial list",
-                    format!("dial list refresh failed: {error}"),
-                ),
+            let dials = output.online();
+            // A dial that reappears may have lost its state: resend everything to it.
+            for uid in dials.difference(&online) {
+                sent.remove(uid);
+            }
+            online = dials;
+            if online.is_empty() {
+                report.problem("dial list", "no dials online".into());
+            }
+            else {
+                report.clear("dial list");
             }
         }
         let dt = now.duration_since(last).as_secs_f64().min(1.0);
         last = now;
         for &uid in &online {
-            if !output.connected() {
-                break;
-            }
             if scenes.get(&uid).is_none_or(|scene| now >= scene.ends) {
                 count += 1;
                 scenes.insert(uid, Scene::new(&mut rng, uid, now));
@@ -512,13 +486,6 @@ fn show(
                     report.problem(&key, format!("update failed: {error}"))
                 }
             }
-        }
-        if !output.connected() {
-            report.problem(
-                "connection",
-                "connection to the target was lost".into(),
-            );
-            next_connect = Instant::now();
         }
         next_tick += TICK;
         let now = Instant::now();

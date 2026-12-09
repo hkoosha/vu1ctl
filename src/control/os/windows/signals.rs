@@ -21,7 +21,7 @@ use windows_sys::Win32::System::Console::{
 };
 use windows_sys::core::BOOL;
 
-use crate::server::os::{
+use crate::control::os::{
     Host,
     Stop,
     StopSignals,

@@ -9,7 +9,7 @@ use std::io::{
 };
 use std::path::Path;
 
-use crate::server::rpc::RpcError;
+use crate::control::rpc::RpcError;
 
 /// Where the service's `vu1.toml` and logs live (Windows; Linux and macOS
 /// install machine-wide only).

@@ -59,9 +59,8 @@ check:
   script:
     - cargo +"$RUSTFMT_TOOLCHAIN" fmt --check
     - cargo clippy --locked --all-targets -- -D warnings
-    - cargo clippy --locked --all-targets --features tls -- -D warnings
     # Fail on OS-specific Rust code outside the os/ modules (src/os/,
-    # src/serial/os/, src/server/os/). Exempt: integration tests gated as a
+    # src/serial/os/, src/control/os/). Exempt: integration tests gated as a
     # whole by a line-1 #![cfg(...)], and tests/*_support/, which only gated
     # tests include.
     - |
@@ -90,22 +89,18 @@ test:linux:
   image: rust:1.100
   script:
     - cargo test --locked
-    - cargo test --locked --features tls
 
 # test:macos:
 #   stage: test
 #   extends: .macos
 #   script:
 #     - cargo test --locked
-#     - cargo test --locked --features tls
 
 test:windows:
   stage: test
   extends: .windows
   script:
     - cargo test --locked
-    - if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    - cargo test --locked --features tls
     - if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 # Pushing a tag vX.Y.Z (matching Cargo.toml's version) builds the binaries,

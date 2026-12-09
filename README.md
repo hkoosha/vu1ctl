@@ -1,18 +1,17 @@
 # vu1ctl
 
-Controls VU1 dials: a daemon that owns the hub's serial port, a CLI for dials,
-backlights and images, and sensor streaming that drives the dials from hardware
-readings or commands. One executable, `vu1ctl`, does all of it.
+Controls VU1 dials: a CLI for dials, backlights and images, and sensor streaming
+that drives the dials from hardware readings or commands.
 
 ```sh
-vu1ctl install      # sensor streaming services: Linux, macOS and Windows
-vu1ctl dial list
+vu1ctl install      # sensor streaming service: Linux, macOS and Windows
+vu1ctl dial list    # the single attached hub, or -t PORT
 ```
 
 ```sh
 # Example config, to show some sensors. This will initialize a config file and
 # you might need to move that file to proper location based on your setup:
-vu1ctl -a sensors init cpu-temp,gpu-temp,pump-speed,net-out,net-in,fan-speed=nct6687-isa-0a20/fan3_input
+vu1ctl sensors init cpu-temp,gpu-temp,pump-speed,net-out,net-in,fan-speed=nct6687-isa-0a20/fan3_input
 ```
 
 [OPERATIONS.md](OPERATIONS.md) covers building, configuration, services and
@@ -34,15 +33,15 @@ test it. The Linux parts are working on my machine(R).
 keeps the hardware working. This is deliberate: security is left to the system
 it runs on, and so to you.**
 
-- **Any client that can reach the daemon controls every dial**, including
-  calibration, provisioning, power and reset. The default TCP/UDP listeners bind
-  to loopback, so every local user is such a client. Keep listeners
-  loopback-bound and the machine's users trusted.
-- **Sensitive information is yours to keep out.** Dial names, images, sensor
-  readings and command output go onto the dials, and a daemon serves them to any
-  client; `vu1.toml` is readable by every local user on Linux and macOS. Do not
-  bind sources, or write commands, whose values, labels or secrets you would not
-  show to every local user, or to anyone in front of the dials.
+- **Anyone who can open the hub's serial port controls every dial**, including
+  calibration, provisioning, power and reset. On Linux that is root and the
+  port's group (`uucp` or `dialout`, which the service joins); on macOS and
+  Windows every local user. Keep the machine's users trusted.
+- **Sensitive information is yours to keep out.** Images, sensor readings and
+  command output go onto the dials, and `vu1.toml` is readable by every local
+  user on Linux and macOS. Do not bind sources, or write commands, whose values,
+  labels or secrets you would not show to every local user, or to anyone in
+  front of the dials.
 - **Serial ports are yours to keep apart.** vu1ctl writes to whatever port it is
   given; `--auto-serial` takes the single attached hub-like FT231X (USB
   0403:6015). Name the hub by a stable path such as `/dev/serial/by-id/…`, or
@@ -55,8 +54,8 @@ it runs on, and so to you.**
   commands from values you do not control.
 
 What `vu1ctl install` does about it on Linux and macOS: the service runs
-`sensors run` directly on the hub, with no daemon to connect to, and reads its
-configuration only from a root-owned file (`/etc/vu1/vu1.toml` on Linux,
+`sensors run` directly on the hub and reads its configuration only from a
+root-owned file (`/etc/vu1/vu1.toml` on Linux,
 `/Library/Application Support/vu1/vu1.toml` on macOS). On Linux it runs as a
 transient unprivileged account without any capability, sandboxed. `install` only
 writes files: reloading, enabling and starting the service are left to you. That
@@ -64,11 +63,11 @@ narrows who can configure the service; it adds no authentication anywhere.
 
 On Windows, `vu1ctl install` (from a terminal opened with "Run as
 administrator") copies the executable to `%ProgramFiles%\vu1`, adds that to the
-machine `Path`, and registers and starts two services: `vu1` (the daemon,
-listening on loopback) and `vu1-sensors` (`sensors run`, a client of it). Each
-runs as its own virtual account (`NT SERVICE\vu1`, `NT SERVICE\vu1-sensors`)
-holding only `SeChangeNotifyPrivilege`, with access to just its own files. With
-the default `--scope user` the configuration lives in the installing user's
-`%APPDATA%\vu1`, so that user can change what `vu1-sensors` runs;
+machine `Path`, and registers and starts one service, `vu1`, which runs
+`sensors run` directly on the hub. It runs as its virtual account
+`NT SERVICE\vu1` (as LocalSystem once PawnIO is installed, which only SYSTEM may
+open) holding only `SeChangeNotifyPrivilege`, with access to just its own files.
+With the default `--scope user` the configuration lives in the installing user's
+`%APPDATA%\vu1`, so that user can change what the service runs;
 `--scope machine` puts it in `%ProgramData%\vu1`. `vu1ctl uninstall` removes the
-services and the program and keeps configuration, state and logs.
+service and the program and keeps configuration and logs.

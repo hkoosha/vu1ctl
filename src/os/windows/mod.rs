@@ -35,6 +35,8 @@ use super::{
     ServiceInstaller,
     Spawned,
 };
+use crate::control::os::Stop;
+use crate::control::rpc::RpcError;
 use crate::install::{
     Options,
     ServiceAction,
@@ -45,8 +47,6 @@ use crate::sensors::config::{
     SourceKind,
 };
 use crate::sensors::lhm::Lhm;
-use crate::server::os::Stop;
-use crate::server::rpc::RpcError;
 
 /// Longest interface alias (`NDIS_IF_MAX_STRING_SIZE`), in UTF-16 units.
 const MAX_ALIAS: usize = 256;

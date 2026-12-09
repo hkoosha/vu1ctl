@@ -1,8 +1,4 @@
-use std::fs::File;
-use std::io::{
-    self,
-    Write,
-};
+use std::io;
 use std::path::{
     Path,
     PathBuf,
@@ -39,11 +35,23 @@ use vu1ctl::args::{
     whole,
 };
 use vu1ctl::completion::UidCompletion;
-use vu1ctl::delivery::{
-    request,
-    send,
-    wait_delivery,
+use vu1ctl::control::direct::{
+    self,
+    Field,
 };
+use vu1ctl::control::os::{
+    Stdin,
+    Stop,
+};
+use vu1ctl::control::rpc::{
+    Request,
+    RpcError,
+};
+use vu1ctl::control::store::{
+    MAX_SOURCE_BYTES,
+    read_bounded,
+};
+use vu1ctl::control::target::Target;
 use vu1ctl::demo;
 use vu1ctl::install::ServiceAction;
 use vu1ctl::os::{
@@ -72,49 +80,24 @@ use vu1ctl::serial::needle::{
     Percent,
     RawDialValue,
 };
-use vu1ctl::server::client::{
-    Client,
-    stream_stdin,
-};
-use vu1ctl::server::direct;
-use vu1ctl::server::os::{
-    Stdin,
-    Stop,
-};
-use vu1ctl::server::rpc::{
-    Request,
-    RpcError,
-};
-use vu1ctl::server::store::{
-    DialName,
-    MAX_SOURCE_BYTES,
-    read_bounded,
-};
-use vu1ctl::server::stream::{
-    Delimiter,
-    Encoding,
-    Field,
-    Selection,
-};
-use vu1ctl::server::target::Target;
 
 #[derive(Parser)]
 #[command(
     name = "vu1ctl",
     version,
-    about = "Control VU1 dials, stream hardware sensors to them, or run the VU1 daemon"
+    about = "Control VU1 dials and stream hardware sensors to them"
 )]
 struct Cli {
-    /// Daemon or hub to use: host:port, http(s)://host:port, udp://host:port, a Unix socket or a serial device [default: localhost:5340]
+    /// The hub's serial port: a device path such as /dev/serial/by-id/usb-FTDI_…, /dev/cu.usbserial-… or COM3 [default: the single attached hub]
     #[arg(short = 't', long, global = true)]
     target: Option<String>,
-    /// Use the single attached VU1 hub directly over serial; not combinable with --target. Commands given neither default to it when the [daemon] table of vu1.toml sets `auto_serial = true`
+    /// Find the single attached VU1 hub (USB 0403:6015), as without --target; not combinable with --target
     #[arg(short = 'a', long, global = true)]
     auto_serial: bool,
     /// Print results as JSON
     #[arg(long, global = true)]
     json: bool,
-    /// How long to wait for the daemon or hub, in milliseconds, 1–300000
+    /// How long to wait for the hub, in milliseconds, 1–300000
     #[arg(long = "timeout-ms", value_name = "TIMEOUT_MS", global = true, default_value = "10000", value_parser = timeout_millis)]
     timeout: Duration,
     /// Also save what `backlight`, `dial backlight`, `dial set` or `dial reset` sends to vu1.toml, so `sensors run` keeps it: for the dial, or without a UID (or with -g) as the default; other commands ignore it
@@ -123,12 +106,12 @@ struct Cli {
     /// Instead of sending, remove what -p saves for `backlight`, `dial backlight` or `dial set`: the dial's own setting, or without a UID (or with -g) the default
     #[arg(long, global = true)]
     forget: bool,
-    #[arg(long, global = true, value_name = "PATH", help = default_help("The vu1.toml -p and --forget write and whose [daemon] auto_serial applies; `dial list` lists its [[dial]] entries first, in file order, and `hub compare` compares them with the bus", vu1ctl::sensors::config::default_path(), "; `sensors` commands take `sensors --config` instead"))]
+    #[arg(long, global = true, value_name = "PATH", help = default_help("The vu1.toml -p and --forget write; `dial list` lists its [[dial]] entries first, in file order, and `hub compare` compares them with the bus", vu1ctl::sensors::config::default_path(), "; `sensors` commands take `sensors --config` instead"))]
     sensors_config: Option<PathBuf>,
     /// Write diagnostics to this file instead of stderr; at startup a file over 10 MiB is renamed to PATH.1
     #[arg(long, global = true, value_name = "PATH")]
     log_file: Option<PathBuf>,
-    /// Run `daemon` or `sensors run` as service NAME of the OS service manager (the Windows SCM); for service definitions
+    /// Run `sensors run` as service NAME of the OS service manager (the Windows SCM); for service definitions
     #[arg(long, global = true, value_name = "NAME", hide = true)]
     service: Option<String>,
     #[command(subcommand)]
@@ -152,32 +135,14 @@ enum Top {
         /// A colour name such as yellow, or R,G,B
         #[arg(value_parser = ColorNames(parse_color))]
         color: Option<Rgb>,
-        /// Wait until the dial shows it
-        #[arg(long)]
-        wait: bool,
     },
-    /// Query the daemon
-    #[command(subcommand)]
-    Server(Server),
     /// Stream hardware sensor readings to dials and manage their bindings
     Sensors(SensorsArgs),
     /// Stream sensor readings to the dials until interrupted; short for `sensors run`
     Run(RunArgs),
-    /// Run the VU1 daemon in the foreground
-    ///
-    /// The daemon owns the hub and serves socket, HTTP and UDP clients.
-    Daemon {
-        #[arg(long, help = default_help("The vu1.toml whose [daemon] table configures the daemon", vu1ctl::sensors::config::default_path(), ""))]
-        config: Option<PathBuf>,
-        #[arg(long, help = default_help("Directory for dial names and images", vu1ctl::server::config::default_state_dir(), ""))]
-        state_dir: Option<PathBuf>,
-        /// Longest the startup provisioning may take, in milliseconds, 1–300000 [default: serial_operation_timeout_ms]; startup_timeout_ms still bounds it, and startup_provision = false skips it
-        #[arg(long = "provision-timeout-ms", value_name = "TIMEOUT_MS", value_parser = timeout_millis)]
-        provision_timeout: Option<Duration>,
-    },
     /// Print a shell completion script, e.g. `vu1ctl completions bash`
     Completions { shell: clap_complete::Shell },
-    /// Install the service that runs `vu1ctl sensors run` for you, directly on the hub (no daemon)
+    /// Install the service that runs `vu1ctl sensors run` for you, directly on the hub
     ///
     /// Fails first when a vu1.toml it would keep does not load on this OS. Windows (from a terminal opened with "Run as administrator"): copies this executable to %ProgramFiles%\vu1 and puts that on the machine PATH, creates vu1.toml when it is missing, registers the service vu1 to start with Windows and to restart 5 s after a failure, and starts it; running it again updates the installation. Linux: writes /etc/systemd/system/vu1.service, which runs as a transient account in the serial port's group without capabilities, and /etc/vu1/vu1.toml when it is missing. macOS: writes the disabled LaunchDaemon /Library/LaunchDaemons/com.vu1.plist doing the same as nobody, and /Library/Application Support/vu1/vu1.toml. On Linux and macOS only root can change the configuration, the executable is expected on the service manager's search path, and `vu1ctl service` starts and enables it. Everywhere, running it again restores the default service definition, undoing `service edit`.
     Install {
@@ -280,11 +245,6 @@ enum Hub {
     /// Scan the hub's I2C bus (diagnostics)
     I2cScan,
 }
-#[derive(Subcommand)]
-enum Server {
-    /// Show daemon and controller health
-    Status,
-}
 #[derive(Args)]
 struct RgbArgs {
     /// Red, 0–255
@@ -327,11 +287,6 @@ enum UidOrPercent {
 enum UidOrColor {
     Uid(DialUid),
     Color(Rgb),
-}
-fn dial_name(text: &str) -> Result<DialName, String> {
-    DialName::try_from_str(text).map_err(|_| {
-        "a name has 3–30 letters, digits, spaces, hyphens or underscores".into()
-    })
 }
 fn uid_or_percent(text: &str) -> Result<UidOrPercent, String> {
     if let Ok(uid) = text.parse() {
@@ -378,15 +333,6 @@ enum Dial {
         #[command(flatten)]
         dials: Dials,
     },
-    /// Name a dial; names are kept by the daemon
-    #[command(allow_missing_positional = true)]
-    Name {
-        #[command(flatten)]
-        dials: Dials,
-        /// 3–30 letters, digits, spaces, hyphens or underscores
-        #[arg(value_parser = dial_name)]
-        name: DialName,
-    },
     /// Light a dial in one colour with the needle at 50 % to find it; `off` turns both off
     #[command(allow_missing_positional = true)]
     Identify {
@@ -423,7 +369,7 @@ enum Dial {
         #[arg(long)]
         image: Option<PathBuf>,
     },
-    /// Get, set or check a dial's background image
+    /// Set a dial's background image
     #[command(subcommand)]
     Image(Image),
     /// Move the needle to a percentage
@@ -440,26 +386,17 @@ enum Dial {
         /// Read newline-separated percentages from stdin
         #[arg(long)]
         stdin: bool,
-        /// Wait until the dial shows it
-        #[arg(long)]
-        wait: bool,
     },
-    /// Stream numbers from stdin to a dial's needle or one backlight channel
+    /// Stream newline-separated numbers from stdin to a dial's needle or one backlight channel
     Stream {
         #[arg(value_parser = dial_uid, add = UidCompletion::Uid)]
         uid: DialUid,
         /// Read the numbers from stdin (required)
         #[arg(long, required = true)]
         stdin: bool,
-        /// Byte that ends each number on the wire, 0–255
-        #[arg(long, default_value = "255", value_parser = whole("a delimiter byte", 0..=255, Delimiter::try_make))]
-        delimiter: Delimiter,
         /// What the numbers drive
         #[arg(long,default_value="needle",value_parser=["needle","red","green","blue"])]
         field: String,
-        /// Wire encoding [default: binary for the needle, decimal for colours]
-        #[arg(long,value_parser=["binary","decimal"])]
-        encoding: Option<String>,
     },
     /// Set the needle's raw position, 0–65535, bypassing calibration
     #[command(allow_missing_positional = true)]
@@ -476,9 +413,6 @@ enum Dial {
         dials: Dials,
         #[command(flatten)]
         channels: RgbArgs,
-        /// Wait until the dial shows it
-        #[arg(long)]
-        wait: bool,
     },
     /// Store the raw needle position for 50 % (--half) or 100 % (--max)
     Calibrate {
@@ -502,14 +436,6 @@ enum Dial {
 }
 #[derive(Subcommand)]
 enum Image {
-    /// Save the image the daemon stores for a dial
-    Get {
-        #[command(flatten)]
-        dials: Dials,
-        /// File to write; with --global, one per dial named FILE-UID
-        #[arg(long)]
-        output: PathBuf,
-    },
     /// Show a 200×144 PNG or JPEG on a dial
     #[command(allow_missing_positional = true)]
     Set {
@@ -517,17 +443,6 @@ enum Image {
         dials: Dials,
         /// 200×144 PNG or JPEG
         file: PathBuf,
-        /// Send it even when the dial already shows these bytes
-        #[arg(long)]
-        force: bool,
-        /// Wait until the dial shows it
-        #[arg(long)]
-        wait: bool,
-    },
-    /// Print the CRC32 of the image the daemon stores for a dial
-    Crc {
-        #[command(flatten)]
-        dials: Dials,
     },
 }
 #[derive(Subcommand)]
@@ -567,7 +482,6 @@ impl Dial {
             }),
             Dial::Show { dials }
             | Dial::Reload { dials }
-            | Dial::Name { dials, .. }
             | Dial::Identify { dials, .. }
             | Dial::Behavior { dials, .. }
             | Dial::Reset { dials, .. }
@@ -575,11 +489,7 @@ impl Dial {
             | Dial::Backlight { dials, .. }
             | Dial::Calibrate { dials, .. }
             | Dial::RxBuffer { dials }
-            | Dial::Image(
-                Image::Get { dials, .. }
-                | Image::Set { dials, .. }
-                | Image::Crc { dials },
-            )
+            | Dial::Image(Image::Set { dials, .. })
             | Dial::Easing(Easing::Get { dials } | Easing::Set { dials, .. }) => {
                 Some(*dials)
             }
@@ -613,18 +523,12 @@ fn default_help(
         }
     }
 }
-struct Invocation {
-    request: Request,
-    wait: bool,
-    output: Option<PathBuf>,
-}
-fn command(command: &Top) -> Result<Invocation, RpcError> {
+fn command(command: &Top) -> Result<Request, RpcError> {
     let (operation, arguments) = match command {
         Top::Completions { .. }
         | Top::Install { .. }
         | Top::Uninstall
         | Top::Service(_)
-        | Top::Daemon { .. }
         | Top::Sensors(_)
         | Top::Run(_)
         | Top::Demo { .. }
@@ -641,7 +545,6 @@ fn command(command: &Top) -> Result<Invocation, RpcError> {
             Hub::Reset => ("hub.reset", json!({})),
             Hub::Power { state } => ("hub.power", json!({"on":state=="on"})),
         },
-        Top::Server(Server::Status) => ("server.status", json!({})),
         Top::Dial(dial) => match dial.dials() {
             Some(Dials { uid: Some(uid), .. }) => {
                 return dial_command(dial, uid);
@@ -660,25 +563,16 @@ fn command(command: &Top) -> Result<Invocation, RpcError> {
             },
         },
     };
-    Ok(Invocation {
-        request: request(operation, arguments),
-        wait: false,
-        output: None,
-    })
+    Ok(Request::new(operation, arguments))
 }
 /// The request of a per-dial command for one dial.
 fn dial_command(
     dial: &Dial,
     uid: DialUid,
-) -> Result<Invocation, RpcError> {
-    let mut wait = false;
-    let mut output = None;
+) -> Result<Request, RpcError> {
     let (operation, arguments) = match dial {
         Dial::Show { .. } => ("dial.show", json!({"uid":uid})),
         Dial::Reload { .. } => ("dial.reload", json!({"uid":uid})),
-        Dial::Name { name, .. } => {
-            ("dial.name", json!({"uid":uid,"name":name}))
-        }
         Dial::Identify { color, .. } => {
             ("dial.identify", json!({"uid":uid,"color":color}))
         }
@@ -716,27 +610,18 @@ fn dial_command(
             first,
             percent,
             global,
-            wait: w,
             stdin: false,
-        } => {
-            wait = w.to_owned();
-            (
-                "dial.set",
-                json!({"uid":uid,"value":set_value(*first,*percent,*global)?}),
-            )
-        }
+        } => (
+            "dial.set",
+            json!({"uid":uid,"value":set_value(*first,*percent,*global)?}),
+        ),
         Dial::Raw { value, .. } => {
             ("dial.raw", json!({"uid":uid,"value":value}))
         }
-        Dial::Backlight {
-            channels, wait: w, ..
-        } => {
-            wait = w.to_owned();
-            (
-                "dial.backlight",
-                json!({"uid":uid,"red":channels.red,"green":channels.green,"blue":channels.blue}),
-            )
-        }
+        Dial::Backlight { channels, .. } => (
+            "dial.backlight",
+            json!({"uid":uid,"red":channels.red,"green":channels.green,"blue":channels.blue}),
+        ),
         Dial::Calibrate { half, max, .. } => (
             "dial.calibrate",
             json!({"uid":uid,"value":half.or(*max).ok_or_else(||error("validation","calibration requires --half or --max"))?,"half":half.is_some()}),
@@ -760,34 +645,15 @@ fn dial_command(
             }
             ("dial.easing.set", args)
         }
-        Dial::Image(Image::Get { output: file, .. }) => {
-            output = Some(file.clone());
-            ("dial.image.get", json!({"uid":uid}))
-        }
-        Dial::Image(Image::Crc { .. }) => {
-            ("dial.image.crc", json!({"uid":uid}))
-        }
-        Dial::Image(Image::Set {
-            file,
-            force,
-            wait: w,
-            ..
-        }) => {
-            wait = w.to_owned();
-            (
-                "dial.image.set",
-                json!({"uid":uid,"source_base64":source(file)?,"force":force}),
-            )
-        }
+        Dial::Image(Image::Set { file, .. }) => (
+            "dial.image.set",
+            json!({"uid":uid,"source_base64":source(file)?}),
+        ),
         Dial::List | Dial::Stream { .. } | Dial::Set { stdin: true, .. } => {
             return Err(error("internal", "not a per-dial request"));
         }
     };
-    Ok(Invocation {
-        request: request(operation, arguments),
-        wait,
-        output,
-    })
+    Ok(Request::new(operation, arguments))
 }
 /// The percentage of `dial set`: `UID PERCENT`, or with --global `PERCENT` alone.
 fn set_value(
@@ -805,59 +671,18 @@ fn set_value(
         _ => Err(error("validation", "give a dial UID and a percentage")),
     }
 }
-fn selection(
-    uid: DialUid,
-    field: &str,
-    encoding: Option<&str>,
-    delimiter: Delimiter,
-) -> Result<Selection, RpcError> {
-    let field = match field {
-        "needle" => Field::Needle,
-        "red" => Field::Red,
-        "green" => Field::Green,
-        "blue" => Field::Blue,
-        _ => return Err(error("validation", "unsupported field")),
-    };
-    let encoding = match encoding {
-        Some("binary") => Encoding::Binary,
-        Some("decimal") => Encoding::Decimal,
-        None if matches!(field, Field::Needle) => Encoding::Binary,
-        None => Encoding::Decimal,
-        _ => return Err(error("validation", "unsupported encoding")),
-    };
-    let selection = Selection {
-        uid,
-        field,
-        encoding,
-        delimiter,
-        keepalive: true,
-    };
-    selection.validate()?;
-    Ok(selection)
-}
-fn daemon_only(command: &Top) -> bool {
-    matches!(
-        command,
-        Top::Server(_)
-            | Top::Dial(
-                Dial::Name { .. }
-                    | Dial::Image(Image::Get { .. } | Image::Crc { .. })
-            )
-    )
+fn field(field: &str) -> Result<Field, RpcError> {
+    match field {
+        "needle" => Ok(Field::Needle),
+        "red" => Ok(Field::Red),
+        "green" => Ok(Field::Green),
+        "blue" => Ok(Field::Blue),
+        _ => Err(error("validation", "unsupported field")),
+    }
 }
 /// The vu1.toml of -p, --forget and `dial list`.
 fn sensors_path(path: Option<PathBuf>) -> Result<PathBuf, RpcError> {
     path.map_or_else(vu1ctl::sensors::config::default_path, Ok)
-}
-/// The vu1.toml `cli` reads: `sensors --config` or `run --config`, else
-/// `--sensors-config`, else the default one.
-fn command_config(cli: &Cli) -> Result<PathBuf, RpcError> {
-    let given = match &cli.command {
-        Top::Sensors(args) => args.config.clone(),
-        Top::Run(args) => args.config.clone(),
-        _ => None,
-    };
-    sensors_path(given.or_else(|| cli.sensors_config.clone()))
 }
 /// Puts `dial list`'s dials in the order of their `[[dial]]` entries in
 /// `config`, each with its `order` there counting from 1 and the entry's name
@@ -1044,7 +869,7 @@ fn run(
         );
     }
     cli.command = match cli.command {
-        Top::Backlight { first, color, wait } => {
+        Top::Backlight { first, color } => {
             let (uid, color) = backlight_args(first, color)?;
             let color = color.ok_or_else(|| {
                 error(
@@ -1062,7 +887,6 @@ fn run(
                     green: color.green,
                     blue: color.blue,
                 },
-                wait,
             })
         }
         command => command,
@@ -1118,47 +942,21 @@ fn run(
     }
     Ok(result)
 }
-/// Sends the command to its target.
+/// Sends the command to the hub.
 fn dispatch(
     cli: Cli,
     stop: Arc<AtomicBool>,
 ) -> Result<Value, RpcError> {
-    let target = if cli.auto_serial {
-        None
-    }
-    else {
-        Some(Target::parse(cli.target.as_deref())?)
-    };
-    // Direct-only rejection precedes hub discovery and opening the serial port, including commands with daemon-owned source files.
-    if target
-        .as_ref()
-        .is_none_or(|target| matches!(target, Target::Serial(_)))
-        && daemon_only(&cli.command)
-    {
-        return Err(error(
-            "validation",
-            "operation requires daemon state and is unavailable in direct serial mode",
-        ));
-    }
-    let target = match target {
-        Some(target) => target,
-        None => Target::auto_serial()?,
-    };
+    let target = Target::select(cli.target.as_deref())?;
     let timeout = cli.timeout;
-    let selected = match &cli.command {
-        Top::Dial(Dial::Stream {
-            uid,
-            field,
-            encoding,
-            delimiter,
-            ..
-        }) => Some(selection(*uid, field, encoding.as_deref(), *delimiter)?),
+    let streamed = match &cli.command {
+        Top::Dial(Dial::Stream { uid, field: f, .. }) => {
+            Some((*uid, field(f)?))
+        }
         Top::Dial(Dial::Set {
             first, stdin: true, ..
         }) => match first {
-            Some(UidOrPercent::Uid(uid)) => {
-                Some(selection(*uid, "needle", None, Delimiter::make(255))?)
-            }
+            Some(UidOrPercent::Uid(uid)) => Some((*uid, Field::Needle)),
             _ => {
                 return Err(error(
                     "validation",
@@ -1168,90 +966,28 @@ fn dispatch(
         },
         _ => None,
     };
-    if let Some(selection) = selected {
-        return match target {
-            Target::Serial(port) => {
-                let stdin = vu1ctl::server::os::host();
-                let input = stdin
-                    .duplicate()
-                    .and_then(|file| stdin.interruptible(file, vec![stop]))
-                    .map_err(|e| error("input", e.to_string()))?;
-                direct::stream_stdin(port.name(), selection, input, timeout)
-            }
-            _ => stream_stdin(
-                &target,
-                selection,
-                vu1ctl::server::os::host()
-                    .duplicate()
-                    .map_err(|e| error("input", e.to_string()))?,
-                timeout,
-                stop,
-            ),
-        };
-    }
-    if matches!(target, Target::Udp { .. }) {
-        return Err(error(
-            "validation",
-            "UDP targets support selected-dial streams only",
-        ));
+    if let Some((uid, field)) = streamed {
+        let stdin = vu1ctl::control::os::host();
+        let input = stdin
+            .duplicate()
+            .and_then(|file| stdin.interruptible(file, vec![stop]))
+            .map_err(|e| error("input", e.to_string()))?;
+        return direct::stream_stdin(target.port(), uid, field, input, timeout);
     }
     if let Top::Dial(dial) = &cli.command
         && dial.dials().is_some_and(|dials| dials.global)
     {
         return each_dial(dial, &target, timeout, &stop);
     }
-    let invocation = command(&cli.command)?;
-    let result = match &target {
-        Target::Serial(port) => {
-            direct::execute(port.name(), invocation.request, timeout, &stop)?
-        }
-        _ => {
-            let mut client = Client::connect(&target, timeout)?;
-            let result = send(&mut client, invocation.request)?;
-            if invocation.wait {
-                wait_delivery(&mut client, result, timeout, &stop)?
-            }
-            else {
-                result
-            }
-        }
-    };
+    let result =
+        direct::execute(target.port(), command(&cli.command)?, timeout, &stop)?;
     if stop.load(Ordering::Acquire) {
         return Err(interrupted(result));
     }
-    match invocation.output {
-        Some(output) => save_image(result, &output),
-        None => Ok(result),
-    }
+    Ok(result)
 }
 fn interrupted(details: Value) -> RpcError {
     RpcError {code:"interrupted".into(),message:"command interrupted; the observed result is retained and no in-flight hardware cancellation is claimed".into(),details:Some(details)}
-}
-/// Writes the source image of an image result to `output`, replacing the bytes in the result by the file name.
-fn save_image(
-    mut result: Value,
-    output: &Path,
-) -> Result<Value, RpcError> {
-    let encoded = result
-        .get("source_base64")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            error("malformed_reply", "image result has no source bytes")
-        })?;
-    let bytes = STANDARD
-        .decode(encoded)
-        .map_err(|e| error("malformed_reply", e.to_string()))?;
-    let mut file = File::create(output)
-        .map_err(|e| error("storage", format!("{}: {e}", output.display())))?;
-    file.write_all(&bytes)
-        .and_then(|_| file.flush())
-        .map_err(|e| error("storage", format!("{}: {e}", output.display())))?;
-    if let Some(object) = result.as_object_mut() {
-        object.remove("source_base64");
-        object.insert("output".into(), json!(output));
-        object.insert("bytes".into(), json!(bytes.len()));
-    }
-    Ok(result)
 }
 /// Runs a per-dial command for every online dial and reports each outcome; any
 /// failure fails the whole command after every dial was tried.
@@ -1261,61 +997,12 @@ fn each_dial(
     timeout: Duration,
     stop: &AtomicBool,
 ) -> Result<Value, RpcError> {
-    let outcomes = match target {
-        Target::Serial(port) => direct::execute_each(
-            port.name(),
-            |uid| dial_command(dial, uid).map(|invocation| invocation.request),
-            timeout,
-            stop,
-        )?,
-        _ => {
-            let mut client = Client::connect(target, timeout)?;
-            let listed = send(&mut client, request("dial.list", json!({})))?;
-            let uids = listed
-                .get("dials")
-                .and_then(Value::as_array)
-                .ok_or_else(|| {
-                    error("malformed_reply", "dial.list returned no dial array")
-                })?
-                .iter()
-                .map(|dial| {
-                    dial.get("uid")
-                        .and_then(Value::as_str)
-                        .and_then(|uid| uid.parse::<DialUid>().ok())
-                        .ok_or_else(|| {
-                            error(
-                                "malformed_reply",
-                                "listed dial has no valid UID",
-                            )
-                        })
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let mut outcomes = Vec::with_capacity(uids.len());
-            for uid in uids {
-                if stop.load(Ordering::Acquire) {
-                    break;
-                }
-                let outcome = dial_command(dial, uid).and_then(|invocation| {
-                    let result = send(&mut client, invocation.request)?;
-                    let result = if invocation.wait {
-                        wait_delivery(&mut client, result, timeout, stop)?
-                    }
-                    else {
-                        result
-                    };
-                    match invocation.output {
-                        Some(output) => save_image(
-                            result,
-                            &sensors::per_dial_path(&output, &uid.to_string()),
-                        ),
-                        None => Ok(result),
-                    }
-                });
-                outcomes.push((uid, outcome));
-            }
-            outcomes
-        }
-    };
+    let outcomes = direct::execute_each(
+        target.port(),
+        |uid| dial_command(dial, uid),
+        timeout,
+        stop,
+    )?;
     if outcomes.is_empty() {
         return Err(error("validation", "no dials are online"));
     }
@@ -1352,15 +1039,10 @@ fn each_dial(
 }
 fn exit_code(error: &RpcError) -> u8 {
     match error.code.as_str() {
-        "validation"
-        | "invalid_input"
-        | "unknown_operation"
-        | "configuration"
-        | "unsupported_transport"
-        | "tls_feature_required" => 2,
+        "validation" | "invalid_input" | "unknown_operation"
+        | "configuration" => 2,
         "transport_unavailable"
         | "target_stat"
-        | "tls"
         | "port_unavailable"
         | "port_busy"
         | "disconnected"
@@ -1381,9 +1063,7 @@ fn human(result: &Value) {
                 "{order}{}  index {}  {}",
                 dial.get("uid").and_then(Value::as_str).unwrap_or("?"),
                 dial.get("index").unwrap_or(&Value::Null),
-                dial.get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unnamed")
+                dial.get("entry").and_then(Value::as_str).unwrap_or("-")
             );
         }
     }
@@ -1418,12 +1098,6 @@ fn human(result: &Value) {
             }
         }
     }
-    else if let Some(crc) = result.get("crc32").and_then(Value::as_str) {
-        println!(
-            "CRC32 {crc} (exists: {})",
-            result.get("exists").unwrap_or(&Value::Null)
-        );
-    }
     else if let Some(readings) =
         result.get("readings").and_then(Value::as_array)
     {
@@ -1441,15 +1115,9 @@ fn human(result: &Value) {
         result.get("results").and_then(Value::as_array)
     {
         for entry in results {
-            let outcome = match (entry.get("error"), entry.get("result")) {
-                (Some(error), _) => {
-                    format!("error: {}", text(&error["message"]))
-                }
-                (None, Some(result)) => result.get("output").map_or_else(
-                    || "ok".to_owned(),
-                    |output| format!("saved {}", text(output)),
-                ),
-                (None, None) => "-".to_owned(),
+            let outcome = match entry.get("error") {
+                Some(error) => format!("error: {}", text(&error["message"])),
+                None => "ok".to_owned(),
             };
             println!("{}  {outcome}", text(&entry["uid"]));
         }
@@ -1600,8 +1268,7 @@ fn uses_target(command: &Top) -> bool {
         Top::Completions { .. }
         | Top::Install { .. }
         | Top::Uninstall
-        | Top::Service(_)
-        | Top::Daemon { .. } => false,
+        | Top::Service(_) => false,
         Top::Sensors(args) => sensors::uses_target(args),
         _ => true,
     }
@@ -1694,20 +1361,6 @@ fn fail(
     }
     exit_code(error)
 }
-/// How long the service manager should expect a stop to take.
-fn stop_wait(command: &Top) -> Duration {
-    match command {
-        Top::Daemon { config, .. } => config
-            .clone()
-            .map_or_else(vu1ctl::sensors::config::default_path, Ok)
-            .and_then(|path| vu1ctl::server::config::Config::load(&path))
-            .map_or_else(
-                |_| vu1ctl::server::config::Config::default().shutdown_timeout,
-                |config| config.shutdown_timeout,
-            ),
-        _ => Duration::from_secs(10),
-    }
-}
 fn main() -> ExitCode {
     vu1ctl::completion::complete(Cli::command);
     let mut cli = match Cli::try_parse() {
@@ -1748,8 +1401,7 @@ fn main() -> ExitCode {
     // Long-running services log their lifecycle by default.
     let service = matches!(
         &cli.command,
-        Top::Daemon { .. }
-            | Top::Demo { .. }
+        Top::Demo { .. }
             | Top::Sensors(SensorsArgs {
                 command: SensorsCommand::Run(RunOptions { once: false, .. }),
                 ..
@@ -1800,18 +1452,14 @@ fn main() -> ExitCode {
     };
     let serviceable = matches!(
         &cli.command,
-        Top::Daemon { .. }
-            | Top::Sensors(SensorsArgs {
-                command: SensorsCommand::Run(RunOptions { once: false, .. }),
-                ..
-            })
+        Top::Sensors(SensorsArgs {
+            command: SensorsCommand::Run(RunOptions { once: false, .. }),
+            ..
+        })
     );
     if !serviceable {
         return ExitCode::from(fail(
-            &error(
-                "validation",
-                "--service applies only to `daemon` and `sensors run`",
-            ),
+            &error("validation", "--service applies only to `sensors run`"),
             json,
         ));
     }
@@ -1825,7 +1473,8 @@ fn main() -> ExitCode {
             ));
         }
     };
-    let wait = stop_wait(&cli.command);
+    // How long the service manager should expect a stop to take.
+    let wait = Duration::from_secs(10);
     let body_stop = stop.clone();
     let result = vu1ctl::os::host().run(
         &name,
@@ -1841,7 +1490,7 @@ fn main() -> ExitCode {
 /// Runs the parsed command; `stop` is the installed stop when a service
 /// manager runs it, else commands that need one install it here.
 fn execute(
-    mut cli: Cli,
+    cli: Cli,
     stop: Option<Stop>,
 ) -> u8 {
     let json = cli.json;
@@ -1874,20 +1523,6 @@ fn execute(
             ),
             json,
         );
-    }
-    // `auto_serial = true` in the [daemon] table of the vu1.toml the command
-    // reads makes -a the default of commands given neither -t nor -a.
-    // Without a config directory there is no file.
-    if !cli.auto_serial
-        && cli.target.is_none()
-        && !cli.forget
-        && uses_target(&cli.command)
-        && let Ok(path) = command_config(&cli)
-    {
-        match vu1ctl::server::config::Config::auto_serial_default(&path) {
-            Ok(auto) => cli.auto_serial = auto,
-            Err(error) => return fail(&error, json),
-        }
     }
     // Pure output: no target resolution, signal handlers or hardware access.
     if let Top::Completions { shell } = cli.command {
@@ -1941,49 +1576,19 @@ fn execute(
         }
     };
     let result = match cli.command {
-        // The daemon owns the hub through its config.
-        Top::Daemon {
-            config,
-            state_dir,
-            provision_timeout,
-        } => {
-            return match vu1ctl::server::daemon::run(
-                config,
-                state_dir,
-                provision_timeout,
-                &stop,
-            ) {
-                Ok(()) => 0,
-                Err(error) => fail(&error, json),
-            };
-        }
         Top::Sensors(args) => {
-            let (target, auto) = (cli.target, cli.auto_serial);
+            let target = cli.target;
             sensors::execute(
                 args,
-                || {
-                    if auto {
-                        Target::auto_serial()
-                    }
-                    else {
-                        Target::parse(target.as_deref())
-                    }
-                },
+                || Target::select(target.as_deref()),
                 cli.timeout,
                 stop.flag(),
             )
         }
-        Top::Demo { duration } => {
-            let target = if cli.auto_serial {
-                Target::auto_serial()
-            }
-            else {
-                Target::parse(cli.target.as_deref())
-            };
-            target.and_then(|target| {
+        Top::Demo { duration } => Target::select(cli.target.as_deref())
+            .and_then(|target| {
                 demo::run(target, cli.timeout, duration, stop.flag())
-            })
-        }
+            }),
         _ => run(cli, stop.flag().clone()),
     };
     report(result, json)

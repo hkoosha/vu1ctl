@@ -4,6 +4,7 @@ use std::time::{
     Instant,
 };
 
+use vu1ctl::control::rpc::RpcError;
 use vu1ctl::sensors::binding::{
     CriticalRange,
     Scale,
@@ -37,7 +38,6 @@ use vu1ctl::sensors::range::{
     start,
 };
 use vu1ctl::serial::needle::Percent;
-use vu1ctl::server::rpc::RpcError;
 
 /// A face drawn alone, labelled with `scale`.
 trait Render {

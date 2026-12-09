@@ -10,7 +10,7 @@ use serde::{
 };
 
 use super::binding::SensorValue;
-use crate::server::rpc::RpcError;
+use crate::control::rpc::RpcError;
 
 /// A libsensors chip name, e.g. `k10temp-pci-00c3`: 1..=128 printable ASCII
 /// characters without '/' or '"'.

@@ -27,12 +27,12 @@ use super::binding::{
     CriticalRange,
     Scale,
 };
+use crate::control::rpc::RpcError;
 use crate::serial::image::{
     HEIGHT,
     WIDTH,
 };
 use crate::serial::needle::Percent;
-use crate::server::rpc::RpcError;
 
 /// The stock face a generated background starts from.
 #[derive(

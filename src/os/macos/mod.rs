@@ -22,6 +22,8 @@ use super::{
     ServiceInstaller,
     Spawned,
 };
+use crate::control::os::Stop;
+use crate::control::rpc::RpcError;
 use crate::install::{
     Options,
     ServiceAction,
@@ -31,8 +33,6 @@ use crate::sensors::config::{
     SourceKey,
     SourceKind,
 };
-use crate::server::os::Stop;
-use crate::server::rpc::RpcError;
 
 /// Every capability of this crate on macOS.
 #[derive(Clone, Copy, Debug, Default)]

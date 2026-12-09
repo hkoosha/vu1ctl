@@ -8,7 +8,6 @@ use std::process::{
 };
 
 use ctl_support::{
-    Daemon,
     Hub,
     TempDir,
     UID,
@@ -58,27 +57,26 @@ fn ok(
         )
     })
 }
+/// Whether a hub write after the first `before` writes `matches`.
+fn written(
+    hub: &Hub,
+    before: usize,
+    matches: impl Fn(u8, &[u8]) -> bool,
+) -> bool {
+    hub.writes.lock().unwrap()[before..]
+        .iter()
+        .any(|(command, payload)| matches(*command, payload))
+}
 #[test]
-fn daemon_cli_and_direct_mode_use_same_real_tty_protocol() {
+fn every_dial_and_hub_command_speaks_the_real_tty_protocol() {
     let hub = Hub::new();
     let directory = TempDir::new();
-    let socket = directory.0.join("vu1.sock");
-    let state = directory.0.join("state");
-    let config = |address: &str| {
-        let path = directory.0.join("vu1.toml");
-        std::fs::write(&path, format!(
-            "version = 1\n\n[daemon]\nserial_port = {:?}\ntcp_bind = {address:?}\nunix_socket = {:?}\nupdate_interval_ms = 1\nserial_operation_timeout_ms = 2000\nshutdown_timeout_ms = 2000\n",
-            hub.path.to_str().unwrap(), socket.to_str().unwrap()
-        )).unwrap();
-        path
-    };
-    let mut daemon = Daemon::start(config, &state);
-    let address = daemon.address.clone();
-    let unix = socket.to_str().unwrap();
-    let http = format!("http://{address}");
+    let serial = hub.path.to_str().unwrap();
+
+    let before = hub.writes.lock().unwrap().len();
     assert!(
         ok(
-            unix,
+            serial,
             &[
                 "dial",
                 "list"
@@ -88,88 +86,43 @@ fn daemon_cli_and_direct_mode_use_same_real_tty_protocol() {
         .contains(UID)
     );
     assert!(
-        ok(
-            &http,
-            &[
-                "dial",
-                "show",
-                UID
-            ]
-        )
-        .to_string()
-        .contains(UID)
+        !written(&hub, before, |command, _| matches!(command, 3 | 0x13)),
+        "discovery must not zero/off unrelated state"
     );
-    ok(
-        unix,
+    let shown = ok(
+        serial,
         &[
             "dial",
-            "name",
+            "show",
             UID,
-            "CPU Load",
         ],
     );
-    ok(
-        &address,
+    assert!(shown.to_string().contains(UID), "{shown}");
+    assert!(shown.get("daemon_metadata").is_none(), "{shown}");
+    for arguments in [
         &[
             "dial",
             "reload",
             UID,
-        ],
-    );
-    ok(
-        unix,
-        &[
-            "dial",
-            "set",
-            UID,
-            "50",
-            "--wait",
-        ],
-    );
-    ok(
-        unix,
-        &[
-            "dial",
-            "backlight",
-            UID,
-            "--red",
-            "255",
-            "--green",
-            "128",
-            "--blue",
-            "0",
-            "--wait",
-        ],
-    );
-    ok(
-        unix,
+        ][..],
         &[
             "dial",
             "identify",
             UID,
             "red",
         ],
-    );
-    ok(
-        unix,
         &[
             "dial",
             "behavior",
             UID,
             "responsive",
         ],
-    );
-    ok(
-        unix,
         &[
             "dial",
             "easing",
             "get",
             UID,
         ],
-    );
-    ok(
-        unix,
         &[
             "dial",
             "easing",
@@ -181,18 +134,12 @@ fn daemon_cli_and_direct_mode_use_same_real_tty_protocol() {
             "--period-ms",
             "50",
         ],
-    );
-    ok(
-        unix,
         &[
             "dial",
             "raw",
             UID,
             "65535",
         ],
-    );
-    ok(
-        unix,
         &[
             "dial",
             "calibrate",
@@ -200,14 +147,79 @@ fn daemon_cli_and_direct_mode_use_same_real_tty_protocol() {
             "--half",
             "32768",
         ],
-    );
-    ok(
-        unix,
         &[
             "dial",
             "rx-buffer",
             UID,
         ],
+        &[
+            "hub",
+            "scan",
+        ],
+        &[
+            "hub",
+            "i2c-scan",
+        ],
+        &[
+            "hub",
+            "provision",
+        ],
+        &[
+            "hub",
+            "power",
+            "on",
+        ],
+        &[
+            "hub",
+            "reset",
+        ],
+    ] {
+        ok(serial, arguments);
+    }
+
+    // One-shot writes return once the hub has acknowledged them.
+    let before = hub.writes.lock().unwrap().len();
+    ok(
+        serial,
+        &[
+            "dial",
+            "set",
+            UID,
+            "50",
+        ],
+    );
+    assert!(written(&hub, before, |command, payload| command == 3
+        && payload
+            == [
+                0,
+                50
+            ]));
+    let before = hub.writes.lock().unwrap().len();
+    ok(
+        serial,
+        &[
+            "dial",
+            "backlight",
+            UID,
+            "--red",
+            "255",
+            "--green",
+            "0",
+            "--blue",
+            "0",
+        ],
+    );
+    assert!(
+        written(&hub, before, |command, payload| command == 0x13
+            && payload
+                == [
+                    0,
+                    100,
+                    0,
+                    0,
+                    100
+                ]),
+        "8-bit full red must be scaled exactly once; the unlit white byte is always 100"
     );
 
     let image = directory.0.join("face.png");
@@ -230,99 +242,56 @@ fn daemon_cli_and_direct_mode_use_same_real_tty_protocol() {
         ]),
     );
     pixels.save(&image).unwrap();
+    let before = hub.writes.lock().unwrap().len();
     ok(
-        unix,
+        serial,
         &[
             "dial",
             "image",
             "set",
             UID,
             image.to_str().unwrap(),
-            "--wait",
-        ],
-    );
-    let crc = ok(
-        unix,
-        &[
-            "dial",
-            "image",
-            "crc",
-            UID,
         ],
     );
     assert!(
-        crc.to_string().contains("true"),
-        "uploaded source must exist"
-    );
-    let output = directory.0.join("download.png");
-    let downloaded = cli(
-        unix,
-        &[
-            "dial",
-            "image",
-            "get",
-            UID,
-            "--output",
-            output.to_str().unwrap(),
-        ],
-        None,
+        written(&hub, before, |command, _| command == 0x0f),
+        "the image data is sent"
     );
     assert!(
-        downloaded.status.success(),
-        "{}",
-        String::from_utf8_lossy(&downloaded.stderr)
+        written(&hub, before, |command, payload| command == 0x10
+            && payload == [0]),
+        "the uploaded image is shown"
     );
-    assert_eq!(
-        std::fs::read(&image).unwrap(),
-        std::fs::read(&output).unwrap()
-    );
-    // --global runs a per-dial command for every online dial; files get the UID in their name.
-    let named = ok(
-        unix,
-        &[
-            "dial",
-            "name",
-            "-g",
-            "Every Dial",
-        ],
-    );
-    assert_eq!(
-        (
-            named["global"].as_bool(),
-            named["results"][0]["uid"].as_str()
-        ),
-        (Some(true), Some(UID)),
-        "{named}"
-    );
-    let saved = ok(
-        unix,
-        &[
-            "dial",
-            "image",
-            "get",
-            "--global",
-            "--output",
-            output.to_str().unwrap(),
-        ],
-    );
-    assert_eq!(
-        std::fs::read(&image).unwrap(),
-        std::fs::read(directory.0.join(format!("download-{UID}.png"))).unwrap(),
-        "{saved}"
-    );
-    ok(
-        unix,
+
+    // --global runs a per-dial command for every online dial.
+    let before = hub.writes.lock().unwrap().len();
+    let global = ok(
+        serial,
         &[
             "dial",
             "set",
             "-g",
             "60",
-            "--wait",
         ],
     );
+    assert_eq!(
+        (
+            global["global"].as_bool(),
+            global["results"][0]["uid"].as_str()
+        ),
+        (Some(true), Some(UID)),
+        "{global}"
+    );
+    assert!(written(&hub, before, |command, payload| command == 3
+        && payload
+            == [
+                0,
+                60
+            ]));
 
+    let before = hub.writes.lock().unwrap().len();
     let stream = cli(
-        unix,
+        serial,
         &[
             "dial",
             "stream",
@@ -336,200 +305,59 @@ fn daemon_cli_and_direct_mode_use_same_real_tty_protocol() {
         "{}",
         String::from_utf8_lossy(&stream.stderr)
     );
-    assert!(hub.writes.lock().unwrap().iter().any(
-        |(command, payload)| *command == 3
+    let streamed: serde_json::Value =
+        serde_json::from_slice(&stream.stdout).unwrap();
+    assert_eq!(streamed["samples"], 3, "{streamed}");
+    assert!(
+        written(&hub, before, |command, payload| command == 3
             && payload
-                == &[
+                == [
                     0,
                     75
-                ]
-    ));
-    ok(
-        unix,
-        &[
-            "hub",
-            "scan",
-        ],
-    );
-    ok(
-        unix,
-        &[
-            "hub",
-            "i2c-scan",
-        ],
-    );
-    ok(
-        unix,
-        &[
-            "hub",
-            "provision",
-        ],
-    );
-    ok(
-        unix,
-        &[
-            "hub",
-            "power",
-            "on",
-        ],
-    );
-    ok(
-        unix,
-        &[
-            "hub",
-            "reset",
-        ],
-    );
-    ok(
-        unix,
-        &[
-            "dial",
-            "reset",
-            UID,
-        ],
-    );
-
-    let busy = cli(
-        hub.path.to_str().unwrap(),
-        &[
-            "dial",
-            "set",
-            UID,
-            "10",
-        ],
-        None,
-    );
-    assert!(
-        !busy.status.success(),
-        "direct mode must not interfere with daemon ownership"
-    );
-    let invalid = cli(
-        unix,
-        &[
-            "dial",
-            "set",
-            UID,
-            "101",
-        ],
-        None,
-    );
-    assert!(
-        !invalid.status.success(),
-        "typed validation must reject percent101"
-    );
-    daemon.stop();
-    assert!(
-        !socket.exists(),
-        "shutdown must remove the owned Unix socket"
-    );
-
-    // Persisted metadata survives process restart; no SQL or daemon-local upload path.
-    let mut restarted = Daemon::start(config, &state);
-    assert!(
-        ok(
-            &restarted.address,
-            &[
-                "dial",
-                "show",
-                UID
-            ]
-        )
-        .to_string()
-        .contains("Every Dial"),
-        "the name set with --global persists"
-    );
-    restarted.stop();
-
-    let serial = hub.path.to_str().unwrap();
-    let before = hub.writes.lock().unwrap().len();
-    ok(
-        serial,
-        &[
-            "dial",
-            "list",
-        ],
-    );
-    assert!(
-        hub.writes.lock().unwrap()[before..]
-            .iter()
-            .all(|(command, _)| !matches!(command, 3 | 0x13)),
-        "direct discovery must not zero/off unrelated state"
-    );
-    ok(
-        serial,
-        &[
-            "dial",
-            "set",
-            UID,
-            "100",
-        ],
-    );
-    ok(
-        serial,
-        &[
-            "dial",
-            "backlight",
-            UID,
-            "--red",
-            "255",
-            "--green",
-            "0",
-            "--blue",
-            "0",
-        ],
-    );
-    let records = hub.writes.lock().unwrap();
-    assert!(records.iter().any(|(command, payload)| *command == 3
-        && payload
-            == &[
-                0,
-                100
-            ]));
-    assert!(
-        records.iter().any(|(command, payload)| *command == 0x13
-            && payload
-                == &[
-                    0,
-                    100,
-                    0,
-                    0,
-                    100
                 ]),
-        "8-bit full red must be scaled exactly once; the unlit white byte is always 100"
+        "the last sample is delivered"
     );
-    drop(records);
-    let direct_stream = cli(
+    let before = hub.writes.lock().unwrap().len();
+    let channel = cli(
         serial,
         &[
             "dial",
             "stream",
             UID,
             "--stdin",
+            "--field",
+            "green",
         ],
-        Some(b"10\n90\n"),
+        Some(b"255\n"),
     );
     assert!(
-        direct_stream.status.success(),
+        channel.status.success(),
         "{}",
-        String::from_utf8_lossy(&direct_stream.stderr)
+        String::from_utf8_lossy(&channel.stderr)
     );
-    assert!(hub.writes.lock().unwrap().iter().any(
-        |(command, payload)| *command == 3
-            && payload
-                == &[
-                    0,
-                    90
-                ]
-    ));
-    let unavailable = cli(
-        serial,
-        &[
-            "server",
-            "status",
-        ],
-        None,
+    assert!(
+        written(&hub, before, |command, payload| command == 0x13
+            && payload.get(2) == Some(&100)),
+        "--field green drives the green channel"
     );
-    assert!(!unavailable.status.success());
+    for (input, why) in [
+        (&b"101\n"[..], "a needle above 100 %"),
+        (b"-1\n", "a signed number"),
+        (b"1.5\n", "a fraction"),
+    ] {
+        let rejected = cli(
+            serial,
+            &[
+                "dial",
+                "stream",
+                UID,
+                "--stdin",
+            ],
+            Some(input),
+        );
+        assert_eq!(rejected.status.code(), Some(2), "accepted {why}");
+    }
+
     let unspecified = cli(
         serial,
         &[
@@ -541,7 +369,7 @@ fn daemon_cli_and_direct_mode_use_same_real_tty_protocol() {
     );
     assert!(
         !unspecified.status.success(),
-        "direct software reapplication requires explicit state"
+        "software reapplication requires explicit state"
     );
     ok(
         serial,
@@ -552,6 +380,75 @@ fn daemon_cli_and_direct_mode_use_same_real_tty_protocol() {
             "--value",
             "40",
         ],
+    );
+    let invalid = cli(
+        serial,
+        &[
+            "dial",
+            "set",
+            UID,
+            "101",
+        ],
+        None,
+    );
+    assert_eq!(
+        invalid.status.code(),
+        Some(2),
+        "typed validation must reject percent 101"
+    );
+}
+
+#[test]
+fn dial_list_names_dials_by_their_vu1_toml_entry() {
+    let hub = Hub::new();
+    let temp = TempDir::new();
+    let config = temp.0.join("vu1.toml");
+    let list = |json: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_vu1ctl"));
+        if json {
+            command.arg("--json");
+        }
+        command
+            .args([
+                "-t",
+                hub.path.to_str().unwrap(),
+                "--sensors-config",
+                config.to_str().unwrap(),
+                "dial",
+                "list",
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let human = |output: std::process::Output| {
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    // Without an entry the dial is listed by UID alone.
+    let unnamed = human(list(false));
+    let line = unnamed.lines().find(|line| line.contains(UID)).unwrap();
+    assert!(line.ends_with("  -"), "{unnamed}");
+
+    std::fs::write(
+        &config,
+        format!(
+            "version = 1\n[[dial]]\nname = \"cpu_load\"\nuid = \"{UID}\"\n"
+        ),
+    )
+    .unwrap();
+    let named = human(list(false));
+    let line = named.lines().find(|line| line.contains(UID)).unwrap();
+    assert!(line.ends_with("  cpu_load"), "{named}");
+    let listed = list(true);
+    assert!(listed.status.success(), "{listed:?}");
+    let listed: serde_json::Value =
+        serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(
+        (&listed["dials"][0]["uid"], &listed["dials"][0]["entry"]),
+        (&serde_json::json!(UID), &serde_json::json!("cpu_load")),
+        "{listed}"
     );
 }
 
@@ -717,12 +614,14 @@ fn demo_puts_on_a_show_on_every_dial_and_stops_after_its_duration() {
 }
 
 #[test]
-fn cli_json_validation_and_udp_rejection_have_stable_usage_exit() {
+fn cli_json_validation_has_stable_usage_exit() {
+    // Each is refused before the (missing) serial port is opened, which would
+    // otherwise fail with a transport error (exit 3).
     for arguments in [
         vec![
             "--json",
             "-t",
-            "udp://127.0.0.1:5340",
+            "./missing-serial-device",
             "dial",
             "image",
             "set",
@@ -748,25 +647,16 @@ fn cli_json_validation_and_udp_rejection_have_stable_usage_exit() {
         ],
         vec![
             "--json",
+            "-a",
             "-t",
-            "localhost",
-            "daemon",
-        ],
-        // Typed CLI values are refused by clap before any target is contacted:
-        // port 1 would otherwise fail with a transport error (exit 3).
-        vec![
-            "--json",
-            "-t",
-            "127.0.0.1:1",
+            "./missing-serial-device",
             "dial",
-            "name",
-            UID,
-            "x!",
+            "list",
         ],
         vec![
             "--json",
             "-t",
-            "127.0.0.1:1",
+            "./missing-serial-device",
             "--timeout-ms",
             "0",
             "dial",
@@ -775,7 +665,7 @@ fn cli_json_validation_and_udp_rejection_have_stable_usage_exit() {
         vec![
             "--json",
             "-t",
-            "127.0.0.1:1",
+            "./missing-serial-device",
             "--timeout-ms",
             "300001",
             "dial",
@@ -784,13 +674,13 @@ fn cli_json_validation_and_udp_rejection_have_stable_usage_exit() {
         vec![
             "--json",
             "-t",
-            "127.0.0.1:1",
+            "./missing-serial-device",
             "dial",
             "stream",
             UID,
             "--stdin",
-            "--delimiter",
-            "256",
+            "--field",
+            "white",
         ],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_vu1ctl"))
@@ -1000,7 +890,7 @@ fn rejected_cli_values_name_what_was_expected() {
             "`Cpu` is not a dial: give its name",
         ),
     ] {
-        let output = cli("127.0.0.1:1", &arguments, None);
+        let output = cli("./missing-serial-device", &arguments, None);
         assert_eq!(output.status.code(), Some(2), "{arguments:?}");
         let response: serde_json::Value =
             serde_json::from_slice(&output.stdout).unwrap();
@@ -1089,10 +979,6 @@ fn completion_covers_uid_positions_and_all_shell_protocols() {
         ],
         vec![
             "dial",
-            "name",
-        ],
-        vec![
-            "dial",
             "identify",
         ],
         vec![
@@ -1130,17 +1016,7 @@ fn completion_covers_uid_positions_and_all_shell_protocols() {
         vec![
             "dial",
             "image",
-            "get",
-        ],
-        vec![
-            "dial",
-            "image",
             "set",
-        ],
-        vec![
-            "dial",
-            "image",
-            "crc",
         ],
         vec![
             "dial",
@@ -1718,75 +1594,59 @@ fn hub_compare_lists_both_sides_and_each_mismatch() {
 }
 
 #[test]
-fn config_auto_serial_is_the_default_of_commands_without_a_target() {
+fn a_vu1_toml_with_a_daemon_table_stops_commands_before_the_hub() {
     let hub = Hub::new();
     let temp = TempDir::new();
     std::fs::create_dir(temp.0.join("vu1")).unwrap();
     let config = temp.0.join("vu1").join("vu1.toml");
-    let direct_only = "unavailable in direct serial mode";
-    let auto_serial = |value: &str| {
-        format!("version = 1\n\n[daemon]\nauto_serial = {value}\n")
-    };
-
-    // Off: the daemon at localhost:5340. A user file is always there, so the
-    // machine-wide one never decides.
-    std::fs::write(&config, auto_serial("false")).unwrap();
-    let daemon = configured(
-        &temp.0,
-        &[
-            "server",
-            "status",
-        ],
-    );
-    assert!(
-        !String::from_utf8_lossy(&daemon.stderr).contains(direct_only),
-        "{daemon:?}"
-    );
-    // The vu1.toml a command is given decides for it.
-    let other = temp.0.join("other.toml");
-    std::fs::write(&other, auto_serial("true")).unwrap();
-    let selected = configured(
-        &temp.0,
-        &[
-            "--sensors-config",
-            other.to_str().unwrap(),
-            "server",
-            "status",
-        ],
-    );
-    assert!(
-        String::from_utf8_lossy(&selected.stderr).contains(direct_only),
-        "{selected:?}"
-    );
-
-    // Without serial_port: the CLI does not need what the daemon does. Daemon
-    // state is refused before any hub is looked for.
-    std::fs::write(&config, auto_serial("true")).unwrap();
-    let direct = configured(
-        &temp.0,
-        &[
-            "server",
-            "status",
-        ],
-    );
-    assert_eq!(direct.status.code(), Some(2), "{direct:?}");
-    assert!(
-        String::from_utf8_lossy(&direct.stderr).contains(direct_only),
-        "{direct:?}"
-    );
-    // -t still selects the target.
-    let listed = configured(
-        &temp.0,
+    std::fs::write(
+        &config,
+        format!("version = 1\n\n[daemon]\nserial_port = \"/dev/ttyUSB0\"\n\n[[dial]]\nname = \"cpu\"\nuid = \"{UID}\"\n"),
+    )
+    .unwrap();
+    let serial = hub.path.to_str().unwrap();
+    let path = config.to_str().unwrap();
+    for arguments in [
+        // The user's vu1.toml is the default --sensors-config.
         &[
             "-t",
-            hub.path.to_str().unwrap(),
+            serial,
             "dial",
             "list",
+        ][..],
+        &[
+            "-t",
+            serial,
+            "--sensors-config",
+            path,
+            "hub",
+            "compare",
         ],
+        &[
+            "-t",
+            serial,
+            "--sensors-config",
+            path,
+            "-p",
+            "dial",
+            "set",
+            UID,
+            "50",
+        ],
+    ] {
+        let output = configured(&temp.0, arguments);
+        assert_eq!(output.status.code(), Some(2), "{arguments:?}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("unknown field `daemon`"),
+            "{arguments:?}: {output:?}"
+        );
+    }
+    assert!(
+        hub.writes.lock().unwrap().is_empty(),
+        "an unusable vu1.toml stops the command before the hub is used"
     );
-    assert!(listed.status.success(), "{listed:?}");
-    // Commands without a target never read it.
-    std::fs::write(&config, auto_serial("\"yes\"")).unwrap();
+    // Commands that never read vu1.toml are unaffected.
     assert!(
         configured(
             &temp.0,
@@ -1797,18 +1657,6 @@ fn config_auto_serial_is_the_default_of_commands_without_a_target() {
         )
         .status
         .success()
-    );
-    let malformed = configured(
-        &temp.0,
-        &[
-            "server",
-            "status",
-        ],
-    );
-    assert_eq!(malformed.status.code(), Some(2), "{malformed:?}");
-    assert!(
-        String::from_utf8_lossy(&malformed.stderr).contains("auto_serial"),
-        "{malformed:?}"
     );
 }
 
@@ -1857,7 +1705,7 @@ fn service_edit_checks_the_command_line_before_touching_the_service() {
         &temp.0,
         &[
             "-t",
-            "localhost",
+            "./missing-serial-device",
             "service",
             "status",
         ],

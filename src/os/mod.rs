@@ -2,7 +2,7 @@
 //! them with OS `cfg` attributes: the capability traits, the portable types
 //! they use, and the selection of this OS's host. Serial I/O is
 //! `crate::serial::os`; files, user directories, stop signals, stdin and local
-//! sockets are `crate::server::os`.
+//! sockets are `crate::control::os`.
 use std::collections::{
     BTreeMap,
     BTreeSet,
@@ -21,6 +21,8 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use crate::control::os::Stop;
+use crate::control::rpc::RpcError;
 use crate::install::{
     Options,
     ServiceAction,
@@ -37,8 +39,6 @@ use crate::sensors::reading::{
     Reading,
     SensorId,
 };
-use crate::server::os::Stop;
-use crate::server::rpc::RpcError;
 
 #[cfg(unix)]
 mod unix;

@@ -1,6 +1,6 @@
 //! `vu1ctl install`/`uninstall`/`service` on macOS: the LaunchDaemon
 //! `com.vu1`, which runs `vu1ctl sensors run` directly on the hub's serial
-//! port (no daemon) with its configuration from
+//! port with its configuration from
 //! `/Library/Application Support/vu1`.
 //!
 //! `install` only writes files; `service` runs `launchctl`. The plist is
@@ -15,6 +15,7 @@ use serde_json::{
     json,
 };
 
+use crate::control::rpc::RpcError;
 use crate::install;
 use crate::install::{
     Options,
@@ -32,7 +33,6 @@ use crate::os::unix::install::{
     require_machine_scope,
     run,
 };
-use crate::server::rpc::RpcError;
 
 const CONFIG_DIR: &str = "/Library/Application Support/vu1";
 const SENSORS_CONFIG: &str = "/Library/Application Support/vu1/vu1.toml";
@@ -128,7 +128,7 @@ pub(super) fn install(options: &Options) -> Result<Value, RpcError> {
         "created": created,
         "services": [{"name": LABEL, "state": format!("installed {PLIST}")}],
         "notes": [
-            format!("Installed {PLIST}: it runs `{}` directly on the hub (no daemon) as nobody, logging to {LOG}, and expects `{PROGRAM}` in {PATH} when it starts.", arguments.join(" ")),
+            format!("Installed {PLIST}: it runs `{}` directly on the hub as nobody, logging to {LOG}, and expects `{PROGRAM}` in {PATH} when it starts.", arguments.join(" ")),
             format!("Its configuration is {SENSORS_CONFIG}, which only root can change."),
             "The job is disabled; `vu1ctl service enable` lets it start at boot and `vu1ctl service start` loads it now, as root.".to_owned(),
         ],

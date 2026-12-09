@@ -29,6 +29,7 @@ use io_kit_sys::{
 use mach2::port::MACH_PORT_NULL;
 use mach2::traps::mach_task_self;
 
+use crate::control::rpc::RpcError;
 use crate::os::SensorBackend;
 use crate::sensors::binding::SensorValue;
 use crate::sensors::reading::{
@@ -39,7 +40,6 @@ use crate::sensors::smc::{
     self,
     SmcValue,
 };
-use crate::server::rpc::RpcError;
 
 /// `kSMCHandleYPCEvent`: the user client's struct method for every command.
 const HANDLE_EVENT: u32 = 2;

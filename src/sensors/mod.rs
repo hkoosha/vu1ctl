@@ -45,12 +45,12 @@ use reading::{
     SensorId,
 };
 
+use crate::control::rpc::RpcError;
 use crate::os::{
     HardwareSensors,
     Processes,
     SensorBackend,
 };
-use crate::server::rpc::RpcError;
 
 /// Explicit per-dial diagnostics, enabled independently of RUST_LOG.
 pub const DEBUG_LOG: &str = "vu1ctl::sensors::dial_debug";

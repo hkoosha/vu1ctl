@@ -40,10 +40,10 @@ default_backlight = { red = 255, green = 128, blue = 0 }
 # "defaults" gives them default_value and default_backlight, "leave" never
 # touches them.
 unconfigured = "off"
-# Direct-mode `sensors run`: true (the default) provisions while a configured
-# dial is missing, bringing back dials that lost their bus address; false never
+# `sensors run`: true (the default) provisions while a configured dial is
+# missing, bringing back dials that lost their bus address; false never
 # provisions, so only the dials the hub lists are used. `-n`/`--no-provision`
-# and `--with-provision` override it; through a daemon it has no effect.
+# and `--with-provision` override it.
 provision = true
 # Optional: where auto-range sources without their own `aim` put the reading
 # after a zoom, as a percentage of the range: 50 (the default) centres it,
@@ -73,51 +73,6 @@ number_size = "5x7"
 arc_diameter = 290
 major_tick_length = 15
 minor_tick_length = 8
-
-# Settings of `vu1ctl daemon`, which owns the hub and serves other clients; the
-# daemon reads only this table, and `sensors run` does not need a daemon. The
-# values shown are the defaults, except serial_port, which the daemon needs.
-[daemon]
-# Linux:   prefer "/dev/serial/by-id/usb-..." (stable across replugs).
-# macOS:   "/dev/cu.usbserial-XXXX" (cu.*, not tty.*, which blocks on DCD).
-# Windows: "COM3", or the literal string '\\.\COM3'.
-# serial_port = "/dev/ttyUSB0"
-# CLI only: true makes commands given neither -t nor -a use the single attached
-# hub directly, as with -a (for setups without a daemon). The daemon ignores it.
-# auto_serial = false
-# tcp_bind = "127.0.0.1:5340"
-# udp_bind omitted: same address/port as TCP.
-# Unix only (Linux, macOS); rejected on Windows.
-# unix_socket = "/run/user/1000/vu1.sock"
-# allow_remote_udp = false
-# update_interval_ms = 200
-# serial_reply_timeout_ms = 500          # percent and backlight ACKs
-# serial_command_reply_timeout_ms = 5000 # every other hub command
-# serial_operation_timeout_ms = 10000
-# serial_write_timeout_ms = 1000
-# retry_initial_ms = 1000
-# retry_max_ms = 30000
-# serial_capacity = 64
-# delivery_result_capacity = 1024
-# io_timeout_ms = 1000
-# max_connections = 32
-# max_sessions = 64
-# max_header_bytes = 16384
-# max_body_bytes = 8388608
-# keepalive_ms = 5000
-# idle_timeout_ms = 30000
-# delivery_timeout_ms = 10000
-# store_capacity = 32
-# store_timeout_ms = 10000
-# startup_provision = true
-# startup_timeout_ms = 120000
-# shutdown_timeout_ms = 15000
-# TLS requires cargo --features tls (not enabled by default).
-# Replace tcp_bind when enabling a remote TLS listener.
-# tcp_bind = "0.0.0.0:5340"
-# udp_bind = "127.0.0.1:5340" # Keep UDP local when making TCP remote.
-# tls_cert = "/etc/vu1/server.crt"
-# tls_key = "/etc/vu1/server.key"
 
 # Dial names and the dial each stands for: its UID (24 hex characters from
 # `vu1ctl dial list`) or a pattern in which * stands for any run of hex digits

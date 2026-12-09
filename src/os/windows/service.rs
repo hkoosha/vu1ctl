@@ -34,8 +34,8 @@ use windows_service::service_control_handler::{
 use windows_service::service_dispatcher;
 use windows_sys::Win32::Foundation::ERROR_FAILED_SERVICE_CONTROLLER_CONNECT;
 
-use crate::server::os::Stop;
-use crate::server::rpc::RpcError;
+use crate::control::os::Stop;
+use crate::control::rpc::RpcError;
 
 /// Added to the stop wait for the SCM's stop-pending deadline.
 const STOP_MARGIN: Duration = Duration::from_secs(5);

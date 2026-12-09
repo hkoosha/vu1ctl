@@ -36,7 +36,7 @@ use std::time::{
 
 use windows_sys::Win32::System::IO::CancelSynchronousIo;
 
-use crate::server::os::{
+use crate::control::os::{
     Host,
     Stdin,
 };

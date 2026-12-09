@@ -1,9 +1,9 @@
 //! `UserDirs` on Linux and macOS: the XDG base directories. macOS keeps them
-//! too: `vu1ctl` is a CLI and daemon, not an app bundle.
+//! too: `vu1ctl` is a CLI, not an app bundle.
 use std::env;
 use std::path::PathBuf;
 
-use crate::server::os::{
+use crate::control::os::{
     Host,
     UserDirs,
 };

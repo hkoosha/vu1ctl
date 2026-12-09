@@ -142,7 +142,7 @@ fn interface_metric(luid: NET_LUID_LH) -> Option<u32> {
     row.InterfaceLuid = luid;
     // SAFETY: `row` is initialized with the family and LUID to look up.
     let found = unsafe { GetIpInterfaceEntry(&mut row) } == NO_ERROR;
-    (found && row.Connected).then_some(row.Metric)
+    (found && row.Connected != 0).then_some(row.Metric)
 }
 
 /// The alias of the interface with this LUID value.

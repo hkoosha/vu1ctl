@@ -14,9 +14,9 @@ use super::config::{
     Config,
     MAX_FILE_BYTES,
 };
-use crate::server::os::PrivateFs;
-use crate::server::rpc::RpcError;
-use crate::server::store;
+use crate::control::os::PrivateFs;
+use crate::control::rpc::RpcError;
+use crate::control::store;
 
 /// What `save` did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,7 +46,7 @@ pub fn save(
 ) -> Result<Saved, RpcError> {
     let text = config.to_toml()?;
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        crate::server::os::host()
+        crate::control::os::host()
             .create_missing_dirs(parent)
             .map_err(|e| storage(parent, &e))?;
     }

@@ -2,25 +2,14 @@
 
 use std::fs::File;
 use std::io::{
-    BufRead,
-    BufReader,
     Read,
     Write,
 };
-use std::net::TcpListener;
 use std::os::fd::{
     AsRawFd,
     FromRawFd,
 };
-use std::path::{
-    Path,
-    PathBuf,
-};
-use std::process::{
-    Child,
-    Command,
-    Stdio,
-};
+use std::path::PathBuf;
 use std::sync::atomic::{
     AtomicBool,
     AtomicU64,
@@ -29,16 +18,12 @@ use std::sync::atomic::{
 use std::sync::{
     Arc,
     Mutex,
-    mpsc,
 };
 use std::thread::{
     self,
     JoinHandle,
 };
-use std::time::{
-    Duration,
-    Instant,
-};
+use std::time::Duration;
 
 pub const UID: &str = "000102030405060708090a0b";
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -264,133 +249,5 @@ impl Drop for Hub {
         if let Some(worker) = self.worker.take() {
             worker.join().unwrap();
         }
-    }
-}
-
-/// A loopback port free when chosen; see `Daemon::start` for the window after.
-fn free_address() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().to_string()
-}
-
-/// A `vu1ctl daemon` child process; a dropped daemon is killed.
-pub struct Daemon {
-    pub child: Child,
-    /// The loopback address the daemon listens on.
-    pub address: String,
-}
-impl Daemon {
-    /// Starts a daemon on a free loopback port; `config` writes its config
-    /// file for an address. Another process can take the port between choosing
-    /// and binding it; the daemon then fails with `transport_unavailable` and
-    /// starts again on a fresh port.
-    pub fn start(
-        config: impl Fn(&str) -> PathBuf,
-        state: &Path,
-    ) -> Self {
-        let mut attempt = 0;
-        loop {
-            attempt += 1;
-            let address = free_address();
-            match Self::launch(&config(&address), state, address) {
-                Ok(daemon) => return daemon,
-                Err(log)
-                    if log.contains("transport_unavailable") && attempt < 5 => {
-                }
-                Err(log) => panic!("daemon exited during startup:\n{log}"),
-            }
-        }
-    }
-    /// Starts a daemon again on `address`, where its clients still expect it.
-    #[allow(dead_code, reason = "only some test crates restart in place")]
-    pub fn restart(
-        config: &Path,
-        state: &Path,
-        address: &str,
-    ) -> Self {
-        Self::launch(config, state, address.to_owned()).unwrap_or_else(|log| {
-            panic!("daemon exited during startup:\n{log}")
-        })
-    }
-    /// Waits for the daemon's ready line, logged once its listeners are bound;
-    /// the error is its log when it exits first.
-    fn launch(
-        config: &Path,
-        state: &Path,
-        address: String,
-    ) -> Result<Self, String> {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_vu1ctl"))
-            .arg("daemon")
-            .arg("--config")
-            .arg(config)
-            .arg("--state-dir")
-            .arg(state)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let stderr = child.stderr.take().unwrap();
-        let daemon = Self { child, address };
-        let (ready_tx, ready_rx) = mpsc::channel();
-        // Forwards the daemon's log for its whole life, so it never blocks on a
-        // full pipe.
-        thread::spawn(move || {
-            let mut log = String::new();
-            let mut ready = false;
-            for line in BufReader::new(stderr).lines() {
-                let Ok(line) = line
-                else {
-                    break;
-                };
-                eprintln!("{line}");
-                if ready {
-                    continue;
-                }
-                ready = line.contains("VU1 daemon ready");
-                if ready {
-                    let _ = ready_tx.send(Ok(()));
-                }
-                else {
-                    log.push_str(&line);
-                    log.push('\n');
-                }
-            }
-            if !ready {
-                let _ = ready_tx.send(Err(log));
-            }
-        });
-        match ready_rx.recv_timeout(Duration::from_secs(3)) {
-            Ok(Ok(())) => Ok(daemon),
-            Ok(Err(log)) => Err(log),
-            Err(_) => panic!("daemon did not bind listener"),
-        }
-    }
-    pub fn stop(&mut self) {
-        // SAFETY: kill sends SIGTERM to the owned live child, not the current process.
-        assert_eq!(
-            unsafe {
-                libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM)
-            },
-            0
-        );
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
-                assert!(status.success(), "daemon shutdown failed: {status}");
-                return;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "daemon shutdown exceeded bounded cleanup budget"
-            );
-            thread::sleep(Duration::from_millis(5));
-        }
-    }
-}
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }

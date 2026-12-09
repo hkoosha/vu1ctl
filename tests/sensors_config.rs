@@ -1910,26 +1910,14 @@ fn names_and_patterns_are_checked() {
 }
 
 #[test]
-fn the_daemon_table_is_checked_and_kept_by_rewrites() {
-    let text = format!(
-        "version = 1\n\n[daemon]\nserial_port = \"/dev/ttyUSB0\"\nauto_serial = true\n\n[[dial]]\nname = \"cpu\"\nuid = \"{UID}\"\nvalue = 10\n"
-    );
-    let mut config = Config::parse(&text).unwrap();
-    config.remove(&name("cpu"));
-    let rewritten = config.to_toml().unwrap();
-    assert!(
-        rewritten.contains(
-            "[daemon]\nserial_port = \"/dev/ttyUSB0\"\nauto_serial = true"
-        ),
-        "{rewritten}"
-    );
-    let error = Config::parse("version = 1\n[daemon]\nmax_connections = 0\n")
-        .unwrap_err()
-        .message;
-    assert!(
-        error.contains("max_connections = 0") && error.contains("1..=1024"),
-        "{error}"
-    );
+fn a_daemon_table_is_rejected() {
+    for text in [
+        "version = 1\n\n[daemon]\nserial_port = \"/dev/ttyUSB0\"\n",
+        "version = 1\n\n[daemon]\n",
+    ] {
+        let error = Config::parse(text).unwrap_err().message;
+        assert!(error.contains("unknown field `daemon`"), "{text}: {error}");
+    }
 }
 
 #[test]

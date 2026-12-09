@@ -18,7 +18,7 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::core::GUID;
 
-use crate::server::os::{
+use crate::control::os::{
     Host,
     UserDirs,
 };

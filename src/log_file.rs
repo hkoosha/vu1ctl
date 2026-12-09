@@ -18,7 +18,7 @@ use std::path::{
 use std::thread;
 use std::time::Duration;
 
-use crate::server::rpc::RpcError;
+use crate::control::rpc::RpcError;
 
 /// A log larger than this is renamed to `PATH.1` when it is opened.
 const ROTATE_BYTES: u64 = 10 * 1024 * 1024;

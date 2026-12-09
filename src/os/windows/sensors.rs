@@ -11,6 +11,7 @@ use super::disk::Drives;
 use super::gpu::Gpus;
 use super::pawnio::Cpu;
 use super::thermal::Zones;
+use crate::control::rpc::RpcError;
 use crate::sensors::binding::SensorValue;
 use crate::sensors::reading::{
     Reading,
@@ -21,7 +22,6 @@ use crate::sensors::windows::{
     ACPI_CHIP,
     Channel,
 };
-use crate::server::rpc::RpcError;
 
 #[derive(Debug)]
 pub(super) struct Native {

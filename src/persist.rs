@@ -2,6 +2,7 @@
 //! removed from it) so `sensors run` keeps applying it.
 use std::path::Path;
 
+use crate::control::rpc::RpcError;
 use crate::sensors::binding::{
     Backlight,
     DialBinding,
@@ -15,7 +16,6 @@ use crate::sensors::matching::{
 use crate::serial::backlight::Rgb;
 use crate::serial::device::DialUid;
 use crate::serial::needle::Percent;
-use crate::server::rpc::RpcError;
 
 /// One setting; `None` forgets it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

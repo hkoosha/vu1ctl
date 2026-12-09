@@ -8,7 +8,7 @@ mod process;
 pub(super) use exec::find_executable;
 pub(super) use process::spawn_tree;
 
-use crate::server::rpc::RpcError;
+use crate::control::rpc::RpcError;
 
 /// A network interface name as the kernel accepts it (`dev_valid_name`):
 /// 1..=15 bytes (`IFNAMSIZ` with its NUL), not `.` or `..`, without `/`, `:`

@@ -1,6 +1,6 @@
 [package]
 name = "vu1ctl"
-version = "0.4.0"
+version = "0.5.0"
 description = "CLI, daemon, and sensor streaming for VU1 dials"
 edition = "2024"
 rust-version = "1.100"
@@ -14,7 +14,6 @@ categories = ["command-line-utilities", "hardware-support"]
 
 [features]
 default = ["source_json"]
-tls = ["dep:rustls", "dep:rustls-pemfile", "dep:webpki-roots"]
 # Command and file inputs whose JSON output a jq filter (jaq) reduces to a number.
 source_json = ["dep:jaq-core", "dep:jaq-std", "dep:jaq-json"]
 
@@ -27,13 +26,9 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 serialport = { version = "4", default-features = false }
 clap = { version = "4", features = ["derive"] }
 clap_complete = { version = "4.6.12", features = ["unstable-dynamic"] }
-# preserve_order: rewrites keep the keys of vu1.toml's [daemon] table in place.
-toml = { version = "0.9", features = ["preserve_order"] }
-base64 = "0.22"
-crc32fast = "1"
-rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"], optional = true }
-rustls-pemfile = { version = "2", optional = true }
-webpki-roots = { version = "1", optional = true }
+# preserve_order: logged configuration changes list keys in declaration order.
+toml = { version = "1", features = ["preserve_order"] }
+base64 = "0.23"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 jaq-core = { version = "3", optional = true }
@@ -44,15 +39,15 @@ flate2 = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-signal-hook = "0.3"
+signal-hook = "0.4"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-io-kit-sys = "0.4"
-mach2 = "0.4"
+io-kit-sys = "0.5"
+mach2 = "0.8"
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.8"
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
   "Wdk_Graphics_Direct3D",
   "Win32_Devices_Communication",
   "Win32_Foundation",

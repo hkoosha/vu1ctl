@@ -1,11 +1,10 @@
 [Unit]
 Description=VU1 hardware sensor streaming
-# Through the daemon; for direct serial access use `vu1ctl -a sensors run` and drop these.
-After=vu1.service
-Wants=vu1.service
 
 [Service]
-ExecStart=%h/.local/bin/vu1ctl sensors run
+# Finds the single attached hub; name it with `--target /dev/serial/by-id/…`.
+# Edits of vu1.toml apply within a tick; `run --no-reload` turns that off.
+ExecStart=%h/.local/bin/vu1ctl sensors --config %h/.config/vu1/vu1.toml run
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=10

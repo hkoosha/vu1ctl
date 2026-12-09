@@ -31,8 +31,8 @@ use super::reading::{
     SubfeatureName,
     describe,
 };
+use crate::control::rpc::RpcError;
 use crate::os::SensorBackend;
-use crate::server::rpc::RpcError;
 
 /// Where LibreHardwareMonitor serves `data.json` unless `lhm_url` says
 /// otherwise; its web server listens on port 8085 by default.

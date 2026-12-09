@@ -37,9 +37,9 @@ use super::matching::{
 };
 use super::preset::Preset;
 use super::range::AutoRange;
+use crate::control::rpc::RpcError;
 use crate::serial::backlight::Rgb;
 use crate::serial::needle::Percent;
-use crate::server::rpc::RpcError;
 
 /// A finite sensor reading in its quantity's unit. The difference of two
 /// readings is a plain `f64`, which may overflow to infinity.

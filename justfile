@@ -65,7 +65,7 @@ clippy-targets:
   done
 
 # Fail on OS-specific Rust code outside the os/ modules (src/os/,
-# src/serial/os/, src/server/os/). Exempt: integration tests gated as a whole
+# src/serial/os/, src/control/os/). Exempt: integration tests gated as a whole
 # by a line-1 #![cfg(...)], and tests/*_support/, which only gated tests
 # include.
 os-boundary:

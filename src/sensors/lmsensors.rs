@@ -8,7 +8,7 @@ use super::reading::{
     SubfeatureName,
     describe,
 };
-use crate::server::rpc::RpcError;
+use crate::control::rpc::RpcError;
 
 fn source_error(message: impl Into<String>) -> RpcError {
     RpcError::new("sensor_source", message)

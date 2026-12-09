@@ -13,8 +13,8 @@ use super::binding::{
     Scale,
     SensorValue,
 };
+use crate::control::rpc::RpcError;
 use crate::serial::needle::Percent;
-use crate::server::rpc::RpcError;
 
 /// A positive, finite width in a reading's unit: the narrowest refit range (min
 /// zoom), or the margin around the first reading.

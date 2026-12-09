@@ -18,7 +18,6 @@ use std::time::{
 };
 
 use ctl_support::{
-    Daemon,
     Hub,
     TempDir,
     UID,
@@ -44,16 +43,6 @@ fn json(arguments: &[&str]) -> serde_json::Value {
         String::from_utf8_lossy(&output.stderr)
     );
     serde_json::from_slice(&output.stdout).unwrap()
-}
-fn daemon_config(
-    directory: &Path,
-    hub: &Hub,
-    address: &str,
-) -> PathBuf {
-    // The daemon's own vu1.toml, apart from the one `sensors` commands edit.
-    let path = directory.join("daemon.toml");
-    std::fs::write(&path, format!("[daemon]\nserial_port = {:?}\ntcp_bind = {address:?}\nupdate_interval_ms = 1\nserial_operation_timeout_ms = 2000\nshutdown_timeout_ms = 2000\n", hub.path.to_str().unwrap())).unwrap();
-    path
 }
 /// A stand-in for lm-sensors printing `sensors -j` output, including its non-JSON `NaN`.
 fn fake_sensors(
@@ -99,7 +88,7 @@ fn wait_for(
     payload: &[u8],
     at_least: usize,
 ) {
-    // Restoring after a daemon restart can take one 10 s dial-list refresh plus reconnect backoff.
+    // Generous: `sensors run` provisions the hub before its first tick, and CI runners can be slow.
     let deadline = Instant::now() + Duration::from_secs(20);
     while count(hub, command, payload) < at_least {
         assert!(
@@ -170,14 +159,10 @@ fn run_direct(
 }
 
 #[test]
-fn once_scales_and_colours_through_daemon_and_direct_serial() {
+fn once_scales_and_colours_over_serial() {
     let hub = Hub::new();
     let directory = TempDir::new();
-    let mut daemon = Daemon::start(
-        |address: &str| daemon_config(&directory.0, &hub, address),
-        &directory.0.join("state"),
-    );
-    let address = daemon.address.clone();
+    let serial = hub.path.to_str().unwrap();
     let (script, celsius) = fake_sensors(&directory.0, "60.000000");
     let config = sensors_config(&directory.0, &script, 200);
     let config = config.to_str().unwrap();
@@ -220,7 +205,7 @@ fn once_scales_and_colours_through_daemon_and_direct_serial() {
     let rejected = vu1ctl(&[
         "--json",
         "-t",
-        &address,
+        serial,
         "sensors",
         "--config",
         config,
@@ -236,7 +221,7 @@ fn once_scales_and_colours_through_daemon_and_direct_serial() {
     let once = json(&[
         "--json",
         "-t",
-        &address,
+        serial,
         "sensors",
         "--config",
         config,
@@ -288,10 +273,7 @@ fn once_scales_and_colours_through_daemon_and_direct_serial() {
         ),
         1
     );
-    daemon.stop();
-
     std::fs::write(&celsius, "90.000000").unwrap();
-    let serial = hub.path.to_str().unwrap();
     let direct = json(&[
         "--json",
         "-t",
@@ -377,11 +359,7 @@ fn once_scales_and_colours_through_daemon_and_direct_serial() {
 fn command_inputs_drive_dials_and_stall_while_they_fail() {
     let hub = Hub::new();
     let directory = TempDir::new();
-    let daemon = Daemon::start(
-        |address: &str| daemon_config(&directory.0, &hub, address),
-        &directory.0.join("state"),
-    );
-    let address = daemon.address.clone();
+    let serial = hub.path.to_str().unwrap();
     let shows = count(&hub, SHOW, &[0]);
     let value = directory.0.join("value");
     std::fs::write(&value, "75\n").unwrap();
@@ -392,7 +370,7 @@ fn command_inputs_drive_dials_and_stall_while_they_fail() {
     let child = Command::new(env!("CARGO_BIN_EXE_vu1ctl"))
         .args([
             "-t",
-            &address,
+            serial,
             "sensors",
             "--config",
             config.to_str().unwrap(),
@@ -469,11 +447,7 @@ fn command_inputs_drive_dials_and_stall_while_they_fail() {
 fn dial_debug_reports_jq_result_and_the_percentage_delivered() {
     let hub = Hub::new();
     let directory = TempDir::new();
-    let daemon = Daemon::start(
-        |address: &str| daemon_config(&directory.0, &hub, address),
-        &directory.0.join("state"),
-    );
-    let address = daemon.address.clone();
+    let serial = hub.path.to_str().unwrap();
     let value = directory.0.join("value.json");
     std::fs::write(&value, "[95,75]").unwrap();
     let config = directory.0.join("vu1.toml");
@@ -487,7 +461,7 @@ fn dial_debug_reports_jq_result_and_the_percentage_delivered() {
             .args([
                 "--json",
                 "-t",
-                &address,
+                serial,
                 "sensors",
                 "--config",
                 config.to_str().unwrap(),
@@ -547,7 +521,7 @@ fn dial_debug_reports_jq_result_and_the_percentage_delivered() {
         "{stderr}"
     );
     assert!(!stderr.contains(UID), "{stderr}");
-    // The daemon deduplicates the identical percentage across both runs.
+    // Each run delivers the percentage once, without dedup across runs.
     assert_eq!(
         count(
             &hub,
@@ -557,7 +531,7 @@ fn dial_debug_reports_jq_result_and_the_percentage_delivered() {
                 75
             ]
         ),
-        1
+        2
     );
 }
 
@@ -575,10 +549,6 @@ fn dial_debug_logs_only_changes() {
 
     let hub = Hub::new();
     let directory = TempDir::new();
-    let daemon = Daemon::start(
-        |address: &str| daemon_config(&directory.0, &hub, address),
-        &directory.0.join("state"),
-    );
     let value = directory.0.join("value.json");
     std::fs::write(&value, "[95,75]").unwrap();
     let config = directory.0.join("vu1.toml");
@@ -588,7 +558,7 @@ fn dial_debug_logs_only_changes() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_vu1ctl"))
         .args([
             "-t",
-            &daemon.address,
+            hub.path.to_str().unwrap(),
             "sensors",
             "--config",
             config.to_str().unwrap(),
@@ -686,10 +656,6 @@ fn reloads_log_what_changed_and_presets_log_a_find_once() {
 
     let hub = Hub::new();
     let directory = TempDir::new();
-    let daemon = Daemon::start(
-        |address: &str| daemon_config(&directory.0, &hub, address),
-        &directory.0.join("state"),
-    );
     let config = directory.0.join("vu1.toml");
     let first = format!(
         "version = 1\ninterval_ms = 200\n[[dial]]\nname = \"load\"\nuid = \"{UID}\"\npreset = \"cpu-load\"\n"
@@ -698,7 +664,7 @@ fn reloads_log_what_changed_and_presets_log_a_find_once() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_vu1ctl"))
         .args([
             "-t",
-            &daemon.address,
+            hub.path.to_str().unwrap(),
             "sensors",
             "--config",
             config.to_str().unwrap(),
@@ -761,14 +727,156 @@ fn reloads_log_what_changed_and_presets_log_a_find_once() {
 }
 
 #[test]
+fn no_reload_keeps_the_configuration_read_at_startup() {
+    for no_reload in [
+        false,
+        true,
+    ] {
+        let hub = Hub::new();
+        let directory = TempDir::new();
+        let serial = hub.path.to_str().unwrap();
+        let value = directory.0.join("value");
+        std::fs::write(&value, "75\n").unwrap();
+        let config = directory.0.join("vu1.toml");
+        let write_config = |max: &str| {
+            put(
+                &config,
+                &format!(
+                    "version = 1\ninterval_ms = 200\n\n[[dial]]\nname = \"load\"\nuid = \"{UID}\"\n\n[[dial.source]]\ncommand = [\"cat\", {:?}]\nmin = 50.0\nmax = {max}\n",
+                    value.to_str().unwrap()
+                ),
+            );
+        };
+        write_config("100.0");
+        let config = config.to_str().unwrap();
+        let log = directory.0.join("stderr");
+        let mut arguments = vec![
+            "-t",
+            serial,
+            "sensors",
+            "--config",
+            config,
+            "run",
+        ];
+        if no_reload {
+            arguments.push("--no-reload");
+        }
+        let mut running = Running(Some(
+            Command::new(env!("CARGO_BIN_EXE_vu1ctl"))
+                .args(&arguments)
+                .env_remove("RUST_LOG")
+                .env("NO_COLOR", "1")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(std::fs::File::create(&log).unwrap())
+                .spawn()
+                .unwrap(),
+        ));
+        // 75 on 50..100: the needle at 50 %.
+        wait_for(
+            &hub,
+            PERCENT,
+            &[
+                0,
+                50,
+            ],
+            1,
+        );
+        // 75 on 50..150 would put it at 25 %.
+        write_config("150.0");
+        if no_reload {
+            // Several ticks pass on the startup range: a new reading still
+            // goes out, scaled on 50..100.
+            std::thread::sleep(Duration::from_millis(600));
+            std::fs::write(&value, "100\n").unwrap();
+            wait_for(
+                &hub,
+                PERCENT,
+                &[
+                    0,
+                    100,
+                ],
+                1,
+            );
+            assert_eq!(
+                count(
+                    &hub,
+                    PERCENT,
+                    &[
+                        0,
+                        25
+                    ]
+                ),
+                0
+            );
+        }
+        else {
+            wait_for(
+                &hub,
+                PERCENT,
+                &[
+                    0,
+                    25,
+                ],
+                1,
+            );
+        }
+        terminate(running.0.take().unwrap());
+        let stderr = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            stderr.contains("configuration reloaded"),
+            !no_reload,
+            "--no-reload={no_reload}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn no_reload_with_once_is_a_usage_error() {
+    let hub = Hub::new();
+    let directory = TempDir::new();
+    let (script, _) = fake_sensors(&directory.0, "60.000000");
+    let config = sensors_config(&directory.0, &script, 200);
+    let config = config.to_str().unwrap();
+    let serial = hub.path.to_str().unwrap();
+    for prefix in [
+        &[
+            "sensors",
+            "--config",
+            config,
+            "run",
+        ][..],
+        &[
+            "run",
+            "--config",
+            config,
+        ],
+    ] {
+        let arguments = [
+            &[
+                "-t",
+                serial,
+            ][..],
+            prefix,
+            &[
+                "--once",
+                "--no-reload",
+            ],
+        ]
+        .concat();
+        assert_eq!(vu1ctl(&arguments).status.code(), Some(2), "{arguments:?}");
+    }
+    assert!(
+        hub.writes.lock().unwrap().is_empty(),
+        "a usage error never opens the port"
+    );
+}
+
+#[test]
 fn poll_interval_keeps_the_last_reading_until_it_passes() {
     let hub = Hub::new();
     let directory = TempDir::new();
-    let daemon = Daemon::start(
-        |address: &str| daemon_config(&directory.0, &hub, address),
-        &directory.0.join("state"),
-    );
-    let address = daemon.address.clone();
+    let serial = hub.path.to_str().unwrap();
     let value = directory.0.join("value");
     std::fs::write(&value, "75\n").unwrap();
     // Each run of the command leaves a line in `reads`.
@@ -829,7 +937,7 @@ fn poll_interval_keeps_the_last_reading_until_it_passes() {
     let child = Command::new(env!("CARGO_BIN_EXE_vu1ctl"))
         .args([
             "-t",
-            &address,
+            serial,
             "sensors",
             "--config",
             config,
@@ -893,11 +1001,7 @@ fn poll_interval_keeps_the_last_reading_until_it_passes() {
 fn run_draws_generated_faces_and_follows_the_auto_range() {
     let hub = Hub::new();
     let directory = TempDir::new();
-    let daemon = Daemon::start(
-        |address: &str| daemon_config(&directory.0, &hub, address),
-        &directory.0.join("state"),
-    );
-    let address = daemon.address.clone();
+    let serial = hub.path.to_str().unwrap();
     let shows = count(&hub, SHOW, &[0]);
     let (script, celsius) = fake_sensors(&directory.0, "40.000000");
     let config = directory.0.join("vu1.toml");
@@ -907,7 +1011,7 @@ fn run_draws_generated_faces_and_follows_the_auto_range() {
     let child = Command::new(env!("CARGO_BIN_EXE_vu1ctl"))
         .args([
             "-t",
-            &address,
+            serial,
             "sensors",
             "--config",
             config.to_str().unwrap(),
@@ -957,21 +1061,16 @@ fn run_draws_generated_faces_and_follows_the_auto_range() {
 }
 
 #[test]
-fn run_sends_only_changes_and_resends_after_daemon_restart() {
+fn run_sends_only_changed_readings() {
     let hub = Hub::new();
     let directory = TempDir::new();
-    let state = directory.0.join("state");
-    let mut daemon = Daemon::start(
-        |address: &str| daemon_config(&directory.0, &hub, address),
-        &state,
-    );
-    let address = daemon.address.clone();
+    let serial = hub.path.to_str().unwrap();
     let (script, celsius) = fake_sensors(&directory.0, "60.000000");
     let config = sensors_config(&directory.0, &script, 200);
     let child = Command::new(env!("CARGO_BIN_EXE_vu1ctl"))
         .args([
             "-t",
-            &address,
+            serial,
             "sensors",
             "--config",
             config.to_str().unwrap(),
@@ -1041,36 +1140,6 @@ fn run_sends_only_changes_and_resends_after_daemon_restart() {
             100,
         ],
         1,
-    );
-
-    // A restarted daemon zeroes the dials; the stream reconnects and restores them.
-    daemon.stop();
-    // The stream reconnects to the same address, so the restart reuses its port.
-    let _daemon = Daemon::restart(
-        &daemon_config(&directory.0, &hub, &address),
-        &state,
-        &address,
-    );
-    wait_for(
-        &hub,
-        PERCENT,
-        &[
-            0,
-            75,
-        ],
-        2,
-    );
-    wait_for(
-        &hub,
-        BACKLIGHT,
-        &[
-            0,
-            100,
-            0,
-            0,
-            100,
-        ],
-        2,
     );
     terminate(child);
 }

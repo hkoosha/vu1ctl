@@ -29,12 +29,12 @@ use std::process::{
     Stdio,
 };
 
+use crate::control::rpc::RpcError;
+use crate::control::target::Target;
 use crate::install::{
     Options,
     Scope,
 };
-use crate::server::rpc::RpcError;
-use crate::server::target::Target;
 
 /// The command the service runs; the service manager finds it on its own
 /// executable search path when the service starts.
@@ -69,10 +69,9 @@ pub(in crate::os) fn require_machine_scope(
     }
 }
 
-/// The global `vu1ctl` arguments with which the service reaches the hub
-/// directly over serial, no daemon: `--target PORT` for `--serial-port`,
-/// else `--auto-serial`, which finds the single attached hub again at every
-/// start.
+/// The global `vu1ctl` arguments with which the service reaches the hub:
+/// `--target PORT` for `--serial-port`, else `--auto-serial`, which finds the
+/// single attached hub again at every start.
 pub(in crate::os) fn hub_args(
     options: &Options
 ) -> Result<Vec<String>, RpcError> {
@@ -85,15 +84,11 @@ pub(in crate::os) fn hub_args(
             "--serial-port must be an absolute device path",
         ));
     }
-    match Target::parse(Some(port))? {
-        Target::Serial(_) => Ok(vec![
-            "--target".into(),
-            port.clone(),
-        ]),
-        _ => Err(RpcError::validation(format!(
-            "--serial-port {port} is not a serial port"
-        ))),
-    }
+    Target::parse(port)?;
+    Ok(vec![
+        "--target".into(),
+        port.clone(),
+    ])
 }
 
 fn set_access(

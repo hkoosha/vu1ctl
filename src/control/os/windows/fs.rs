@@ -65,7 +65,7 @@ use windows_sys::Win32::System::Threading::{
     OpenProcessToken,
 };
 
-use crate::server::os::{
+use crate::control::os::{
     Host,
     PrivateFs,
     ReplaceError,
@@ -213,20 +213,6 @@ fn refuse_reparse_point(file: File) -> io::Result<File> {
 }
 
 impl PrivateFs for Host {
-    fn create_private_dir(
-        &self,
-        path: &Path,
-    ) -> io::Result<()> {
-        fs::create_dir_all(path)?;
-        let meta = fs::symlink_metadata(path)?;
-        if !meta.is_dir() || is_reparse_point(&meta) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "state path must be a real directory",
-            ));
-        }
-        protect(path)
-    }
     fn create_missing_dirs(
         &self,
         path: &Path,

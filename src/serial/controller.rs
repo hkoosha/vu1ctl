@@ -137,7 +137,7 @@ impl std::fmt::Display for RevisionReason {
     with = serde,
 )]
 pub struct QueueCapacity(usize);
-/// The daemon's `serial_capacity`: a `QueueCapacity` the configuration may
+/// A `serial_capacity`: a `QueueCapacity` a `ControllerConfig` may
 /// choose, proven to lie within it.
 #[typekin::limit(domain = 1..=1024, error = SerialCapacityError, with = serde)]
 pub struct SerialCapacity(usize);
@@ -148,8 +148,8 @@ pub struct SerialCapacity(usize);
     friend = _(DeliveryRetention) -> Within,
 )]
 pub struct RetainedResults(usize);
-/// The daemon's `delivery_result_capacity`: a `RetainedResults` the
-/// configuration may choose, proven to lie within it.
+/// A `delivery_result_capacity`: a `RetainedResults` a
+/// `ControllerConfig` may choose, proven to lie within it.
 #[typekin::limit(
     domain = 1..=65_536,
     error = DeliveryRetentionError,

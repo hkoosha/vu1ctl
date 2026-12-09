@@ -1,8 +1,10 @@
 # VU1 protocol and hardware boundaries
 
 The independent library owns serial transactions and controller state. The
-service owns file persistence, sockets and CLI dispatch. Neither uses an async
-runtime or a database. No authentication or per-dial grants are implemented.
+application owns file persistence and CLI dispatch; every command talks to the
+hub directly over its serial port, with no network listener. Neither uses an
+async runtime or a database. No authentication or per-dial grants are
+implemented.
 
 ## Hardware evidence
 
@@ -60,22 +62,7 @@ position. Desired state remains distinct from confirmed state. Unsent value and
 color updates coalesce; revision invalidation prevents stale admitted samples
 from undoing disruptive configuration changes, but cannot unsend bus traffic.
 
-Raw Unix/TCP RPC uses four-byte big-endian JSON lengths. HTTP/1.1 shares TCP and
-dispatches bodies by Content-Type, JSON when omitted. JSON commands use version
-1, request ID, operation and arguments. Image uploads are source bytes, not
-daemon-local filesystem paths.
-
-Selected-dial data is numbers plus a negotiated delimiter, without JSON, UID,
-length prefix or sequence fields. Needle defaults to unsigned big-endian binary
-with delimiter 255; individual RGB channels default to decimal ASCII with
-delimiter 255. Binary RGB with a reserved delimiter cannot represent the full
-domain and is rejected. Frames are 1–8 bytes. The ninth non-delimiter byte
-discards the entire frame until a delimiter; the 1000th consecutive byte without
-a delimiter closes the connection/session. Partial state spans reads/datagrams.
-
-UDP has separate control/data endpoints, at most 1200-byte datagrams, bounded
-sessions and control deduplication. It is best-effort: loss, duplication and
-reordering cannot be repaired or identified by this raw format. Reused data
-endpoints cannot distinguish late old-session packets. Endpoint binding/stream
-IDs are demultiplexing, not authentication. Finish/closure replies are not proof
-of reliable delivery.
+Numeric stdin streams (`dial stream`, `dial set --stdin`) take one unsigned
+decimal number per line, at most 64 bytes, for the needle or one RGB channel; an
+invalid line ends the stream with an error rather than a zero sample. Image
+uploads read the local source file, at most 4 MiB, and decode it on the host.

@@ -11,6 +11,7 @@ use clap::builder::{
     TypedValueParser,
 };
 
+use crate::control::config::ConfigMillis;
 use crate::sensors::matching::{
     DialMatch,
     DialRef,
@@ -22,7 +23,6 @@ use crate::serial::backlight::{
 use crate::serial::device::DialUid;
 use crate::serial::easing::PeriodMillis;
 use crate::serial::needle::Percent;
-use crate::server::config::ConfigMillis;
 
 /// A parser for a whole number in `range`, wrapped by `make`. The error names
 /// `what` (e.g. "a percentage") and the range, as `--help` writes it.
@@ -66,7 +66,7 @@ pub fn color_channel(text: &str) -> Result<ColorChannel, String> {
     whole("a colour channel", 0..=255, ColorChannel::try_make)(text)
 }
 
-/// `text` as a daemon or hub timeout: whole milliseconds, 1–300000.
+/// `text` as a hub timeout: whole milliseconds, 1–300000.
 pub fn timeout_millis(text: &str) -> Result<Duration, String> {
     whole(
         "a timeout in milliseconds",

@@ -18,11 +18,11 @@ use super::cpu::Cpus;
 use super::network::Network;
 use super::preset::Preset;
 use super::reading::SensorId;
+use crate::control::rpc::RpcError;
 use crate::process::{
     self,
     MAX_OUTPUT,
 };
-use crate::server::rpc::RpcError;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Input {

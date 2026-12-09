@@ -12,11 +12,11 @@ use std::time::{
     Instant,
 };
 
+use crate::control::rpc::RpcError;
 use crate::os::{
     Processes,
     Spawned,
 };
-use crate::server::rpc::RpcError;
 
 /// The most standard output a command may print.
 pub const MAX_OUTPUT: usize = 1024 * 1024;

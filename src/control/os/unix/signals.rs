@@ -11,7 +11,7 @@ use signal_hook::consts::{
 };
 use signal_hook::iterator::Signals;
 
-use crate::server::os::{
+use crate::control::os::{
     Host,
     Stop,
     StopSignals,

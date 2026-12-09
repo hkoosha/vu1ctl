@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
+use crate::control::rpc::RpcError;
 use crate::os::SensorBackend;
 use crate::process;
 use crate::sensors::binding::SensorValue;
@@ -17,7 +18,6 @@ use crate::sensors::reading::{
     Reading,
     SensorId,
 };
-use crate::server::rpc::RpcError;
 
 fn source_error(message: impl Into<String>) -> RpcError {
     RpcError::new("sensor_source", message)

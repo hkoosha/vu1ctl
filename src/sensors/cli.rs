@@ -104,11 +104,11 @@ use crate::args::{
     percent,
 };
 use crate::completion::UidCompletion;
+use crate::control::rpc::RpcError;
+use crate::control::target::Target;
 use crate::serial::backlight::Rgb;
 use crate::serial::device::DialUid;
 use crate::serial::needle::Percent;
-use crate::server::rpc::RpcError;
-use crate::server::target::Target;
 
 #[derive(Args)]
 pub struct SensorsArgs {
@@ -149,12 +149,15 @@ pub struct RunOptions {
     /// Run one tick, wait for delivery and fail if any bound dial was not updated
     #[arg(long)]
     pub once: bool,
-    /// Direct mode: skip provisioning and use only the dials the hub already lists; dials that lost their bus address stay offline. Overrides `provision = true` in the config
+    /// Skip provisioning and use only the dials the hub already lists; dials that lost their bus address stay offline. Overrides `provision = true` in the config
     #[arg(short = 'n', long, conflicts_with = "with_provision")]
     pub no_provision: bool,
-    /// Direct mode: always provision at startup, even with `provision = false` in the config, and do not suggest --no-provision
+    /// Always provision at startup, even with `provision = false` in the config, and do not suggest --no-provision
     #[arg(long)]
     pub with_provision: bool,
+    /// Keep the configuration read at startup: do not apply edits of the config file while running
+    #[arg(long, conflicts_with = "once")]
+    pub no_reload: bool,
 }
 
 #[derive(Subcommand)]
@@ -1924,11 +1927,9 @@ pub fn execute(
         } => {
             let mut config = Config::load_or_default(&path)?;
             let kind = args.source.unwrap_or(config.source);
-            let mut output = Output::open(target()?, timeout)?;
-            let listed = output.connect().and_then(|()| output.listed());
-            let closed = output.close();
-            let mut listed = listed?;
-            closed?;
+            let output = Output::open(target()?, timeout)?;
+            let mut listed = output.listed();
+            output.close()?;
             // Dials with an entry first, in file order; the rest follow in bus order.
             let resolution =
                 config.resolve(&listed.iter().map(|&(_, uid)| uid).collect());
@@ -2057,6 +2058,7 @@ pub fn execute(
             once,
             no_provision,
             with_provision,
+            no_reload,
         }) => {
             // Unset, the config's `provision` decides.
             let provisioning = if no_provision {
@@ -2068,12 +2070,18 @@ pub fn execute(
             else {
                 None
             };
+            let mode = if once {
+                stream::Mode::Once
+            }
+            else {
+                stream::Mode::Continuous { reload: !no_reload }
+            };
             stream::run(
                 &path,
                 args.source,
                 target()?,
                 timeout,
-                once,
+                mode,
                 provisioning,
                 stop,
             )

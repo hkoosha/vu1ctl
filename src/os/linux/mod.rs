@@ -24,6 +24,8 @@ use super::{
     Spawned,
     unix,
 };
+use crate::control::os::Stop;
+use crate::control::rpc::RpcError;
 use crate::install::{
     Options,
     ServiceAction,
@@ -34,8 +36,6 @@ use crate::sensors::config::{
     SourceKind,
     unavailable,
 };
-use crate::server::os::Stop;
-use crate::server::rpc::RpcError;
 
 pub struct Host;
 

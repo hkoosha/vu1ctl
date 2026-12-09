@@ -1,7 +1,7 @@
 //! `vu1ctl install`/`uninstall`/`service` on Windows: copies this executable
 //! to `%ProgramFiles%\vu1`, puts that directory on the machine `PATH`, and
 //! registers the SCM service `vu1`, which runs `sensors run` directly on the
-//! hub's serial port (no daemon) under its virtual account `NT SERVICE\vu1`
+//! hub's serial port under its virtual account `NT SERVICE\vu1`
 //! with access to just its own files, or as LocalSystem when PawnIO is
 //! installed, since only SYSTEM and administrators may open its device.
 //!
@@ -106,13 +106,13 @@ use super::{
     pawnio,
     wide,
 };
+use crate::control::rpc::RpcError;
 use crate::install::{
     self,
     Options,
     Scope,
 };
 use crate::serial::os::SerialPorts;
-use crate::server::rpc::RpcError;
 
 /// The service, and the `--service` name its arguments carry.
 pub(super) const SERVICE: &str = "vu1";
@@ -160,10 +160,10 @@ fn layout(scope: Scope) -> Result<Layout, RpcError> {
     Ok(match scope {
         // The CLI defaults, so `vu1ctl` acts on the file the service uses.
         Scope::User => {
-            let state = crate::server::config::default_state_dir()?;
+            let state = crate::control::config::default_state_dir()?;
             Layout {
                 binary,
-                sensors: crate::server::config::default_config_dir()?
+                sensors: crate::control::config::default_config_dir()?
                     .join("vu1.toml"),
                 logs: state.parent().unwrap_or(&state).join("logs"),
             }

@@ -17,27 +17,13 @@ use std::os::unix::fs::{
 use std::path::Path;
 use std::time::Instant;
 
-use crate::server::os::{
+use crate::control::os::{
     Host,
     PrivateFs,
     ReplaceError,
 };
 
 impl PrivateFs for Host {
-    fn create_private_dir(
-        &self,
-        path: &Path,
-    ) -> io::Result<()> {
-        fs::create_dir_all(path)?;
-        let meta = fs::symlink_metadata(path)?;
-        if !meta.is_dir() || meta.file_type().is_symlink() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "state path must be a real directory",
-            ));
-        }
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-    }
     fn create_missing_dirs(
         &self,
         path: &Path,

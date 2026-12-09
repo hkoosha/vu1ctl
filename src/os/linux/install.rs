@@ -1,6 +1,6 @@
 //! `vu1ctl install`/`uninstall`/`service` on Linux: the systemd unit
 //! `vu1.service`, which runs `vu1ctl sensors run` directly on the hub's
-//! serial port (no daemon) with its configuration from `/etc/vu1/vu1.toml`.
+//! serial port with its configuration from `/etc/vu1/vu1.toml`.
 //!
 //! `install` only writes files; `service` runs `systemctl`. The unit names
 //! `vu1ctl` without a directory, so systemd finds it on its executable search
@@ -21,6 +21,8 @@ use serde_json::{
     json,
 };
 
+use crate::control::rpc::RpcError;
+use crate::control::target::Target;
 use crate::install;
 use crate::install::{
     Options,
@@ -40,8 +42,6 @@ use crate::os::unix::install::{
     storage,
     succeeded,
 };
-use crate::server::rpc::RpcError;
-use crate::server::target::Target;
 
 const CONFIG_DIR: &str = "/etc/vu1";
 const SENSORS_CONFIG: &str = "/etc/vu1/vu1.toml";
@@ -150,8 +150,7 @@ pub(super) fn install(options: &Options) -> Result<Value, RpcError> {
     let device = match &options.serial_port {
         Some(port) => port.clone(),
         None => match Target::auto_serial() {
-            Ok(Target::Serial(identity)) => identity.name().as_str().to_owned(),
-            Ok(_) => unreachable!("auto_serial selects a serial target"),
+            Ok(target) => target.port().as_str().to_owned(),
             Err(error) => {
                 return Err(RpcError::new(
                     error.code,
@@ -184,7 +183,7 @@ pub(super) fn install(options: &Options) -> Result<Value, RpcError> {
         "created": created,
         "services": [{"name": "vu1", "state": format!("installed {UNIT}")}],
         "notes": [
-            format!("Installed {UNIT}: it runs `{command}` directly on the hub (no daemon) as a transient account in group {serial_group}, and expects `{PROGRAM}` on systemd's executable search path (e.g. /usr/local/bin) when it starts."),
+            format!("Installed {UNIT}: it runs `{command}` directly on the hub as a transient account in group {serial_group}, and expects `{PROGRAM}` on systemd's executable search path (e.g. /usr/local/bin) when it starts."),
             format!("Its configuration is {SENSORS_CONFIG}, which only root can change; `vu1ctl sensors --config {SENSORS_CONFIG} preset` (or `bind`) edits it and the running service picks that up."),
             "Start it with `vu1ctl service start` and have it start at boot with `vu1ctl service enable`, as root.".to_owned(),
         ],

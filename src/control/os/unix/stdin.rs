@@ -19,7 +19,7 @@ use std::sync::atomic::{
     Ordering,
 };
 
-use crate::server::os::{
+use crate::control::os::{
     Host,
     Stdin,
 };

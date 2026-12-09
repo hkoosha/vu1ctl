@@ -13,6 +13,18 @@ use serde_json::{
     json,
 };
 
+use crate::control::rpc::{
+    Request,
+    RpcError,
+};
+use crate::control::service::{
+    self,
+    Operation,
+    hardware,
+    require_delivery,
+    validation,
+    value,
+};
 use crate::serial::backlight::{
     Channel,
     ColorChannel,
@@ -27,45 +39,25 @@ use crate::serial::device::DialUid;
 use crate::serial::image;
 use crate::serial::needle::Percent;
 use crate::serial::transport::SerialPortPath;
-use crate::server::rpc::{
-    Request,
-    RpcError,
-};
-use crate::server::service::{
-    self,
-    Operation,
-    hardware,
-    require_delivery,
-    validation,
-    value,
-};
-use crate::server::stream::{
-    Field,
-    Selection,
-};
 
-fn unsupported() -> RpcError {
-    validation(
-        "operation requires daemon state and is unavailable in direct serial mode",
-    )
+/// What a stdin stream drives: the needle or one backlight channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Field {
+    Needle,
+    Red,
+    Green,
+    Blue,
 }
+
+/// Fails unless `request` names a known operation with valid arguments.
 pub fn validate(request: &Request) -> Result<(), RpcError> {
-    parse_direct(request).map(|_| ())
+    parse(request).map(|_| ())
 }
-fn parse_direct(request: &Request) -> Result<Operation, RpcError> {
-    request
-        .version
-        .require_supported()
-        .map_err(|e| validation(e.to_string()))?;
+fn parse(request: &Request) -> Result<Operation, RpcError> {
     let operation = service::parse(&request.operation, &request.arguments)?;
     match &operation {
-        Operation::Name(..)
-        | Operation::ImageGet(..)
-        | Operation::ImageCrc(..)
-        | Operation::Status
-        | Operation::Delivery(..) => Err(unsupported()),
         Operation::Reset(_, updates) if updates.is_empty() => Err(validation(
-            "direct dial reset requires explicit --value, RGB channels (omitted channels are zero), or --image",
+            "dial reset requires explicit --value, RGB channels (omitted channels are zero), or --image",
         )),
         _ => Ok(operation),
     }
@@ -79,7 +71,7 @@ pub fn execute(
     timeout: Duration,
     stop: &AtomicBool,
 ) -> Result<Value, RpcError> {
-    let operation = parse_direct(&request)?;
+    let operation = parse(&request)?;
     let controller = Controller::open(
         port,
         ControllerConfig {
@@ -117,7 +109,7 @@ pub fn execute_each(
             (
                 dial.uid,
                 request(dial.uid)
-                    .and_then(|request| parse_direct(&request))
+                    .and_then(|request| parse(&request))
                     .and_then(|operation| {
                         dispatch(&controller, operation, timeout, stop)
                     }),
@@ -152,10 +144,6 @@ fn live(
         .ok_or_else(|| hardware(crate::serial::Error::UnknownDevice(uid)))?;
     let mut result = value(&dial)?;
     if let Some(object) = result.as_object_mut() {
-        object.insert(
-            "daemon_metadata".into(),
-            json!("unavailable in direct mode"),
-        );
         object.insert("hub_attached".into(), json!(dial.index == 0));
     }
     Ok(result)
@@ -200,17 +188,15 @@ fn dispatch(
             }
             match result {
                 CommandResult::Dial(dial) => live(controller, dial.uid),
-                CommandResult::Dials(dials) => Ok(
-                    json!({"count":dials.len(),"dials":dials,"daemon_metadata":"unavailable in direct mode"}),
-                ),
+                CommandResult::Dials(dials) => {
+                    Ok(json!({"count":dials.len(),"dials":dials}))
+                }
                 result => value(result),
             }
         }
         Operation::List => {
             let dials = controller.snapshot();
-            Ok(
-                json!({"count":dials.len(),"dials":dials,"daemon_metadata":"unavailable in direct mode"}),
-            )
+            Ok(json!({"count":dials.len(),"dials":dials}))
         }
         Operation::Show(uid) => {
             controller
@@ -226,7 +212,7 @@ fn dispatch(
                 controller.admit(uid, update, None).map_err(hardware)?;
             require_delivery(controller, generation, timeout)
         }
-        Operation::ImageSet(uid, source, _) => {
+        Operation::ImageSet(uid, source) => {
             let prepared = image::prepare(&source).map_err(hardware)?;
             let generation = controller
                 .admit(uid, Update::Image(prepared), None)
@@ -266,17 +252,18 @@ fn dispatch(
             }
             Ok(json!({"kind":"software_reapplication","completed":completed}))
         }
-        _ => Err(unsupported()),
     }
 }
-/// Retains exclusive ownership while the controller coalesces unsent input. Incomplete/invalid lines are errors, not zero samples.
+/// Streams newline-separated numbers from `input` to `field` of dial `uid`,
+/// holding the port throughout; the controller coalesces unsent samples.
+/// Incomplete or invalid lines are errors, not zero samples.
 pub fn stream_stdin(
     port: &SerialPortPath,
-    selection: Selection,
+    uid: DialUid,
+    field: Field,
     mut input: impl BufRead,
     timeout: Duration,
 ) -> Result<Value, RpcError> {
-    selection.validate()?;
     let controller = Controller::open(
         port,
         ControllerConfig {
@@ -286,24 +273,24 @@ pub fn stream_stdin(
     )
     .map_err(hardware)?;
     let result =
-        stream_controller(&controller, &selection, &mut input, timeout);
+        stream_controller(&controller, uid, field, &mut input, timeout);
     let cleanup = controller.shutdown(false, timeout).map_err(hardware);
     finish(result, cleanup)
 }
 pub fn stream_controller(
     controller: &Controller,
-    selection: &Selection,
+    uid: DialUid,
+    field: Field,
     input: &mut impl BufRead,
     timeout: Duration,
 ) -> Result<Value, RpcError> {
-    selection.validate()?;
-    let revision = controller.revision(selection.uid).map_err(hardware)?;
+    let revision = controller.revision(uid).map_err(hardware)?;
     let mut line = Vec::with_capacity(32);
     let mut generation = None;
     let mut count = 0u64;
     loop {
         line.clear();
-        // Bound a text line before allocating; numeric transport framing remains owned by stream.rs.
+        // Bound a text line before allocating.
         let mut limited = (&mut *input).take(65);
         let read =
             limited.read_until(b'\n', &mut line).map_err(|e| RpcError {
@@ -334,7 +321,7 @@ pub fn stream_controller(
         let number: u32 = text
             .parse()
             .map_err(|_| validation("stdin numeric value overflow"))?;
-        let update = match selection.field {
+        let update = match field {
             Field::Needle => Update::Value(
                 Percent::try_make(
                     u8::try_from(number)
@@ -358,7 +345,7 @@ pub fn stream_controller(
         };
         generation = Some(
             controller
-                .admit(selection.uid, update, Some(revision))
+                .admit(uid, update, Some(revision))
                 .map_err(hardware)?,
         );
         count = count
@@ -371,7 +358,5 @@ pub fn stream_controller(
         }
         None => None,
     };
-    Ok(
-        json!({"samples":count,"delivery":delivery,"transport":"direct","reliable_eof":true}),
-    )
+    Ok(json!({"samples":count,"delivery":delivery}))
 }
