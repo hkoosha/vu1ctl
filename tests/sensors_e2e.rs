@@ -77,7 +77,7 @@ fn sensors_config(
 ) -> PathBuf {
     let path = directory.join("vu1.toml");
     std::fs::write(&path, format!(
-        "version = 1\ninterval_ms = {interval_ms}\nsource = \"sensors\"\nsensors_command = {:?}\n\n[[dial]]\nuid = \"{UID}\"\nsensor = \"{SENSOR}\"\nmin = 30.0\nmax = 90.0\nbacklight = \"rules\"\nrules = [{{ up_to = 50, red = 0, green = 255, blue = 0 }}, {{ up_to = 100, red = 255, green = 0, blue = 0 }}]\n",
+        "version = 1\ninterval_ms = {interval_ms}\nsource = \"sensors\"\nsensors_command = {:?}\n\n[[dial]]\nname = \"cpu\"\nuid = \"{UID}\"\nbacklight = \"rules\"\nrules = [{{ up_to = 50, red = 0, green = 255, blue = 0 }}, {{ up_to = 100, red = 255, green = 0, blue = 0 }}]\n\n[[dial.source]]\nsensor = \"{SENSOR}\"\nmin = 30.0\nmax = 90.0\n",
         script.to_str().unwrap())).unwrap();
     path
 }
@@ -124,6 +124,49 @@ fn terminate(mut child: Child) {
         assert!(Instant::now() < deadline, "sensors run ignored SIGTERM");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+/// Replaces `path`'s content at once, so a tick never reads it half written.
+fn put(
+    path: &Path,
+    text: &str,
+) {
+    let staged = path.with_extension("new");
+    std::fs::write(&staged, text).unwrap();
+    std::fs::rename(&staged, path).unwrap();
+}
+/// How many times the hub received `command`, whatever its payload.
+fn writes(
+    hub: &Hub,
+    command: u8,
+) -> usize {
+    hub.writes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(c, _)| *c == command)
+        .count()
+}
+/// `sensors run` on `config`, straight to the hub's serial port.
+fn run_direct(
+    hub: &Hub,
+    config: &Path,
+) -> Running {
+    Running(Some(
+        Command::new(env!("CARGO_BIN_EXE_vu1ctl"))
+            .args([
+                "-t",
+                hub.path.to_str().unwrap(),
+                "sensors",
+                "--config",
+                config.to_str().unwrap(),
+                "run",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap(),
+    ))
 }
 
 #[test]
@@ -201,6 +244,25 @@ fn once_scales_and_colours_through_daemon_and_direct_serial() {
         "--once",
     ]);
     assert_eq!(once["bindings"][0]["status"], "delivered", "{once}");
+    assert_eq!(
+        (
+            &once["bindings"][0]["name"],
+            &once["bindings"][0]["sources"][0]["index"],
+            &once["bindings"][0]["sources"][0]["value"],
+            &once["bindings"][0]["sources"][0]["shown"],
+            &once["bindings"][0]["sources"][0]["min"],
+            &once["bindings"][0]["sources"][0]["max"],
+        ),
+        (
+            &"cpu".into(),
+            &1.into(),
+            &60.0.into(),
+            &60.0.into(),
+            &30.0.into(),
+            &90.0.into()
+        ),
+        "{once}"
+    );
     assert_eq!(
         count(
             &hub,
@@ -325,7 +387,7 @@ fn command_inputs_drive_dials_and_stall_while_they_fail() {
     std::fs::write(&value, "75\n").unwrap();
     let config = directory.0.join("vu1.toml");
     std::fs::write(&config, format!(
-        "version = 1\ninterval_ms = 200\n\n[[dial]]\nuid = \"{UID}\"\ncommand = [\"cat\", {:?}]\nmin = 50.0\nmax = 100.0\nface = {{ title = \"LOAD\", unit = \"%\" }}\n",
+        "version = 1\ninterval_ms = 200\n\n[[dial]]\nname = \"load\"\nuid = \"{UID}\"\nface = {{ title = \"LOAD\", unit = \"%\" }}\n\n[[dial.source]]\ncommand = [\"cat\", {:?}]\nmin = 50.0\nmax = 100.0\n",
         value.to_str().unwrap())).unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_vu1ctl"))
         .args([
@@ -417,7 +479,7 @@ fn dial_debug_reports_jq_result_and_the_percentage_delivered() {
     let config = directory.0.join("vu1.toml");
     let write_config = |debug: bool| {
         std::fs::write(&config, format!(
-            "version = 1\n[[dial]]\nuid = \"{UID}\"\ndebug = {debug}\nfile = {:?}\nfilter = \".[]\"\nmin = 20\nmax = 120\n",
+            "version = 1\n[[dial]]\nname = \"load\"\nuid = \"{UID}\"\ndebug = {debug}\n[[dial.source]]\nfile = {:?}\nfilter = \".[]\"\nmin = 20\nmax = 120\n",
             value.to_str().unwrap())).unwrap();
     };
     let run = || {
@@ -444,7 +506,7 @@ fn dial_debug_reports_jq_result_and_the_percentage_delivered() {
         );
         let result: serde_json::Value =
             serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(result["bindings"][0]["value"], 95.0);
+        assert_eq!(result["bindings"][0]["sources"][0]["value"], 95.0);
         assert_eq!(result["bindings"][0]["percent"], 75);
         String::from_utf8(output.stderr).unwrap()
     };
@@ -458,24 +520,33 @@ fn dial_debug_reports_jq_result_and_the_percentage_delivered() {
         "--config",
         config.to_str().unwrap(),
         "backlight",
-        UID,
+        "load",
         "--none",
     ]);
     let stderr = run();
     eprintln!("{stderr}");
     assert!(stderr.contains("[95,75]"), "{stderr}");
     assert!(stderr.contains("filter=\".[]\""), "{stderr}");
-    assert!(stderr.contains("output=95"), "{stderr}");
+    assert!(stderr.contains("jq=95"), "{stderr}");
     assert!(stderr.contains("reading=Some(95.0)"), "{stderr}");
     assert!(stderr.contains("min=Some(20.0)"), "{stderr}");
     assert!(stderr.contains("max=Some(120.0)"), "{stderr}");
     assert!(stderr.contains("percent=Some(75)"), "{stderr}");
+    // Debug lines name the dial by its entry, never by its UID.
     assert!(
-        stderr.lines().any(|line| line.contains(UID)
+        stderr.lines().any(|line| line.contains("dial=load")
+            && line.contains("source evaluated")
+            && line.contains("source=1")
+            && line.contains("shown=Some(95.0)")),
+        "{stderr}"
+    );
+    assert!(
+        stderr.lines().any(|line| line.contains("dial=load")
             && line.contains("needle update admitted")
             && line.contains("percent=75")),
         "{stderr}"
     );
+    assert!(!stderr.contains(UID), "{stderr}");
     // The daemon deduplicates the identical percentage across both runs.
     assert_eq!(
         count(
@@ -488,6 +559,205 @@ fn dial_debug_reports_jq_result_and_the_percentage_delivered() {
         ),
         1
     );
+}
+
+#[test]
+#[cfg(feature = "source_json")]
+fn dial_debug_logs_only_changes() {
+    use std::io::{
+        BufRead,
+        BufReader,
+    };
+    use std::sync::{
+        Arc,
+        Mutex,
+    };
+
+    let hub = Hub::new();
+    let directory = TempDir::new();
+    let daemon = Daemon::start(
+        |address: &str| daemon_config(&directory.0, &hub, address),
+        &directory.0.join("state"),
+    );
+    let value = directory.0.join("value.json");
+    std::fs::write(&value, "[95,75]").unwrap();
+    let config = directory.0.join("vu1.toml");
+    std::fs::write(&config, format!(
+        "version = 1\ninterval_ms = 200\n[[dial]]\nname = \"load\"\nuid = \"{UID}\"\ndebug = true\n[[dial.source]]\nfile = {:?}\nfilter = \".[0]\"\nmin = 20\nmax = 120\n",
+        value.to_str().unwrap())).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_vu1ctl"))
+        .args([
+            "-t",
+            &daemon.address,
+            "sensors",
+            "--config",
+            config.to_str().unwrap(),
+            "run",
+        ])
+        .env("RUST_LOG", "off")
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let reader = {
+        let lines = Arc::clone(&lines);
+        let stderr = child.stderr.take().unwrap();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines() {
+                lines.lock().unwrap().push(line.unwrap());
+            }
+        })
+    };
+    let counts = || {
+        let lines = lines.lock().unwrap();
+        let count = |message: &str| {
+            lines.iter().filter(|line| line.contains(message)).count()
+        };
+        (count("input read"), count("dial evaluated"))
+    };
+    wait_for(
+        &hub,
+        PERCENT,
+        &[
+            0,
+            75,
+        ],
+        1,
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    let (reads, evaluations) = counts();
+    assert!(
+        reads >= 1 && evaluations >= 1,
+        "{:?}",
+        lines.lock().unwrap()
+    );
+    // Ticks with the same output log nothing more.
+    std::thread::sleep(Duration::from_millis(1000));
+    assert_eq!(
+        counts(),
+        (reads, evaluations),
+        "{:?}",
+        lines.lock().unwrap()
+    );
+    // New output the filter ignores: the read logs again, the dial does not.
+    std::fs::write(&value, "[95,76]").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while counts().0 == reads {
+        assert!(
+            Instant::now() < deadline,
+            "the changed output was not logged"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(1000));
+    assert_eq!(
+        counts(),
+        (reads + 1, evaluations),
+        "{:?}",
+        lines.lock().unwrap()
+    );
+    terminate(child);
+    reader.join().unwrap();
+    let lines = lines.lock().unwrap();
+    let read = lines
+        .iter()
+        .rfind(|line| line.contains("input read"))
+        .unwrap();
+    assert!(read.contains(r#"output="[95,76]""#), "{read}");
+    assert!(read.contains(r#"filter=".[0]""#), "{read}");
+    assert!(read.contains("jq=95"), "{read}");
+    assert!(read.contains("reading=Ok("), "{read}");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn reloads_log_what_changed_and_presets_log_a_find_once() {
+    use std::io::{
+        BufRead,
+        BufReader,
+    };
+    use std::sync::{
+        Arc,
+        Mutex,
+    };
+
+    let hub = Hub::new();
+    let directory = TempDir::new();
+    let daemon = Daemon::start(
+        |address: &str| daemon_config(&directory.0, &hub, address),
+        &directory.0.join("state"),
+    );
+    let config = directory.0.join("vu1.toml");
+    let first = format!(
+        "version = 1\ninterval_ms = 200\n[[dial]]\nname = \"load\"\nuid = \"{UID}\"\npreset = \"cpu-load\"\n"
+    );
+    put(&config, &first);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_vu1ctl"))
+        .args([
+            "-t",
+            &daemon.address,
+            "sensors",
+            "--config",
+            config.to_str().unwrap(),
+            "run",
+        ])
+        .env_remove("RUST_LOG")
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let reader = {
+        let lines = Arc::clone(&lines);
+        let stderr = child.stderr.take().unwrap();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines() {
+                lines.lock().unwrap().push(line.unwrap());
+            }
+        })
+    };
+    let count = |text: &str| {
+        lines
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.contains(text))
+            .count()
+    };
+    let finds = || count("preset=\"cpu-load\"");
+    let wait = |text: &str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while count(text) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "no {text:?} in {:#?}",
+                lines.lock().unwrap()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    wait("preset=\"cpu-load\"");
+    assert_eq!(finds(), 1);
+
+    put(&config, &format!("# a comment\n{first}delta = \"5%\"\n"));
+    wait("dial load: delta: (unset) → \"5%\"");
+    assert_eq!(count("configuration reloaded"), 1);
+    // The reloaded preset looks its input up again and finds the same one.
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(finds(), 1, "{:#?}", lines.lock().unwrap());
+
+    put(
+        &config,
+        &format!("# another comment\n{first}delta = \"5%\"\n"),
+    );
+    wait("no setting changed");
+    terminate(child);
+    reader.join().unwrap();
 }
 
 #[test]
@@ -517,16 +787,17 @@ fn poll_interval_keeps_the_last_reading_until_it_passes() {
         .unwrap();
     let config = directory.0.join("vu1.toml");
     std::fs::write(&config, format!(
-        "version = 1\ninterval_ms = 200\n\n[[dial]]\nuid = \"{UID}\"\ncommand = [{:?}]\nmin = 50.0\nmax = 100.0\n",
+        "version = 1\ninterval_ms = 200\n\n[[dial]]\nname = \"load\"\nuid = \"{UID}\"\n\n[[dial.source]]\ncommand = [{:?}]\nmin = 50.0\nmax = 100.0\n",
         script.to_str().unwrap())).unwrap();
     let config = config.to_str().unwrap();
     let edit = |arguments: &[&str]| {
         let mut all = vec![
+            "--json",
             "sensors",
             "--config",
             config,
-            "poll-interval",
-            UID,
+            "settings",
+            "load",
         ];
         all.extend_from_slice(arguments);
         json(&all)
@@ -536,9 +807,9 @@ fn poll_interval_keeps_the_last_reading_until_it_passes() {
             "sensors",
             "--config",
             config,
-            "poll-interval",
-            UID,
-            "--every",
+            "settings",
+            "load",
+            "--poll-interval",
             "0s"
         ])
         .status
@@ -546,9 +817,9 @@ fn poll_interval_keeps_the_last_reading_until_it_passes() {
     );
     assert_eq!(
         edit(&[
-            "--every",
+            "--poll-interval",
             "2s"
-        ])["binding"]["poll_interval_ms"],
+        ])["binding"]["settings"]["poll_interval_ms"],
         2000
     );
     let read_count = || {
@@ -610,7 +881,10 @@ fn poll_interval_keeps_the_last_reading_until_it_passes() {
     terminate(child);
 
     assert_eq!(
-        edit(&["--off"])["binding"]["poll_interval_ms"],
+        edit(&[
+            "--poll-interval",
+            "inherit"
+        ])["binding"]["settings"]["poll_interval_ms"],
         serde_json::Value::Null
     );
 }
@@ -628,7 +902,7 @@ fn run_draws_generated_faces_and_follows_the_auto_range() {
     let (script, celsius) = fake_sensors(&directory.0, "40.000000");
     let config = directory.0.join("vu1.toml");
     std::fs::write(&config, format!(
-        "version = 1\ninterval_ms = 200\nsensors_command = {:?}\n\n[[dial]]\nuid = \"{UID}\"\nsensor = \"{SENSOR}\"\nmin = 30.0\nmax = 95.0\nface = {{ title = \"CPU TEMP\", unit = \"°C\" }}\nauto_range = {{ window_ms = 2000, settle_ms = 1000, min_zoom = 8.0 }}\n",
+        "version = 1\ninterval_ms = 200\nsensors_command = {:?}\n\n[[dial]]\nname = \"cpu\"\nuid = \"{UID}\"\nface = {{ title = \"CPU TEMP\", unit = \"°C\" }}\n\n[[dial.source]]\nsensor = \"{SENSOR}\"\nmin = 30.0\nmax = 95.0\nauto_range = {{ window_ms = 2000, settle_ms = 1000, min_zoom = 8.0 }}\n",
         script.to_str().unwrap())).unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_vu1ctl"))
         .args([
@@ -942,7 +1216,7 @@ fn hwmon_source_edits_config_and_streams_directly() {
 fn layout_changes_only_the_given_values_and_survives_a_new_face() {
     let directory = TempDir::new();
     let path = directory.0.join("vu1.toml");
-    std::fs::write(&path, format!("version = 1\n[[dial]]\nuid = \"{UID}\"\nsensor = \"{SENSOR}\"\nmin = 30.0\nmax = 95.0\nface = {{ template = \"cpu-temp\" }}\n")).unwrap();
+    std::fs::write(&path, format!("version = 1\n[[dial]]\nname = \"cpu\"\nuid = \"{UID}\"\nface = {{ template = \"cpu-temp\" }}\n[[dial.source]]\nsensor = \"{SENSOR}\"\nmin = 30.0\nmax = 95.0\n")).unwrap();
     let config = path.to_str().unwrap();
     let layout = |arguments: &[&str]| {
         json(
@@ -1223,7 +1497,7 @@ fn run_applies_config_edits_live_and_resends_only_what_changed() {
     std::fs::write(chip.join("temp1_input"), "45000\n").unwrap();
     let path = directory.0.join("vu1.toml");
     std::fs::write(&path, format!(
-        "version = 1\ninterval_ms = 200\nsource = \"hwmon\"\nsysfs_root = {:?}\n\n[[dial]]\nuid = \"{UID}\"\nsensor = \"testchip-virtual-0/temp1_input\"\nmin = 0.0\nmax = 90.0\nbacklight = \"fixed\"\nfixed = {{ red = 0, green = 0, blue = 255 }}\nface = {{ template = \"cpu-temp\" }}\n",
+        "version = 1\ninterval_ms = 200\nsource = \"hwmon\"\nsysfs_root = {:?}\n\n[[dial]]\nname = \"cpu\"\nuid = \"{UID}\"\nbacklight = \"fixed\"\nfixed = {{ red = 0, green = 0, blue = 255 }}\nface = {{ template = \"cpu-temp\" }}\n\n[[dial.source]]\nsensor = \"testchip-virtual-0/temp1_input\"\nmin = 0.0\nmax = 90.0\n",
         directory.0.join("sys").to_str().unwrap())).unwrap();
     let config = path.to_str().unwrap();
     let edit = |arguments: &[&str]| {
@@ -1374,7 +1648,7 @@ fn global_edits_every_configured_dial_the_command_applies_to() {
     let path = directory.0.join("vu1.toml");
     let other = "ffffffffffffffffffffffff";
     std::fs::write(&path, format!(
-        "version = 1\n\n[[dial]]\nuid = \"{UID}\"\nsensor = \"{SENSOR}\"\nmin = 30.0\nmax = 90.0\nface = {{ template = \"cpu-temp\" }}\n\n[[dial]]\nuid = \"{other}\"\nbacklight = \"fixed\"\nfixed = {{ red = 0, green = 0, blue = 255 }}\n")).unwrap();
+        "version = 1\n\n[[dial]]\nname = \"cpu\"\nuid = \"{UID}\"\nface = {{ template = \"cpu-temp\" }}\n\n[[dial.source]]\nsensor = \"{SENSOR}\"\nmin = 30.0\nmax = 90.0\n\n[[dial]]\nname = \"lamp\"\nuid = \"{other}\"\nbacklight = \"fixed\"\nfixed = {{ red = 0, green = 0, blue = 255 }}\n")).unwrap();
     let config = path.to_str().unwrap();
     let run = |arguments: &[&str]| {
         json(
@@ -1444,7 +1718,7 @@ fn global_edits_every_configured_dial_the_command_applies_to() {
         Some(vec![UID.to_owned()]),
         "{previews}"
     );
-    assert!(directory.0.join(format!("face-{UID}.png")).exists());
+    assert!(directory.0.join("face-cpu.png").exists());
     assert_eq!(
         run(&[
             "layout",
@@ -1756,7 +2030,8 @@ fn persist_saves_what_was_sent_and_run_applies_the_defaults() {
     ]);
     assert_eq!(rejected.status.code(), Some(2));
     assert!(
-        String::from_utf8_lossy(&rejected.stderr).contains("unbind it first"),
+        String::from_utf8_lossy(&rejected.stderr)
+            .contains("value is for a dial without a needle source"),
         "{}",
         String::from_utf8_lossy(&rejected.stderr)
     );
@@ -1941,10 +2216,19 @@ fn presets_find_their_input_and_keep_only_overrides_in_the_file() {
         "preset",
         UID,
         "cpu-temp",
+        "--name",
+        "cpu",
     ]);
-    assert_eq!(set["binding"]["preset"], "cpu-temp");
     assert_eq!(
-        set["binding"]["input"],
+        (
+            &set["binding"]["name"],
+            &set["binding"]["sources"][0]["preset"]
+        ),
+        (&"cpu".into(), &"cpu-temp".into()),
+        "{set}"
+    );
+    assert_eq!(
+        set["binding"]["sources"][0]["input"],
         "sensor k10temp-virtual-0/temp1_input (preset cpu-temp)"
     );
     json(&[
@@ -1957,6 +2241,8 @@ fn presets_find_their_input_and_keep_only_overrides_in_the_file() {
         "net-out",
         "--interface",
         "wlan0",
+        "--name",
+        "net",
     ]);
     // A sensor-only preset needs one named.
     assert_eq!(
@@ -1965,7 +2251,7 @@ fn presets_find_their_input_and_keep_only_overrides_in_the_file() {
             "--config",
             config,
             "preset",
-            other,
+            "net",
             "fan-speed"
         ])
         .status
@@ -1974,7 +2260,9 @@ fn presets_find_their_input_and_keep_only_overrides_in_the_file() {
     );
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(
-        text.contains(&format!("uid = \"{UID}\"\npreset = \"cpu-temp\"\n"))
+        text.contains(&format!(
+            "name = \"cpu\"\nuid = \"{UID}\"\npreset = \"cpu-temp\"\n"
+        )) && !text.contains("[[dial.source]]")
             && text.contains("preset = \"net-out\"\ninterface = \"wlan0\"\n")
             && !text.contains("sensor =")
             && !text.contains("rules"),
@@ -1988,7 +2276,7 @@ fn presets_find_their_input_and_keep_only_overrides_in_the_file() {
         "--config",
         config,
         "backlight",
-        UID,
+        "cpu",
         "--fixed",
         "blue",
     ]);
@@ -2008,19 +2296,25 @@ fn presets_find_their_input_and_keep_only_overrides_in_the_file() {
     ]);
     let dial = &shown["bindings"][0];
     assert_eq!(
-        dial["input"],
+        dial["sources"][0]["input"],
         "sensor k10temp-virtual-0/temp1_input (preset cpu-temp)"
     );
     assert_eq!(
-        (dial["min"].as_f64(), dial["max"].as_f64()),
+        (
+            dial["sources"][0]["min"].as_f64(),
+            dial["sources"][0]["max"].as_f64()
+        ),
         (Some(30.0), Some(90.0))
     );
     assert_eq!(dial["percent"], 50, "{shown}");
     assert_eq!(dial["color"]["blue"], 255);
     let net = &shown["bindings"][1];
-    assert_eq!(net["input"], "transmit rate of interface wlan0");
     assert_eq!(
-        (net["value"].as_f64(), net["percent"].as_u64()),
+        net["sources"][0]["input"],
+        "transmit rate of interface wlan0"
+    );
+    assert_eq!(
+        (net["sources"][0]["value"].as_f64(), net["percent"].as_u64()),
         (Some(0.0), Some(0)),
         "{shown}"
     );
@@ -2211,7 +2505,8 @@ fn dials_stand_in_the_order_of_their_entries() {
     let path = directory.0.join("vu1.toml");
     let config = path.to_str().unwrap();
     let serial = hub.path.to_str().unwrap();
-    let offline = format!("[[dial]]\nuid = \"{OFFLINE}\"\nvalue = 50\n");
+    let offline =
+        format!("[[dial]]\nname = \"away\"\nuid = \"{OFFLINE}\"\nvalue = 50\n");
     let listed = || {
         json(&[
             "--json",
@@ -2270,17 +2565,17 @@ fn dials_stand_in_the_order_of_their_entries() {
 }
 
 #[test]
-fn an_alias_of_a_pattern_drives_the_one_dial_it_matches() {
+fn a_named_pattern_entry_drives_the_one_dial_it_matches() {
     let hub = Hub::new();
     let directory = TempDir::new();
     let path = directory.0.join("vu1.toml");
     let config = path.to_str().unwrap();
     let serial = hub.path.to_str().unwrap();
+    let pattern = format!("{}*", &UID[..4]);
     std::fs::write(
         &path,
         format!(
-            "version = 1\n\n[aliases]\nmine = \"{}*\"\n\n[[dial]]\nuid = \"a:mine\"\nvalue = 70\n",
-            &UID[..4]
+            "version = 1\n\n[[dial]]\nname = \"mine\"\nuid = \"{pattern}\"\nvalue = 70\n"
         ),
     )
     .unwrap();
@@ -2294,7 +2589,11 @@ fn an_alias_of_a_pattern_drives_the_one_dial_it_matches() {
         "run",
         "--once",
     ]);
-    assert_eq!(once["bindings"][0]["uid"], UID, "{once}");
+    assert_eq!(
+        (&once["bindings"][0]["uid"], &once["bindings"][0]["name"]),
+        (&UID.into(), &"mine".into()),
+        "{once}"
+    );
     assert_eq!(
         count(
             &hub,
@@ -2315,21 +2614,37 @@ fn an_alias_of_a_pattern_drives_the_one_dial_it_matches() {
         "dial",
         "list",
     ]);
-    assert_eq!(listed["dials"][0]["order"], 1, "{listed}");
-    // Editing by the alias changes its entry rather than adding one.
+    assert_eq!(
+        (&listed["dials"][0]["order"], &listed["dials"][0]["entry"]),
+        (&1.into(), &"mine".into()),
+        "{listed}"
+    );
+    // Editing by the name or the pattern changes the entry rather than adding one.
     json(&[
         "--json",
         "sensors",
         "--config",
         config,
         "preset",
-        "a:mine",
+        "mine",
         "cpu-load",
+    ]);
+    json(&[
+        "--json",
+        "sensors",
+        "--config",
+        config,
+        "settings",
+        &pattern,
+        "--debug",
+        "true",
     ]);
     let saved = std::fs::read_to_string(&path).unwrap();
     assert_eq!(saved.matches("[[dial]]").count(), 1, "{saved}");
     assert!(
-        saved.contains("uid = \"a:mine\"\npreset = \"cpu-load\""),
+        saved.contains(&format!(
+            "name = \"mine\"\nuid = \"{pattern}\"\npreset = \"cpu-load\"\n"
+        )) && saved.contains("debug = true"),
         "{saved}"
     );
 }
@@ -2342,7 +2657,7 @@ fn critical_preview_and_cli_edits_preserve_sensor_ranges() {
     let output = directory.0.join("preview.png");
     std::fs::write(&input, "50").unwrap();
     std::fs::write(&path, format!(
-        "version = 1\n[[dial]]\nuid = \"{UID}\"\nfile = {input:?}\nmin = 0\nmax = 100\ncritical = [\"0..23\", \"32..1112\"]\nface = {{ template = \"blank\" }}\n"
+        "version = 1\n[[dial]]\nname = \"cpu\"\nuid = \"{UID}\"\ncritical = [\"0..23\", \"32..1112\"]\nface = {{ template = \"blank\" }}\n[[dial.source]]\nfile = {input:?}\nmin = 0\nmax = 100\n"
     )).unwrap();
     let run = |arguments: &[&str]| {
         json(
@@ -2438,7 +2753,7 @@ fn direct_run_follows_provision_in_the_config_unless_told_otherwise() {
         "version = 1\n",
         "version = 1\nprovision = false\n",
         1,
-    ) + "\n[[dial]]\nuid = \"ffffffffffffffffffffffff\"\nvalue = 50\n";
+    ) + "\n[[dial]]\nname = \"away\"\nuid = \"ffffffffffffffffffffffff\"\nvalue = 50\n";
     std::fs::write(&config, text).unwrap();
     let serial = hub.path.to_str().unwrap();
     let once = |flags: &[&str]| {
@@ -2460,5 +2775,414 @@ fn direct_run_follows_provision_in_the_config_unless_told_otherwise() {
     assert!(
         count(&hub, PROVISION, &[]) > 0,
         "--with-provision overrides provision = false"
+    );
+}
+
+#[test]
+fn the_needle_follows_the_last_source_with_a_reading() {
+    let hub = Hub::new();
+    let directory = TempDir::new();
+    let (first, second) =
+        (directory.0.join("first"), directory.0.join("second"));
+    put(&first, "20");
+    put(&second, "70");
+    let config = directory.0.join("vu1.toml");
+    std::fs::write(&config, format!(
+        "version = 1\ninterval_ms = 200\n\n[[dial]]\nname = \"pair\"\nuid = \"{UID}\"\n\n[[dial.source]]\nfile = {first:?}\nmin = 0\nmax = 100\n\n[[dial.source]]\nfile = {second:?}\nmin = 0\nmax = 100\n"
+    )).unwrap();
+    let mut running = run_direct(&hub, &config);
+
+    // Both read: the later source drives the needle.
+    wait_for(
+        &hub,
+        PERCENT,
+        &[
+            0,
+            70,
+        ],
+        1,
+    );
+    assert_eq!(
+        count(
+            &hub,
+            PERCENT,
+            &[
+                0,
+                20
+            ]
+        ),
+        0
+    );
+    // The later one fails: the earlier one takes over.
+    put(&second, "busy");
+    wait_for(
+        &hub,
+        PERCENT,
+        &[
+            0,
+            20,
+        ],
+        1,
+    );
+    // Recovered, the later one drives again.
+    put(&second, "80");
+    wait_for(
+        &hub,
+        PERCENT,
+        &[
+            0,
+            80,
+        ],
+        1,
+    );
+    assert_eq!(
+        count(&hub, SHOW, &[0]),
+        0,
+        "a dial with a source that reads shows no ERROR"
+    );
+    // Every source fails: ERROR, the needle left where it was.
+    let needles = writes(&hub, PERCENT);
+    put(&first, "busy");
+    put(&second, "busy");
+    wait_for(&hub, SHOW, &[0], 1);
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(writes(&hub, PERCENT), needles);
+    // The earlier one recovers alone and drives the needle.
+    put(&first, "30");
+    wait_for(
+        &hub,
+        PERCENT,
+        &[
+            0,
+            30,
+        ],
+        1,
+    );
+    terminate(running.0.take().unwrap());
+
+    let once = json(&[
+        "--json",
+        "-t",
+        hub.path.to_str().unwrap(),
+        "sensors",
+        "--config",
+        config.to_str().unwrap(),
+        "run",
+        "--once",
+    ]);
+    let binding = &once["bindings"][0];
+    assert_eq!(
+        (
+            &binding["name"],
+            &binding["status"],
+            &binding["percent"],
+            &binding["sources"][0]["shown"],
+            &binding["sources"][1]["shown"],
+        ),
+        (
+            &"pair".into(),
+            &"delivered".into(),
+            &30.into(),
+            &30.0.into(),
+            &serde_json::Value::Null
+        ),
+        "{once}"
+    );
+    assert!(binding["sources"][1]["error"].is_string(), "{once}");
+}
+
+#[test]
+fn delta_ignores_smaller_moves_and_passes_larger_ones() {
+    let hub = Hub::new();
+    let directory = TempDir::new();
+    let value = directory.0.join("value");
+    put(&value, "80");
+    let config = directory.0.join("vu1.toml");
+    std::fs::write(&config, format!(
+        "version = 1\ninterval_ms = 200\n\n[[dial]]\nname = \"temp\"\nuid = \"{UID}\"\ndelta = 10\n\n[[dial.source]]\nfile = {value:?}\nmin = 0\nmax = 200\n"
+    )).unwrap();
+    let mut running = run_direct(&hub, &config);
+    let unmoved = |needles: usize| {
+        std::thread::sleep(Duration::from_millis(800));
+        assert_eq!(writes(&hub, PERCENT), needles, "{:?}", hub.writes);
+    };
+
+    // 80 on 0..200 is 40 %; a move of 8 is under the absolute delta of 10.
+    wait_for(
+        &hub,
+        PERCENT,
+        &[
+            0,
+            40,
+        ],
+        1,
+    );
+    put(&value, "88");
+    unmoved(writes(&hub, PERCENT));
+    // 92 is 12 from the 80 shown, though only 4 from the 88 read.
+    put(&value, "92");
+    wait_for(
+        &hub,
+        PERCENT,
+        &[
+            0,
+            46,
+        ],
+        1,
+    );
+
+    // The source's own 3 % of the 200 range, 6, overrides the dial's 10.
+    let set = json(&[
+        "--json",
+        "sensors",
+        "--config",
+        config.to_str().unwrap(),
+        "settings",
+        "temp",
+        "--source",
+        "1",
+        "--delta",
+        "3%",
+    ]);
+    assert_eq!(set["binding"]["sources"][0]["settings"]["delta"], "3%");
+    put(&value, "100");
+    wait_for(
+        &hub,
+        PERCENT,
+        &[
+            0,
+            50,
+        ],
+        1,
+    );
+    put(&value, "104");
+    unmoved(writes(&hub, PERCENT));
+    terminate(running.0.take().unwrap());
+}
+
+#[test]
+fn redraw_interval_delays_display_sinks_but_not_the_needle() {
+    let hub = Hub::new();
+    let directory = TempDir::new();
+    let (needle, number) =
+        (directory.0.join("needle"), directory.0.join("number"));
+    put(&needle, "10");
+    put(&number, "50");
+    let config = directory.0.join("vu1.toml");
+    std::fs::write(&config, format!(
+        "version = 1\ninterval_ms = 200\n\n[[dial]]\nname = \"panel\"\nuid = \"{UID}\"\nredraw_interval_ms = 1200\n\n[[dial.source]]\nfile = {needle:?}\nmin = 0\nmax = 100\n\n[[dial.source]]\nfile = {number:?}\nmin = 0\nmax = 100\ndelta = 5\nsink = {{ kind = \"number\", x = 10, y = 100 }}\n"
+    )).unwrap();
+    let mut running = run_direct(&hub, &config);
+
+    // A dial without a face draws its number sink on a picture of its own.
+    wait_for(&hub, SHOW, &[0], 1);
+    wait_for(
+        &hub,
+        PERCENT,
+        &[
+            0,
+            10,
+        ],
+        1,
+    );
+    let drawn = Instant::now();
+    put(&number, "60");
+    put(&needle, "20");
+    // The needle takes its new reading at once, though it inherits the interval.
+    wait_for(
+        &hub,
+        PERCENT,
+        &[
+            0,
+            20,
+        ],
+        1,
+    );
+    assert!(
+        drawn.elapsed() < Duration::from_millis(600),
+        "the needle waited {:?}",
+        drawn.elapsed()
+    );
+    // The number waits for the interval, then shows.
+    std::thread::sleep(
+        Duration::from_millis(600).saturating_sub(drawn.elapsed()),
+    );
+    assert_eq!(count(&hub, SHOW, &[0]), 1, "redrawn within the interval");
+    wait_for(&hub, SHOW, &[0], 2);
+    // A move under the number's delta is never drawn.
+    put(&number, "62");
+    std::thread::sleep(Duration::from_millis(1600));
+    assert_eq!(count(&hub, SHOW, &[0]), 2, "redrawn under the delta");
+    terminate(running.0.take().unwrap());
+}
+
+#[test]
+fn a_dial_with_only_display_sinks_gets_a_picture_and_its_own_value() {
+    let hub = Hub::new();
+    let directory = TempDir::new();
+    let level = directory.0.join("level");
+    put(&level, "64");
+    let config = directory.0.join("vu1.toml");
+    std::fs::write(&config, format!(
+        "version = 1\n\n[[dial]]\nname = \"bars\"\nuid = \"{UID}\"\nvalue = 30\n\n[[dial.source]]\nfile = {level:?}\nmin = 0\nmax = 100\nsink = {{ kind = \"bar\" }}\n"
+    )).unwrap();
+    let once = || {
+        vu1ctl(&[
+            "--json",
+            "-t",
+            hub.path.to_str().unwrap(),
+            "sensors",
+            "--config",
+            config.to_str().unwrap(),
+            "run",
+            "--once",
+        ])
+    };
+
+    let output = once();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: serde_json::Value =
+        serde_json::from_slice(&output.stdout).unwrap();
+    let binding = &result["bindings"][0];
+    assert_eq!(
+        (
+            &binding["status"],
+            &binding["percent"],
+            &binding["sources"][0]["shown"]
+        ),
+        (&"delivered".into(), &30.into(), &64.0.into()),
+        "{result}"
+    );
+    assert_eq!(
+        (
+            count(&hub, SHOW, &[0]),
+            count(
+                &hub,
+                PERCENT,
+                &[
+                    0,
+                    30
+                ]
+            )
+        ),
+        (1, 1),
+        "the bar's picture, then the needle at the dial's value"
+    );
+
+    // Its only source fails: ERROR, and the needle is left alone.
+    put(&level, "busy");
+    let needles = writes(&hub, PERCENT);
+    assert_eq!(once().status.code(), Some(4));
+    assert_eq!(
+        (count(&hub, SHOW, &[0]), writes(&hub, PERCENT)),
+        (2, needles)
+    );
+}
+
+#[test]
+fn logs_name_the_dial_by_its_entry() {
+    let hub = Hub::new();
+    let directory = TempDir::new();
+    let (good, broken) = (directory.0.join("good"), directory.0.join("broken"));
+    put(&good, "40");
+    put(&broken, "busy");
+    let config = directory.0.join("vu1.toml");
+    std::fs::write(&config, format!(
+        "version = 1\n\n[[dial]]\nname = \"meter\"\nuid = \"{UID}\"\ndebug = true\n\n[[dial.source]]\nfile = {good:?}\nmin = 0\nmax = 100\n\n[[dial.source]]\nfile = {broken:?}\nmin = 0\nmax = 100\n"
+    )).unwrap();
+    let once = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_vu1ctl"))
+            .args([
+                "--json",
+                "-t",
+                hub.path.to_str().unwrap(),
+                "sensors",
+                "--config",
+                config.to_str().unwrap(),
+                "run",
+                "--once",
+            ])
+            .env("RUST_LOG", "warn")
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        // Every line about the dial names it by its entry.
+        assert!(
+            stderr
+                .lines()
+                .filter(
+                    |line| line.contains("key=") || line.contains("dial_debug")
+                )
+                .all(|line| !line.contains(UID)),
+            "{stderr}"
+        );
+        (output.status.code(), stderr)
+    };
+    let has = |stderr: &str, parts: &[&str]| {
+        stderr
+            .lines()
+            .any(|line| parts.iter().all(|part| line.contains(part)))
+    };
+
+    // One source of two fails: a warning about that source, and the dial updated.
+    let (code, stderr) = once();
+    assert_eq!(code, Some(0), "{stderr}");
+    for parts in [
+        &[
+            "WARN",
+            "`busy` is not a number",
+            "key=\"dial meter source 2\"",
+        ][..],
+        &[
+            "source evaluated",
+            "dial=meter",
+            "source=2",
+            "error=Some(",
+        ],
+        &[
+            "dial evaluated",
+            "dial=meter",
+            "percent=Some(40)",
+        ],
+        &[
+            "needle update admitted",
+            "dial=meter",
+            "percent=40",
+        ],
+    ] {
+        assert!(has(&stderr, parts), "{parts:?}: {stderr}");
+    }
+    assert!(!has(&stderr, &["key=\"dial meter\""]), "{stderr}");
+
+    // Both fail: the dial itself reports ERROR.
+    put(&good, "busy");
+    let (code, stderr) = once();
+    assert_eq!(code, Some(4), "{stderr}");
+    assert!(
+        has(
+            &stderr,
+            &[
+                "WARN",
+                "ERROR:",
+                "key=\"dial meter\""
+            ]
+        ),
+        "{stderr}"
+    );
+    assert!(
+        has(
+            &stderr,
+            &[
+                "picture update admitted",
+                "dial=meter"
+            ]
+        ),
+        "{stderr}"
     );
 }

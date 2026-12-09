@@ -31,7 +31,10 @@ use std::time::{
 
 use binding::SensorValue;
 use cpu::Load;
-use input::Input;
+use input::{
+    Input,
+    Trace,
+};
 use network::Counters;
 use preset::{
     Needs,
@@ -63,8 +66,9 @@ const PRIME: Duration = Duration::from_millis(250);
 /// `source` in one sample (only when some input is a sensor), each command run and
 /// each file read once. Presets find their inputs on first use (see
 /// `Source::detect`). Each input comes with whether to log diagnostics and how
-/// long its command may run; an input several dials share is debugged if any
-/// of them asks, and runs for the longest of their timeouts.
+/// long its command may run; an input several sources share is debugged if any
+/// of them asks, and runs for the longest of their timeouts. A debugged input
+/// logs one line when its output, jq output or reading changes.
 pub fn sample<'a>(
     source: &mut Source,
     inputs: impl IntoIterator<Item = (&'a Input, bool, Duration)>,
@@ -133,6 +137,7 @@ pub fn sample<'a>(
     resolved
         .into_iter()
         .map(|(input, concrete, debug, timeout)| {
+            let mut trace = debug.then(Trace::default);
             let reading = match concrete {
                 Err(reason) => Err(reason.to_owned()),
                 Ok(Input::Sensor(id)) => match &sensors {
@@ -147,7 +152,9 @@ pub fn sample<'a>(
                         Err(format!("sensor source failed: {}", error.message))
                     }
                 },
-                Ok(Input::External(external)) => external.read(timeout, debug),
+                Ok(Input::External(external)) => {
+                    external.read(timeout, trace.as_mut())
+                }
                 Ok(Input::Network(network)) => rates
                     .get(network)
                     .cloned()
@@ -161,8 +168,18 @@ pub fn sample<'a>(
                     )
                 }
             };
-            if debug {
-                tracing::info!(target: DEBUG_LOG, input = %input, result = ?reading, "input reading");
+            if let Some(trace) = trace {
+                let logged = (trace, reading.clone());
+                if source.traced.get(input) != Some(&logged) {
+                    let (trace, reading) = &logged;
+                    tracing::info!(target: DEBUG_LOG, input = %input,
+                        output = trace.output.as_deref(),
+                        filter = concrete.ok().and_then(Input::filter),
+                        jq = trace.jq.as_deref().map(tracing::field::display),
+                        reading = ?reading,
+                        "input read");
+                    source.traced.insert(input.clone(), logged);
+                }
             }
             (input.clone(), reading)
         })
@@ -180,6 +197,11 @@ pub struct Source {
     detected: BTreeMap<Preset, Detection>,
     counters: Counters,
     cpu: Load,
+    /// What each debugged input last logged, so it logs again only on change.
+    traced: BTreeMap<Input, (Trace, Result<SensorValue, String>)>,
+    /// What each preset was last logged to have found, kept by `reload`, so a
+    /// find is logged only when it differs.
+    reported: BTreeMap<Preset, Input>,
 }
 /// A preset's input, or why it was not found, and when it was looked up.
 #[derive(Debug)]
@@ -201,7 +223,20 @@ impl Source {
             detected: BTreeMap::new(),
             counters: Counters::new(host.net_stats(config)),
             cpu: Load::new(host.cpu_stats()),
+            traced: BTreeMap::new(),
+            reported: BTreeMap::new(),
         }
+    }
+    /// The source for a reloaded `config`: built anew, so presets look their
+    /// inputs up again, but keeping what they were logged to have found.
+    pub fn reload(
+        &mut self,
+        config: &config::Config,
+        kind: config::SourceKind,
+    ) {
+        let reported = std::mem::take(&mut self.reported);
+        *self = Self::from_config(config, kind);
+        self.reported = reported;
     }
     pub fn kind(&self) -> config::SourceKind {
         self.kind
@@ -287,8 +322,17 @@ impl Source {
                 Needs::Cpu => self.cpu.cpus().map(Input::Cpu),
                 Needs::Nothing => Err(preset.missing()),
             };
-            if let Ok(input) = &found {
-                tracing::info!(preset = preset.name(), "found {input}");
+            if let Ok(input) = &found
+                && self.reported.get(&preset) != Some(input)
+            {
+                match self.reported.insert(preset, input.clone()) {
+                    Some(was) => {
+                        tracing::info!(preset = preset.name(), was = %was, "found {input}");
+                    }
+                    None => {
+                        tracing::info!(preset = preset.name(), "found {input}");
+                    }
+                }
             }
             self.detected.insert(preset, Detection { at: now, found });
         }

@@ -5,6 +5,7 @@ use std::time::{
 };
 
 use vu1ctl::sensors::binding::{
+    CriticalRange,
     Scale,
     SensorValue,
 };
@@ -18,6 +19,7 @@ use vu1ctl::sensors::face::{
     NumberTop,
     Offset,
     OrAuto,
+    Picture,
     Row,
     ScalePercent,
     Setting,
@@ -35,6 +37,32 @@ use vu1ctl::sensors::range::{
     start,
 };
 use vu1ctl::serial::needle::Percent;
+use vu1ctl::server::rpc::RpcError;
+
+/// A face drawn alone, labelled with `scale`.
+trait Render {
+    fn render(
+        &self,
+        scale: Scale,
+        critical: &[CriticalRange],
+    ) -> Result<Vec<u8>, RpcError>;
+}
+impl Render for Face {
+    fn render(
+        &self,
+        scale: Scale,
+        critical: &[CriticalRange],
+    ) -> Result<Vec<u8>, RpcError> {
+        Picture {
+            face: Some(self.clone()),
+            layout: self.layout(),
+            scale: Some(scale),
+            critical: critical.into(),
+            marks: Vec::new(),
+        }
+        .render()
+    }
+}
 
 fn reading(raw: f64) -> SensorValue {
     SensorValue::try_make(raw).unwrap()
@@ -964,7 +992,8 @@ fn layouts_are_validated_against_the_display() {
 fn face_layouts_inherit_round_trip_and_reject_unknown_values() {
     let dial = |uid: &str, face: &str| {
         format!(
-            "[[dial]]\nuid = \"{uid}\"\nsensor = \"k10temp-pci-00c3/temp1_input\"\nmin = 30.0\nmax = 95.0\nface = {face}\n"
+            "[[dial]]\nname = \"n{}\"\nuid = \"{uid}\"\nface = {face}\n[[dial.source]]\nsensor = \"k10temp-pci-00c3/temp1_input\"\nmin = 30.0\nmax = 95.0\n",
+            &uid[..4]
         )
     };
     let text = format!(
@@ -1128,8 +1157,9 @@ fn layout_values_are_absolute_or_offsets_from_the_inherited_value() {
 
     // face_layout offsets apply to the built-in values, a dial's to face_layout's.
     let text = "version = 1\n[face_layout]\ntitle_top = \"5-\"\narc_diameter = \"%10\"\nunit_size = \"1+\"\nmiddle_number_top = \"4+\"\n\n\
-        [[dial]]\nuid = \"000102030405060708090a0b\"\nsensor = \"k10temp-pci-00c3/temp1_input\"\nmin = 30.0\nmax = 95.0\n\
-        face = { template = \"cpu-temp\", layout = { title_top = \"%10-\", unit_size = \"%50\", middle_number_top = \"2-\", arc_diameter = \"11+\" } }\n";
+        [[dial]]\nname = \"cpu\"\nuid = \"000102030405060708090a0b\"\n\
+        face = { template = \"cpu-temp\", layout = { title_top = \"%10-\", unit_size = \"%50\", middle_number_top = \"2-\", arc_diameter = \"11+\" } }\n\
+        [[dial.source]]\nsensor = \"k10temp-pci-00c3/temp1_input\"\nmin = 30.0\nmax = 95.0\n";
     let config = Config::parse(text).unwrap();
     let auto = |offsets: [Option<Offset>; 2]| NumberTop::Auto(offsets);
     assert_eq!(
@@ -1235,8 +1265,8 @@ fn layout_values_are_absolute_or_offsets_from_the_inherited_value() {
 }
 
 #[test]
-fn face_and_auto_range_round_trip_and_need_a_sensor() {
-    let text = "version = 1\ndefault_auto_range_aim = 20\n[[dial]]\nuid = \"000102030405060708090a0b\"\nsensor = \"k10temp-pci-00c3/temp1_input\"\nmin = 30.0\nmax = 95.0\nface = { template = \"cpu-temp\", danger_zone = true }\nauto_range = { window_ms = 1800000, settle_ms = 5000, min_zoom = 10.0, start_around = 10.0, aim = 80 }\n";
+fn face_and_auto_range_round_trip_and_need_their_parts() {
+    let text = "version = 1\ndefault_auto_range_aim = 20\n[[dial]]\nname = \"cpu\"\nuid = \"000102030405060708090a0b\"\nface = { template = \"cpu-temp\", danger_zone = true }\n[[dial.source]]\nsensor = \"k10temp-pci-00c3/temp1_input\"\nmin = 30.0\nmax = 95.0\nauto_range = { window_ms = 1800000, settle_ms = 5000, min_zoom = 10.0, start_around = 10.0, aim = 80 }\n";
     let config = Config::parse(text).unwrap();
     assert_eq!(
         config.dials[0]
@@ -1246,11 +1276,13 @@ fn face_and_auto_range_round_trip_and_need_a_sensor() {
         Some((Template::CpuTemp, true))
     );
     assert_eq!(
-        config.dials[0].auto_range.map(|auto| auto.window().get()),
+        config.dials[0].sources[0]
+            .auto_range
+            .map(|auto| auto.window().get()),
         Some(Duration::from_secs(1800))
     );
     assert_eq!(
-        config.dials[0]
+        config.dials[0].sources[0]
             .auto_range
             .and_then(|auto| auto.start_around()),
         Some(span(10.0))
@@ -1258,7 +1290,9 @@ fn face_and_auto_range_round_trip_and_need_a_sensor() {
     assert_eq!(
         (
             config.default_aim,
-            config.dials[0].auto_range.and_then(|auto| auto.aim())
+            config.dials[0].sources[0]
+                .auto_range
+                .and_then(|auto| auto.aim())
         ),
         (aim(20), aim(80))
     );
@@ -1294,42 +1328,56 @@ fn face_and_auto_range_round_trip_and_need_a_sensor() {
         Config::parse(&own_unit.to_toml().unwrap()).unwrap(),
         own_unit
     );
+    let dial = "version = 1\n[[dial]]\nname = \"cpu\"\nuid = \"000102030405060708090a0b\"\n";
+    let sensor = "[[dial.source]]\nsensor = \"k10temp-pci-00c3/temp1_input\"\nmin = 30.0\nmax = 95.0\n";
     for bad in [
-        "version = 1\n[[dial]]\nuid = \"000102030405060708090a0b\"\nface = { title = \"X\", unit = \"\" }\n",
-        "version = 1\n[[dial]]\nuid = \"000102030405060708090a0b\"\nauto_range = { window_ms = 60000, settle_ms = 5000, min_zoom = 1.0 }\n",
-        "version = 1\n[[dial]]\nuid = \"000102030405060708090a0b\"\nsensor = \"k10temp-pci-00c3/temp1_input\"\nmin = 30.0\nmax = 95.0\nauto_range = { window_ms = 60000, settle_ms = 61000, min_zoom = 1.0 }\n",
-        "version = 1\n[[dial]]\nuid = \"000102030405060708090a0b\"\nsensor = \"k10temp-pci-00c3/temp1_input\"\nmin = 30.0\nmax = 95.0\nauto_range = { window_ms = 60000, settle_ms = 5000, min_zoom = 1.0, start_around = -3.0 }\n",
-        "version = 1\n[[dial]]\nuid = \"000102030405060708090a0b\"\nsensor = \"k10temp-pci-00c3/temp1_input\"\nmin = 30.0\nmax = 95.0\nauto_range = { window_ms = 60000, settle_ms = 5000, min_span = 1.0 }\n",
-        "version = 1\n[[dial]]\nuid = \"000102030405060708090a0b\"\nsensor = \"k10temp-pci-00c3/temp1_input\"\nmin = 30.0\nmax = 95.0\nauto_range = { window_ms = 60000, settle_ms = 5000, min_zoom = 1.0, aim = 101 }\n",
-        "version = 1\n[[dial]]\nuid = \"000102030405060708090a0b\"\nsensor = \"k10temp-pci-00c3/temp1_input\"\nmin = 30.0\nmax = 95.0\nface = { template = \"cpu-heat\" }\n",
+        format!(
+            "{dial}[[dial.source]]\nauto_range = {{ window_ms = 60000, settle_ms = 5000, min_zoom = 1.0 }}\n"
+        ),
+        format!(
+            "{dial}auto_range = {{ window_ms = 60000, settle_ms = 5000, min_zoom = 1.0 }}\n{sensor}"
+        ),
+        format!(
+            "{dial}{sensor}auto_range = {{ window_ms = 60000, settle_ms = 61000, min_zoom = 1.0 }}\n"
+        ),
+        format!(
+            "{dial}{sensor}auto_range = {{ window_ms = 60000, settle_ms = 5000, min_zoom = 1.0, start_around = -3.0 }}\n"
+        ),
+        format!(
+            "{dial}{sensor}auto_range = {{ window_ms = 60000, settle_ms = 5000, min_span = 1.0 }}\n"
+        ),
+        format!(
+            "{dial}{sensor}auto_range = {{ window_ms = 60000, settle_ms = 5000, min_zoom = 1.0, aim = 101 }}\n"
+        ),
+        format!("{dial}face = {{ template = \"cpu-heat\" }}\n{sensor}"),
     ] {
-        assert!(Config::parse(bad).is_err(), "accepted {bad}");
+        assert!(Config::parse(&bad).is_err(), "accepted {bad}");
     }
 }
 
 #[test]
-fn cpu_load_turns_auto_range_on_unless_the_dial_says_none() {
+fn cpu_load_turns_auto_range_on_unless_the_source_says_none() {
     let dial = |body: &str| {
         Config::parse(&format!(
-            "version = 1\n[[dial]]\nuid = \"000102030405060708090a0b\"\npreset = \"cpu-load\"\n{body}"
+            "version = 1\n[[dial]]\nname = \"load\"\nuid = \"000102030405060708090a0b\"\n[[dial.source]]\npreset = \"cpu-load\"\n{body}"
         ))
         .unwrap()
     };
     let given = Preset::CpuLoad.auto_range();
     assert!(given.is_some());
     let plain = dial("");
-    assert_eq!(plain.dials[0].auto_range, given);
+    assert_eq!(plain.dials[0].sources[0].auto_range, given);
     assert!(
         !plain.to_toml().unwrap().contains("auto_range"),
         "the preset's own settings are not written"
     );
 
     let off = dial("auto_range = \"none\"\n");
-    assert_eq!(off.dials[0].auto_range, None);
+    assert_eq!(off.dials[0].sources[0].auto_range, None);
     assert_eq!(Config::parse(&off.to_toml().unwrap()).unwrap(), off);
 
     let aimed = dial("auto_range = { aim = 30, ceiling = 90.0 }\n");
-    let auto = aimed.dials[0].auto_range.unwrap();
+    let auto = aimed.dials[0].sources[0].auto_range.unwrap();
     assert_eq!(
         (auto.window(), auto.min_zoom(), auto.aim(), auto.ceiling()),
         (
@@ -1346,7 +1394,7 @@ fn cpu_load_turns_auto_range_on_unless_the_dial_says_none() {
 
     assert!(
         Config::parse(
-            "version = 1\n[[dial]]\nuid = \"000102030405060708090a0b\"\nsensor = \"k10temp-pci-00c3/temp1_input\"\nmin = 30.0\nmax = 95.0\nauto_range = { aim = 30 }\n"
+            "version = 1\n[[dial]]\nname = \"cpu\"\nuid = \"000102030405060708090a0b\"\n[[dial.source]]\nsensor = \"k10temp-pci-00c3/temp1_input\"\nmin = 30.0\nmax = 95.0\nauto_range = { aim = 30 }\n"
         )
         .is_err(),
         "without a preset auto-range, window, settle and zoom are needed"
@@ -1358,6 +1406,7 @@ fn critical_sections_follow_sensor_values_and_the_active_scale() {
     let config = Config::parse(
         r#"version = 1
 [[dial]]
+name = "cpu"
 uid = "000102030405060708090a0b"
 critical = ["0..23", "32..1112"]
 "#,
@@ -1418,6 +1467,7 @@ fn critical_ranges_include_endpoints_and_follow_custom_arc_geometry() {
     let config = Config::parse(
         r#"version = 1
 [[dial]]
+name = "cpu"
 uid = "000102030405060708090a0b"
 critical = ["-0.5..0", "-0.25..0.25", "0.5..0.5"]
 "#,

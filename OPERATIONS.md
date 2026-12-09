@@ -401,15 +401,22 @@ vu1ctl sensors --source hwmon list
 vu1ctl sensors init cpu-temp,gpu-temp,pump-speed,net-in,net-out  # vu1.toml order, then bus order
 vu1ctl sensors init cpu-temp,-,fan-speed=nct6687-isa-0a20/fan3_input,net-out=wlan0
 vu1ctl sensors presets            # each preset, its range and what it finds here
-vu1ctl sensors preset UID cpu-temp  # input, range, face and backlight in one go
+vu1ctl sensors preset UID cpu-temp  # input, range and face in one go
 vu1ctl sensors preset UID net-out --interface wlan0  # transmit rate of wlan0
 vu1ctl sensors preset UID net-in --interface 'enp*'  # enp* interfaces added up
-vu1ctl sensors preset a:cpu cpu-temp  # the dial alias `cpu` names in [aliases]
+vu1ctl sensors preset cpu cpu-load  # the dial whose entry is named cpu
+vu1ctl sensors preset 'aaaa*' cpu-temp --name cpu  # new entry for a UID pattern
 vu1ctl sensors preset UID fan-speed --sensor nct6687-isa-0a20/fan3_input
 vu1ctl sensors bind UID k10temp-pci-00c3/temp1_input --min 30 --max 90
 vu1ctl sensors bind UID k10temp-pci-00c3/temp1_input  # range: first reading ± 10 %
 vu1ctl sensors bind UID --file /run/load --min 0 --max 16  # file holding a number
 vu1ctl sensors bind UID --filter .cpu.temp --command curl -s http://host/stats
+vu1ctl sensors bind cpu --source 2 --file /run/load --min 0 --max 16  # the second source
+vu1ctl sensors source add cpu --file /run/load --min 0 --max 16 --sink bar
+vu1ctl sensors source add cpu --file /run/load --sink number --x 80 --y 110 --suffix %
+vu1ctl sensors source sink cpu 2 --sink arc-above --gap 0
+vu1ctl sensors source remove cpu 2
+vu1ctl sensors name dial_000102030405060708090a0b cpu  # rename an entry
 vu1ctl sensors backlight UID --rule 60=green --rule 85=orange --rule 100=red
 vu1ctl sensors face UID           # stock face picked from the sensor
 vu1ctl sensors face UID --title "NVME"  # blank face with own text
@@ -420,8 +427,10 @@ vu1ctl sensors layout --title-top 30 --arc-diameter 300  # every face
 vu1ctl sensors layout UID --unit-size 12x18              # this dial only
 vu1ctl sensors auto-range UID --window 30m --settle 5s
 vu1ctl sensors auto-range UID --start-around 10  # start at current ± 10
-vu1ctl sensors auto-range UID --aim 80           # after a zoom, needle near the end
-vu1ctl sensors poll-interval UID --every 2m  # read at most every 2 min
+vu1ctl sensors auto-range UID --aim 80           # after a zoom, reading near the end
+vu1ctl sensors settings UID --poll-interval 2m  # read at most every 2 min
+vu1ctl sensors settings cpu --source 2 --delta 5% --redraw-interval 10s
+vu1ctl sensors settings cpu --delta inherit     # inherit it again
 vu1ctl sensors preview UID --output face.png  # inspect it offline
 vu1ctl sensors show                # dry run: readings, percents and colours
 vu1ctl sensors run                 # through the daemon at localhost:5340
@@ -442,8 +451,8 @@ running; no further rounds are sent, and no transaction is cut short.
 
 The configuration lives in `vu1.toml` in the user config dir, else the machine
 one (see [Run](#run)), or `--config PATH`; `examples/vu1.toml` documents every
-key. `init`, `bind`, `unbind`, `preset`, `backlight`, `face`, `layout`,
-`auto-range`, `poll-interval` and `-p`/`--forget` rewrite the file without its
+key. `init`, `bind`, `unbind`, `source`, `settings`, `name`, `preset`,
+`backlight`, `face`, `layout`, `auto-range` and `-p`/`--forget` rewrite the file without its
 comments. Each rewrite first copies the file it replaces to `vu1.toml.bak` (mode
 0600, replacing an older backup); a rewrite that would change nothing writes
 neither file, and a new file gets no backup. A running `sensors run` watches the
@@ -455,30 +464,75 @@ version active.
 
 **Defaults.** `default_backlight = { red, green, blue }` colours every dial
 whose entry has no `backlight` key, preset dials included, and `default_value`
-(0–100) is the needle of every dial with neither an input nor a `value` of its
-own. `backlight = "none"` keeps a dial's backlight alone, and a dial's own
-`value` or input wins over `default_value`; `value` cannot be combined with a
-sensor, command or file, and `bind` removes it. `bind` creates entries that
-inherit, and `sensors backlight --inherit` makes existing ones do so. `show`
-reports the defaults, and an inheriting dial's backlight mode as `inherit`.
+(0–100) is the needle of every dial with neither a needle source nor a `value`
+of its own. `backlight = "none"` keeps a dial's backlight alone, and a dial's
+own `value` or needle source wins over `default_value`; `value` cannot be
+combined with a needle source, and commands that give a dial one remove it.
+`bind` creates entries that inherit, and `sensors backlight --inherit` makes
+existing ones do so. `show` reports the defaults, and an inheriting dial's
+backlight mode as `inherit`.
 
 Online dials without a `[[dial]]` entry go dark (needle 0 %, backlight off) by
 default. `unconfigured = "defaults"` gives them `default_value` and
 `default_backlight` instead, and `unconfigured = "leave"` never touches them.
 
-**Presets.** `preset = "NAME"` in a `[[dial]]` (or
-`vu1ctl sensors preset UID NAME`) gives the dial an input, a range, a face and
-an auto-range start margin; `cpu-temp`, `cpu-load`, `net-in` and `net-out` also
-turn auto-range on, and `cpu-load` sets its ceiling. Presets set no backlight,
-so their dials take `default_backlight` unless they set `backlight`. Every other
-key of the dial overrides one of them: `sensor`, `command`, `file` or
-`interface` the input, `min` and `max` each bound on its own, each `face` value
-on its own (`face = "none"` for no generated face), each `auto_range` value on
-its own (`auto_range = "none"` to turn the preset's off), and
+**Entries and sources.** Each `[[dial]]` entry has a `name` and a dial: its own
+`uid` (see below), or the one the `[uids]` table gives its name (`[uids]`
+`gas = "55006b…"`). Both may be given if they agree; no UID or pattern may
+stand for two names, in `[uids]` and entries together. A name in `[uids]`
+needs no entry: `bind NAME`, `source add NAME` and `preset NAME` create one, a
+dial without an entry is logged by that name, and rewrites leave out an
+entry's `uid` that `[uids]` gives. Each entry reads zero or more
+`[[dial.source]]` tables, in file order. Each
+source has its own input (`sensor`, `command`, `file`, or a preset's), range
+(`min` and `max`, or ±10 % of its first reading), auto-range and `sink`, which
+says where its reading shows: the needle (the default), a bar along the scale
+(`{ kind = "bar", thickness = 8 }`), an arc below or above it
+(`{ kind = "arc_below" }`, `{ kind = "arc_above" }`, with `thickness` 4 and
+`gap` 3 by default, and an optional `label` drawn along the arc in 5x7
+capitals from its 0 % end, on its side away from the scale) or a number
+(`{ kind = "number", x = …, y = … }`, with
+`size` 10x14, `decimals` 0 and no `suffix` by default). The needle follows the
+last needle source with a reading, on that source's range, which also labels the
+face and drives the backlight rules; bars, arcs and numbers are drawn over the
+face in file order. `sensors source add|remove|sink` edit a dial's sources,
+`bind --source N` and `preset --source N` set the Nth (one past the last adds
+one). Commands name a configured dial by its `name`, its UID or its UID
+pattern; `bind`, `source add` and `preset` create an entry for a UID or pattern
+that has none, named `--name`, else as `[uids]` names it, else (for a UID)
+`dial_UID`. `sensors name` renames an entry along with its name in `[uids]`.
+
+A dial's own input keys (`preset`, `sensor`, `command`, `file`, `filter`,
+`interface`, `sum_interfaces`, `min`, `max`, `auto_range`) make a source as
+well: source 1, which drives the needle with the dial's settings, before the
+`[[dial.source]]` tables (which then count from 2). A dial with one needle
+source thus needs no table, and rewrites write a first source that drives the
+needle with no settings of its own this way.
+
+**Settings.** `debug`, `poll_interval_ms`, `timeout_ms`,
+`redraw_interval_ms` and `delta` set on a dial apply to all its sources; set on
+a source, they override the dial's for that source. `redraw_interval_ms` (0 to
+24 h, default 5000) is the least time between two redraws a bar, arc or number
+causes: a changed reading waits, then shows once the interval has passed.
+`delta` is the least change of a reading its sink takes, smaller changes being
+ignored: a number in the reading's unit (`delta = 2`) or a percentage of the
+source's range (`delta = "5%"`). `sensors settings DIAL [--source N]` sets
+them, `inherit` unsets one.
+
+**Presets.** `preset = "NAME"` in a source (or
+`vu1ctl sensors preset DIAL NAME`) gives the source an input, a range and an
+auto-range start margin; `cpu-temp`, `cpu-load`, `net-in` and `net-out` also
+turn auto-range on, and `cpu-load` sets its ceiling. `sensors preset` also gives
+the dial the preset's face, keeping the source's sink and settings and the
+face's own layout values. Presets set no backlight, so their dials take
+`default_backlight` unless they set `backlight`. Every other key of the source
+overrides one of them: `sensor`, `command`, `file` or `interface` the input,
+`min` and `max` each bound on its own, each `auto_range` value on its own
+(`auto_range = "none"` to turn the preset's off), and
 `auto_range.start_around` and `auto_range.ceiling` the margin and ceiling.
 Rewrites keep `preset` and write only what differs from it, so the commands
-above act as overrides; `bind` without `--min`/`--max` keeps a preset dial's
-range. `value` cannot be combined with a preset.
+above act as overrides; `bind` without `--min`/`--max` keeps a preset source's
+range.
 
 **Init.** `sensors init PRESET,PRESET,…` sets up several dials at once: it lists
 the online dials through `-t`/`-a` (as `dial list` does) and gives the first
@@ -489,7 +543,8 @@ space-separated: a preset name; `PRESET=SENSOR` to read that sensor (needed by
 `fan-speed` and `temperature`, and by any preset that finds several);
 `net-in=IFACE` or `net-out=IFACE` for an interface or a pattern of them (see
 below); `-` to leave that dial as it is. Each dial gets what `sensors preset`
-gives it, and dials past the list keep their entries. Every item is checked on
+gives its first source, and dials past the list keep their entries. New entries
+are named after their preset (`cpu_temp`, then `cpu_temp_2`, …). Every item is checked on
 this machine first: a preset that finds no input or several, an unknown sensor,
 or more items than online dials saves nothing, and the error names each failing
 dial. The result lists each dial with its order and the input it now reads. A
@@ -506,34 +561,31 @@ lists the entries in file order. `vu1ctl dial list` reads
 dials with an entry in file order, each with its place there as `order`, and
 puts the others last, by bus index.
 
-**Patterns and aliases.** A `[[dial]]` entry's `uid` is a dial's UID, a pattern
-in which `*` stands for any run of hex digits (`"0042*"`), or `"a:NAME"` for a
-name given in an `[aliases]` table of `vu1.toml`:
+**Names and patterns.** A `[[dial]]` entry's `name` is a lowercase letter or
+`_`, then lowercase letters, digits and `_`, at most 32 characters, and unique
+in the file; logs and `sensors show` use it. Its `uid` is a dial's UID or a
+pattern in which `*` stands for any run of hex digits (`"0042*"`):
 
 ```toml
-[aliases]
-cpu = "000102030405060708090a0b"   # a UID
-spare = "0c0d*"                     # or a pattern
+[[dial]]
+name = "cpu"
+uid = "000102030405060708090a0b"   # a UID
 
 [[dial]]
-uid = "a:cpu"
-preset = "cpu-temp"
+name = "spare"
+uid = "0c0d*"                       # or a pattern
 ```
 
-Names start with a letter or `_` and go on with letters, digits and `_`; an
-alias names a UID or a pattern, not another alias. Commands take the same forms
-where they take a `UID` (`vu1ctl sensors preset a:cpu cpu-load`), and editing a
-dial by its UID changes the entry that names it through an alias. Each time
-`sensors run` sees the online dials, an entry naming a UID drives that dial, and
-an entry with a pattern drives the one online dial it matches that no entry
-names by UID. A pattern matching several of them, or a dial two patterns match,
-is an error: `run --once` fails, and `run` reports it and leaves those dials
-alone (not even as unconfigured) until the dials or the file change. Two entries
-naming the same UID or pattern, directly or through an alias, are a
-configuration error.
+`vu1ctl sensors name DIAL NEW_NAME` renames an entry. Each time `sensors run`
+sees the online dials, an entry naming a UID drives that dial, and an entry
+with a pattern drives the one online dial it matches that no entry names by
+UID. A pattern matching several of them, or a dial two patterns match, is an
+error: `run --once` fails, and `run` reports it and leaves those dials alone
+(not even as unconfigured) until the dials or the file change. Two entries with
+the same name, or naming the same UID or pattern, are a configuration error.
 
 `vu1ctl hub compare` finds UIDs that do not match: it rescans the bus like
-`hub scan` and lists the `uid` of every `[[dial]]` entry in the same `vu1.toml`
+`hub scan` and lists the `name` and `uid` of every `[[dial]]` entry in the same `vu1.toml`
 (file order), the dials found (bus index), the entries no dial on the bus
 matches, the dials on the bus no entry drives, and the patterns that match
 several. A missing `vu1.toml` is an error. Without a user `vu1.toml` it compares
@@ -599,11 +651,12 @@ to no less than 0–2 Mbit/s, so an idle link shows 0–2. `auto-range UID` chan
 single values (the others stay the preset's), `auto-range UID --off` turns it
 off.
 
-`-g`/`--global` in place of a `UID` applies a command to every dial in
-`vu1.toml`; `face`, `auto-range`, `poll-interval` and `preview` take those with
-a bound input (`preview`: with a face), and `preview` writes `FILE-UID.png` per
-dial. If any dial fails, nothing is saved and the error names it. `layout -g`
-sets the default every face inherits, as `layout` without a UID does.
+`-g`/`--global` in place of a dial applies a command to every dial in
+`vu1.toml`; `auto-range` takes those with the source it sets, `settings` those
+with a source, and `preview` those with a face or a bar, arc or number source,
+writing `FILE-NAME.png` per dial. If any dial fails, nothing is saved and the
+error names it. `layout -g` sets the default every face inherits, as `layout`
+without a dial does.
 
 Each tick reads every bound input once (the sensors in one sample), scales each
 reading to 0–100 % (min above max inverts the scale; out-of-range readings pin
@@ -614,45 +667,46 @@ retried with backoff up to 30 s, after which everything is resent. In direct
 mode the port is held for the whole run. Stopping leaves the dials at their last
 values.
 
-**Poll interval.** `poll-interval UID --every 2m` (`poll_interval_ms = 120000`
-in `vu1.toml`, 1 s to 24 h) reads that dial's input at most once per interval
-instead of every tick, for inputs that are slow or costly to read or change
-slowly; `--off` removes it. In between, the dial keeps its last reading, a
-failed read included, so it shows ERROR until the next read. Other dials reading
-the same input still read it every tick. A network or CPU rate that only such
-dials read is measured over the 250 ms first-read wait, not averaged over the
-interval. Changing the dial's input or interval reads it at the next tick.
+**Poll interval.** `settings DIAL --poll-interval 2m` (`poll_interval_ms =
+120000` in `vu1.toml`, 1 s to 24 h) reads the dial's inputs at most once per
+interval instead of every tick, for inputs that are slow or costly to read or
+change slowly; `--poll-interval inherit` removes it. In between, a source keeps
+its last reading, a failed read included. Other sources reading the same input
+still read it every tick. A network or CPU rate that only such sources read is
+measured over the 250 ms first-read wait, not averaged over the interval.
+Changing a source's input or interval reads it at the next tick.
 
 **Commands and files.** Instead of a sensor, `bind` takes
 `--command PROGRAM [ARG]...` (it takes every argument after it, so give it last;
 `command = [...]` in `vu1.toml`) or `--file PATH` (`file = "..."`). Each tick
 the command runs without a shell, killed after `sensors_timeout_ms` (at most one
-tick) or the dial's own `timeout_ms` (100 ms to 60 s, not shortened to the tick;
-also for `gpu-temp` when it finds `nvidia-smi`), or the file is read whole;
+tick) or the `timeout_ms` of the source or its dial (100 ms to 60 s, not
+shortened to the tick; also for `gpu-temp` when it finds `nvidia-smi`), or the file is read whole;
 either is capped at 1 MiB. A command slower than the tick delays every dial, and
 the ticks it overran are skipped, so pair a long `timeout_ms` with
-`poll_interval_ms`. Dials sharing one command run it with the longest of their
+`poll_interval_ms`. Sources sharing one command run it with the longest of their
 timeouts. Its output, surrounding whitespace aside, must be a number Rust parses
 as `f64` (`42`, `-1.5`, `1e3`). With `--filter` (`filter = "..."`) the output is
 JSON instead and the jq filter (run by [jaq](https://github.com/01mf02/jaq))
 reduces it to a number: its first output counts, and `.` takes a bare JSON
 number. Filters need the `source_json` Cargo feature, on by default; a build
 without it rejects them. Commands and files have no label or quantity, so a face
-bound to one shows only the `--title` and `--unit` given. Several dials sharing
-one command or file read it once per tick.
+whose needle reads one shows only the `--title` and `--unit` given. Several
+sources sharing one command or file read it once per tick.
 
-**ERROR.** A dial whose input has no usable reading (a sensor missing or
-unreadable, a command failing, timing out or printing no number, a file missing,
-a filter giving no number, or a first reading that gives no ±10 % range) shows
-ERROR in 20×28 white letters (the 10×14 lettering doubled) on a black box and
-its needle stays where the last usable reading put it; its backlight keeps its
-last colour unless it is fixed or inherits a default. A generated face drops its
-numbers for the box and comes back labelled once readings resume. A dial without
-a generated face gets a blank display with the box, which stays after the input
-recovers: vu1ctl has no image of the dial's own to put back. `run --once` fails
-when any dial stalls, after delivering ERROR.
+**ERROR.** A source without a usable reading (a sensor missing or unreadable, a
+command failing, timing out or printing no number, a file missing, a filter
+giving no number, or a first reading that gives no ±10 % range) keeps showing
+its last usable reading, and `run` reports it as `dial NAME source N`. A dial
+none of whose sources has a usable reading shows ERROR in 20×28 white letters
+(the 10×14 lettering doubled) on a black box and its needle stays where it
+was; its backlight keeps its last colour unless it is fixed or inherits a
+default. A generated face drops its numbers for the box and comes back labelled
+once readings resume. A dial without a generated face gets a blank display with
+the box, which stays after the input recovers: vu1ctl has no image of the dial's
+own to put back. `run --once` fails when any dial stalls, after delivering ERROR.
 
-A dial bound without `min`/`max` (in `vu1.toml` or `bind`) takes its range from
+A source without `min`/`max` (in `vu1.toml` or `bind`) takes its range from
 its input: `sensors run` sets it to the first reading ± 10 % of that reading,
 widened to whole numbers whose span is a multiple of 4 so the numbers on the 25
 %, 50 % and 75 % ticks are whole (60 °C gives 54–66 labelled 57, 60, 63; 42.6 °C

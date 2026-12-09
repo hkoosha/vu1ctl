@@ -55,6 +55,13 @@ impl Input {
             Self::Sensor(_) | Self::Network(_) | Self::Cpu(_) => false,
         }
     }
+    /// The jq filter of a command or file input.
+    pub fn filter(&self) -> Option<&str> {
+        match self {
+            Self::External(external) => external.filter(),
+            _ => None,
+        }
+    }
 }
 impl fmt::Display for Input {
     fn fmt(
@@ -71,6 +78,15 @@ impl fmt::Display for Input {
             }
         }
     }
+}
+
+/// What a debugged read saw, logged with its reading.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Trace {
+    /// The command's output or the file's content: what a jq filter receives.
+    pub output: Option<String>,
+    /// The jq filter's first output, the only one used.
+    pub jq: Option<String>,
 }
 
 /// A command or file whose output holds the reading.
@@ -120,11 +136,11 @@ impl External {
         self.format.filter()
     }
     /// Runs the command (killed past `timeout`) or reads the file, and parses the reading.
-    /// With `debug`, logs the raw output, filter and first jq result.
+    /// With a `trace`, records the output and the jq filter's first output.
     pub fn read(
         &self,
         timeout: Duration,
-        debug: bool,
+        trace: Option<&mut Trace>,
     ) -> Result<SensorValue, String> {
         let bytes = match &self.origin {
             Origin::Command(argv) => {
@@ -146,11 +162,12 @@ impl External {
             Origin::File(path) => read_capped(path)
                 .map_err(|error| format!("{}: {error}", path.display()))?,
         };
-        if debug {
-            tracing::info!(target: super::DEBUG_LOG, input = %self, output = ?String::from_utf8_lossy(&bytes), filter = ?self.filter(), "external input output");
-        }
+        let jq = trace.map(|trace| {
+            trace.output = Some(String::from_utf8_lossy(&bytes).into_owned());
+            &mut trace.jq
+        });
         self.format
-            .read(&bytes, debug)
+            .read(&bytes, jq)
             .map_err(|error| format!("{self}: {error}"))
     }
 }
@@ -213,7 +230,7 @@ impl Format {
     fn read(
         &self,
         bytes: &[u8],
-        _debug: bool,
+        _jq: Option<&mut Option<String>>,
     ) -> Result<SensorValue, String> {
         let number = match self {
             Self::Number => {
@@ -224,7 +241,7 @@ impl Format {
                 })?
             }
             #[cfg(feature = "source_json")]
-            Self::Json(filter) => filter.number(bytes, _debug)?,
+            Self::Json(filter) => filter.number(bytes, _jq)?,
         };
         SensorValue::try_make(number)
             .map_err(|_| format!("{number} is not a finite number"))
@@ -328,11 +345,12 @@ mod json {
         pub fn text(&self) -> &str {
             &self.text
         }
-        /// The filter's first output on `bytes` parsed as one JSON value.
+        /// The filter's first output on `bytes` parsed as one JSON value; `jq`
+        /// receives that output as text.
         pub fn number(
             &self,
             bytes: &[u8],
-            debug: bool,
+            jq: Option<&mut Option<String>>,
         ) -> Result<f64, String> {
             let input = read::parse_single(bytes)
                 .map_err(|error| format!("output is not JSON: {error}"))?;
@@ -340,18 +358,8 @@ mod json {
             let first =
                 self.compiled.id.run((ctx, input)).map(unwrap_valr).next();
             let text = &self.text;
-            if debug {
-                match &first {
-                    Some(Ok(value)) => {
-                        tracing::info!(target: super::super::DEBUG_LOG, filter = text, output = %value, "jq first output (only this output is used)");
-                    }
-                    Some(Err(error)) => {
-                        tracing::info!(target: super::super::DEBUG_LOG, filter = text, error = %error, "jq evaluation failed");
-                    }
-                    None => {
-                        tracing::info!(target: super::super::DEBUG_LOG, filter = text, "jq produced no output");
-                    }
-                }
+            if let (Some(jq), Some(Ok(value))) = (jq, &first) {
+                *jq = Some(value.to_string());
             }
             match first {
                 None => Err(format!("jq filter `{text}` gave nothing")),

@@ -2,8 +2,9 @@
 # ($XDG_CONFIG_HOME/vu1 on Linux and macOS, %APPDATA%\vu1 on Windows) when it
 # exists there, else in the machine one (/etc/vu1, /Library/Application
 # Support/vu1, %ProgramData%\vu1), where `vu1ctl install` puts it.
-# `vu1ctl sensors bind|unbind|preset|backlight|face|layout|auto-range` and `vu1ctl -p`/`--forget`
-# rewrite this file without comments, keeping the version they replace as vu1.toml.bak.
+# `vu1ctl sensors bind|unbind|source|settings|name|preset|backlight|face|layout|auto-range`
+# and `vu1ctl -p`/`--forget` rewrite this file without comments, keeping the
+# version they replace as vu1.toml.bak.
 version = 1
 
 # Tick period in milliseconds, 200..=60000.
@@ -28,7 +29,7 @@ sensors_timeout_ms = 2000     # kill `sensors` and input commands after this lon
 # lhm_url = "http://127.0.0.1:8085/data.json"  # Windows only; keep on loopback
 
 # Optional: what dials use unless they set their own. default_value (0..=100) is
-# the needle of every dial with neither a sensor, command or file nor a `value`;
+# the needle of every dial with neither a needle source nor a `value`;
 # default_backlight colours every dial without a `backlight` key, preset dials
 # included.
 # `vu1ctl -p dial set -g 0` and `vu1ctl -p backlight orange` write them;
@@ -44,8 +45,8 @@ unconfigured = "off"
 # provisions, so only the dials the hub lists are used. `-n`/`--no-provision`
 # and `--with-provision` override it; through a daemon it has no effect.
 provision = true
-# Optional: where auto-range dials without their own `aim` put the needle after
-# a zoom, as a needle percentage: 50 (the default) centres the current reading,
+# Optional: where auto-range sources without their own `aim` put the reading
+# after a zoom, as a percentage of the range: 50 (the default) centres it,
 # 20 keeps it near the beginning, 80 near the end.
 default_auto_range_aim = 50
 
@@ -60,7 +61,7 @@ default_auto_range_aim = 50
 # offset from the inherited one, written as a string: "N+"/"N-" add or
 # subtract, "%N"/"%N-" scale up or down by N % (sizes step, or take the size
 # nearest the scaled height). `vu1ctl sensors layout` edits this table,
-# `vu1ctl sensors layout UID` a dial's own values.
+# `vu1ctl sensors layout DIAL` a dial's own values.
 [face_layout]
 title_top = "auto"
 title_size = "auto"
@@ -118,133 +119,197 @@ minor_tick_length = 8
 # tls_cert = "/etc/vu1/server.crt"
 # tls_key = "/etc/vu1/server.key"
 
-# Optional: names for dials, given as uid = "a:NAME" in a [[dial]] and in place
-# of a UID on the command line (`vu1ctl sensors preset a:cpu cpu-temp`). A name
-# starts with a letter or _ and goes on with letters, digits and _; it names a
-# UID or a pattern like those of `uid` below, not another alias.
-[aliases]
-cpu = "303132333435363738393a3b"
+# Dial names and the dial each stands for: its UID (24 hex characters from
+# `vu1ctl dial list`) or a pattern in which * stands for any run of hex digits
+# ("3031*"). A pattern drives the one online dial it matches that no entry
+# names by UID; matching several is an error, and those dials are left alone.
+# A name here needs no [[dial]] entry: `vu1ctl sensors bind NAME …` creates
+# one, and a dial without an entry is still logged by its name.
+[uids]
+cpu = "000102030405060708090a0b"
+loop = "3c3d3e3f4041424344454647"
 
-# One [[dial]] per dial: its UID (24 hex characters from `vu1ctl dial list`),
-# a pattern in which * stands for any run of hex digits ("3031*"), or "a:NAME".
-# A pattern drives the one online dial it matches that no entry names by UID;
-# matching several is an error, and those dials are left alone.
+# One [[dial]] per dial. `name` (required, unique) names the dial in logs and
+# on the command line (`vu1ctl sensors preset cpu cpu-temp`): a lowercase
+# letter or _, then lowercase letters, digits and _, at most 32 characters.
+# The dial is the one [uids] gives the name, or the entry's own `uid`. Both
+# may be given if they agree; no UID or pattern may stand for two names.
+#
+# Each [[dial.source]] below a [[dial]] reads one input: a `sensor`, a
+# `command`, a `file` or a `preset`'s. Its `sink` says where the reading shows:
+# the needle (the default), or drawn on the display as a bar along the scale,
+# an arc below or above it, or a number. The needle follows the last needle
+# source with a reading; marks are drawn in file order, later ones on top. A
+# dial shows ERROR only when none of its sources has a usable reading; each
+# source keeps showing its last usable reading.
+#
+# A dial's own input keys (preset, sensor, command, file, filter, interface,
+# sum_interfaces, min, max, auto_range) make a source too: the first one, which
+# drives the needle with the dial's settings. A dial with one source needs no
+# [[dial.source]] table; rewrites write such a first source this way.
 [[dial]]
-uid = "000102030405060708090a0b"
-# Optional: log this dial's reading, active min/max and final needle percentage,
-# plus admitted/unchanged updates. Commands and files also log raw output,
-# jq filter and its first result (only the first jq output is used).
-# Logs go to stderr (or --log-file), even with RUST_LOG=off. Off by default;
-# enable only while diagnosing: raw output can contain sensitive data.
-# debug = true
-# Identifier from `vu1ctl sensors list`; min reads as 0 %, max as 100 %.
-# Leave out min and max to use the first reading ± 10 %, rounded outward to
-# whole numbers (set when `vu1ctl sensors run` starts). Without a usable
-# reading the dial shows ERROR and its needle stays at the last usable reading.
-sensor = "k10temp-pci-00c3/temp1_input"
-min = 30.0
-max = 90.0
-# Optional: closed ranges in the sensor's unit, not needle percentages. Where
-# the active scale crosses them, the arc has white ticks on a black band.
+name = "cpu"
+# Optional: closed ranges in the needle source's unit, not percentages. Where
+# the needle's scale crosses them, the arc has white ticks on a black band.
 # Auto-range moves these sections with the scale; out-of-scale parts are ignored.
 # Empty or absent means no critical sections; negative and decimal bounds work too.
 # critical = ["0..23", "32..1112"]
 # Leave `backlight` out to use default_backlight. "none" leaves the backlight
 # alone even then, "fixed" uses `fixed`, "rules" picks the first rule whose
 # up_to (percent) is at least the needle percentage and falls back to `fixed`
-# when none matches. Channels are red, green and blue, 0..=255.
+# when none matches; rules need a needle source. Channels are red, green and
+# blue, 0..=255.
 backlight = "rules"
 fixed = { red = 255, green = 0, blue = 0 }
 rules = [
   { up_to = 60, red = 0, green = 255, blue = 0 },
   { up_to = 85, red = 255, green = 128, blue = 0 },
 ]
-# Optional: draw the background from a stock face whose 25 %, 50 % and 75 % numbers
-# follow the active range. template is cpu-temp, cpu-load, gpu-temp, gpu-load,
-# fan-speed or blank (the default); title and unit, drawn in capitals, replace
-# a stock face's own. danger_zone = true keeps the stock wedge at the top of the
-# scale, which is left out by default.
+# Optional: draw the background from a stock face whose 25 %, 50 % and 75 %
+# numbers follow the needle's range. template is cpu-temp, cpu-load, gpu-temp,
+# gpu-load, fan-speed or blank (the default); title and unit, drawn in
+# capitals, replace a stock face's own. danger_zone = true keeps the stock
+# wedge at the top of the scale, which is left out by default.
 # layout (optional) overrides single [face_layout] values for this dial only;
 # here a unit one size larger and the numbers 3 rows above their automatic place.
 face = { template = "cpu-temp", danger_zone = false, layout = { unit_size = "1+", middle_number_top = "3-", quarter_numbers_top = "3-" } }
+
+[[dial.source]]
+# Identifier from `vu1ctl sensors list`; min reads as 0 %, max as 100 %.
+# Leave out min and max to use the first reading ± 10 %, rounded outward to
+# whole numbers (set when `vu1ctl sensors run` starts).
+sensor = "k10temp-pci-00c3/temp1_input"
+min = 30.0
+max = 90.0
 # Optional: follow recent readings. Every window_ms the range refits to what was
 # seen, at least min_zoom wide (how far it zooms in at most, in the reading's
-# unit; never under 0.04), with the current reading at `aim` percent of the dial
-# (default: default_auto_range_aim, else 50), rounded outward so the numbers on
-# the scale are whole (hundredths for ranges under 4). A range never crosses
-# zero when the readings do not, nor passes `ceiling` (optional; e.g. 100 for a
-# percentage) while they stay at or below it; against either the aim gives way,
-# so readings near 0 rest at the beginning. A reading outside the range for
-# settle_ms refits immediately and restarts the window. The range starts as the
-# bound min..max; with start_around (or, for a preset dial, the preset's
+# unit; never under 0.04), with the current reading at `aim` percent of the
+# range (default: default_auto_range_aim, else 50), rounded outward so the
+# numbers on the scale are whole (hundredths for ranges under 4). A range never
+# crosses zero when the readings do not, nor passes `ceiling` (optional; e.g.
+# 100 for a percentage) while they stay at or below it; against either the aim
+# gives way, so readings near 0 rest at the beginning. A reading outside the
+# range for settle_ms refits immediately and restarts the window. The range
+# starts as min..max; with start_around (or, for a preset source, the preset's
 # margin) it starts 2 × start_around wide around the first reading.
 auto_range = { window_ms = 1800000, settle_ms = 5000, min_zoom = 10.0, start_around = 10.0, aim = 50 }
-# Optional: read the input at most once every poll_interval_ms milliseconds
-# (1000..=86400000) instead of every tick; in between the dial keeps its last
-# reading.
-# poll_interval_ms = 120000
 
-# A preset sets the input, range, face and auto-range start margin, but no
-# backlight; `vu1ctl sensors presets` lists them and what each finds on this
-# machine. cpu-temp finds k10temp, zenpower, coretemp, cpu_thermal or
-# soc_thermal by itself, cpu-load reads the OS's CPU time counters (0-100 % of
-# all logical CPUs). cpu-temp, cpu-load, net-in and net-out zoom in with
-# auto-range (window 1 min, settle 3 s; min_zoom 30 for cpu-temp, 20 and
-# ceiling 100 for cpu-load, 2 for the network rates; `auto_range = "none"` turns
-# it off, an `auto_range` table overrides single values); fan-speed and
-# temperature need `sensor`.
+# A preset sets a source's input, range and auto-range start margin; `vu1ctl
+# sensors preset` also gives the dial the preset's face. `vu1ctl sensors
+# presets` lists them and what each finds on this machine. cpu-temp finds
+# k10temp, zenpower, coretemp, cpu_thermal or soc_thermal by itself, cpu-load
+# reads the OS's CPU time counters (0-100 % of all logical CPUs). cpu-temp,
+# cpu-load, net-in and net-out zoom in with auto-range (window 1 min, settle
+# 3 s; min_zoom 30 for cpu-temp, 20 and ceiling 100 for cpu-load, 2 for the
+# network rates; `auto_range = "none"` turns it off, an `auto_range` table
+# overrides single values); fan-speed and temperature need `sensor`.
 [[dial]]
-uid = "a:cpu"
-preset = "cpu-temp"
+name = "cpu_load"
+uid = "3031*"
+preset = "cpu-load"
+face = { template = "cpu-load" }
 
-# Any other key overrides the preset's value: here the sensor, the top of the
-# range, the backlight and the title.
+# Any other key of a preset source overrides the preset's value: here the
+# sensor and the top of the range.
 [[dial]]
-uid = "3c3d3e3f4041424344454647"
+name = "loop"
 preset = "coolant-temp"
 sensor = "quadro-hid-3-7/temp1_input"
 max = 52.0
 backlight = "fixed"
 fixed = { red = 0, green = 128, blue = 255 }
-face = { title = "LOOP" }
+face = { title = "LOOP", unit = "°C" }
 
 # net-in/net-out: receive/transmit rate in Mbit/s, of the default route's
 # interface unless `interface` is set. In `interface`, * stands for any run of
 # characters: "enp*" adds up every interface it matches, unless
-# sum_interfaces = false makes more than one an error. `face = "none"` drops
-# the preset's face.
+# sum_interfaces = false makes more than one an error.
 [[dial]]
+name = "uplink"
 uid = "48494a4b4c4d4e4f50515253"
 preset = "net-out"
 interface = "wlan0"
 max = 400.0
 
-# Instead of a sensor, a command (program and arguments, run without a shell)
-# or a file, read whole every tick. Its output must be a number, or with
-# `filter` JSON that the jq filter reduces to one (`.` for a bare JSON number;
-# needs the source_json build feature, on by default). Commands and files have
-# no label or unit, so give a face its own title and unit.
+# Several sources on one dial: the needle and every kind of mark. Instead of a
+# sensor, a command (program and arguments, run without a shell) or a file,
+# read whole every tick. Its output must be a number, or with `filter` JSON
+# that the jq filter reduces to one (`.` for a bare JSON number; needs the
+# source_json build feature, on by default). Commands and files have no label
+# or unit, so give a face its own title and unit. The dial's own command is
+# source 1 and drives the needle; the tables below are sources 2 to 5.
 [[dial]]
+name = "credits"
 uid = "18191a1b1c1d1e1f20212223"
-command = ["curl", "-s", "http://localhost:9100/stats"]
-filter = ".gpu.temperature"
-min = 30.0
-max = 90.0
-face = { title = "GPU TEMP", unit = "°C" }
-# Optional: kill this dial's command after timeout_ms (100..=60000) instead of
-# sensors_timeout_ms; not shortened to interval_ms, so a slow command delays
-# the tick for every dial; poll_interval_ms keeps that rare.
-# timeout_ms = 5000
-# poll_interval_ms = 30000
+command = ["curl", "-s", "http://localhost:9100/usage"]
+filter = ".five_hour.usage"
+min = 0
+max = 100
+face = { title = "CREDITS", unit = "%" }
+# Optional settings every source of the dial inherits unless it sets its own:
+# debug: log each input's raw output, jq filter and first result, its reading,
+#   and what the dial shows, each line only when what it shows changes. Logs go
+#   to stderr (or --log-file), even with RUST_LOG=off. Off by default; enable
+#   only while diagnosing: raw output can contain sensitive data.
+# poll_interval_ms: read the input at most once per interval (1000..=86400000)
+#   instead of every tick; in between the source keeps its last reading.
+# timeout_ms: kill an input command after this long (100..=60000) instead of
+#   sensors_timeout_ms; not shortened to interval_ms, so a slow command delays
+#   the tick for every dial; poll_interval_ms keeps that rare.
+# redraw_interval_ms: least time between two redraws a bar, arc or number
+#   causes (0..=86400000, 0 for no limit; default 5000); a changed reading
+#   waits and is drawn once the interval has passed.
+# delta: least change of a reading its sink takes, smaller ones are ignored: a
+#   number in the reading's unit, or "N%" of the source's min..max span
+#   (default: any change).
+# debug = true
+poll_interval_ms = 60000
+timeout_ms = 5000
+redraw_interval_ms = 10000
+delta = "1%"
 
-[[dial]]
-uid = "2425262728292a2b2c2d2e2f"
-file = "/run/user/1000/load"
+# The same reading as a number: x and y place its top-left pixel (x 0..199,
+# y 0..143); size is "5x7", "6x9", "10x14" (the default) or "12x18"; decimals
+# 0..=6 (default 0); suffix follows the number (default none).
+[[dial.source]]
+command = ["curl", "-s", "http://localhost:9100/usage"]
+filter = ".five_hour.usage"
+min = 0
+max = 100
+delta = 0.5
+sink = { kind = "number", x = 80, y = 110, size = "6x9", decimals = 1, suffix = "%" }
 
-# A dial without an input can keep a constant colour and needle percentage
-# (`vu1ctl -p backlight UID blue` and `vu1ctl -p dial set UID 25` write them).
-# `value` cannot be combined with a sensor, command or file.
+# Black along the scale from 0 % to the reading; thickness 1..=40 (default 8).
+[[dial.source]]
+command = ["curl", "-s", "http://localhost:9100/usage"]
+filter = ".seven_day.usage"
+min = 0
+max = 100
+sink = { kind = "bar", thickness = 6 }
+
+# Progress arcs inside (arc_below) or outside (arc_above) the scale, gap pixels
+# from it: thickness 1..=40 (default 4), gap 0..=40 (default 3). label
+# (optional) follows the arc in 5x7 capitals from its 0 % end, below an arc_below and
+# above an arc_above.
+[[dial.source]]
+file = "/run/user/1000/budget"
+min = 0
+max = 50
+redraw_interval_ms = 0
+sink = { kind = "arc_below", label = "budget" }
+
+[[dial.source]]
+file = "/run/user/1000/quota.json"
+filter = ".used"
+min = 0
+max = 1000
+sink = { kind = "arc_above", thickness = 3, gap = 2 }
+
+# A dial without a needle source can keep a constant colour and needle
+# percentage (`vu1ctl -p backlight UID blue` and `vu1ctl -p dial set UID 25`
+# write them).
 [[dial]]
+name = "status"
 uid = "0c0d0e0f1011121314151617"
 backlight = "fixed"
 fixed = { red = 0, green = 0, blue = 255 }

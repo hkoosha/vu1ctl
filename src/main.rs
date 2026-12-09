@@ -860,8 +860,9 @@ fn command_config(cli: &Cli) -> Result<PathBuf, RpcError> {
     sensors_path(given.or_else(|| cli.sensors_config.clone()))
 }
 /// Puts `dial list`'s dials in the order of their `[[dial]]` entries in
-/// `config`, each with its `order` there counting from 1; dials without an
-/// entry follow by bus index, with a null order.
+/// `config`, each with its `order` there counting from 1 and the entry's name
+/// as `entry`; dials without an entry follow by bus index, with a null order
+/// and entry.
 fn arrange(
     result: &mut Value,
     config: &vu1ctl::sensors::config::Config,
@@ -877,9 +878,13 @@ fn arrange(
     };
     let resolution = config.resolve(&dials.iter().filter_map(uid).collect());
     for dial in dials.iter_mut() {
-        let order = uid(dial).and_then(|uid| resolution.order(uid));
+        let entry = uid(dial).and_then(|uid| resolution.entry(uid));
         if let Some(object) = dial.as_object_mut() {
-            object.insert("order".into(), json!(order));
+            object.insert("order".into(), json!(entry.map(|index| index + 1)));
+            object.insert(
+                "entry".into(),
+                json!(entry.map(|index| config.dials[index].name.as_str())),
+            );
         }
     }
     dials.sort_by_key(|dial| {
@@ -916,12 +921,12 @@ fn compare(
     found.sort_by_key(|&(_, index)| index);
     let online = found.iter().map(|&(uid, _)| uid).collect();
     let resolution = config.resolve(&online);
-    let configured: Vec<String> = config
+    let configured: Vec<Value> = config
         .dials
         .iter()
-        .map(|dial| dial.uid.to_string())
+        .map(|dial| json!({"name": dial.name.as_str(), "uid": dial.uid.to_string()}))
         .collect();
-    let missing: Vec<&String> = resolution
+    let missing: Vec<&Value> = resolution
         .unmatched
         .iter()
         .map(|&index| &configured[index])
@@ -1301,7 +1306,7 @@ fn each_dial(
                     match invocation.output {
                         Some(output) => save_image(
                             result,
-                            &sensors::per_dial_path(&output, &uid.into()),
+                            &sensors::per_dial_path(&output, &uid.to_string()),
                         ),
                         None => Ok(result),
                     }

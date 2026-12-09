@@ -1,12 +1,15 @@
 //! `vu1ctl sensors …` commands.
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{
     Path,
     PathBuf,
 };
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
+use std::{
+    fmt,
+    fs,
+};
 
 use clap::{
     Args,
@@ -14,19 +17,30 @@ use clap::{
     ValueEnum,
 };
 use serde_json::{
+    Map,
     Value,
     json,
 };
 
 use super::binding::{
+    ARC_GAP,
+    ARC_THICKNESS,
+    BAR_THICKNESS,
     Backlight,
     CommandTimeout,
+    Delta,
     DialBinding,
+    NUMBER_DECIMALS,
+    NUMBER_SIZE,
     PollInterval,
+    RedrawInterval,
     Rule,
     Scale,
     ScaleSetting,
     SensorValue,
+    Settings,
+    Sink,
+    SourceBinding,
 };
 use super::config::{
     self,
@@ -34,20 +48,30 @@ use super::config::{
     SourceKind,
 };
 use super::face::{
+    Column,
+    Decimals,
     Face,
     FaceText,
+    Gap,
     Layout,
     LayoutPatch,
     NumberTop,
+    Picture,
+    Row,
+    Side,
     Template,
     TextSize,
+    Thickness,
 };
 use super::input::{
     External,
     Input,
-    Origin,
 };
-use super::matching::DialMatch;
+use super::matching::{
+    DialMatch,
+    DialRef,
+    EntryName,
+};
 use super::network::{
     Interface,
     Network,
@@ -75,11 +99,13 @@ use super::{
 };
 use crate::args::{
     ColorNames,
-    dial_match,
+    dial_ref,
     parse_color,
     percent,
 };
+use crate::completion::UidCompletion;
 use crate::serial::backlight::Rgb;
+use crate::serial::device::DialUid;
 use crate::serial::needle::Percent;
 use crate::server::rpc::RpcError;
 use crate::server::target::Target;
@@ -139,45 +165,66 @@ pub enum SensorsCommand {
         #[arg(long)]
         all: bool,
     },
-    /// Bind a dial's needle to a sensor, a command's output or a file's content,
-    /// scaled from --min to --max, or without them to ±10 % of the first reading
+    /// Set what one of a dial's sources reads: a sensor, a command's output or a file's content, scaled from --min to --max, or without them to ±10 % of the first reading
     ///
-    /// A command runs without a shell and a file is read whole, once per tick; their output must be a number Rust can parse, or with --filter JSON that the jq filter reduces to one. Without a usable reading the dial shows ERROR and its needle stays at the last usable reading. Rewrites the config file without its comments.
+    /// Sets source --source of the dial; one past its last source adds a source that drives the needle. The source keeps where its reading shows, its settings and its auto-range; a source with a preset keeps the preset, and its range unless --min and --max are given. A dial without an entry gets one with this source as its needle, named --name, else as [uids] names it, else dial_UID. A command runs without a shell and a file is read whole, once per tick; their output must be a number Rust can parse, or with --filter JSON that the jq filter reduces to one. Rewrites the config file without its comments.
     Bind {
-        /// Dial UID from `vu1ctl dial list`, a UID pattern with `*`, or a:ALIAS; left out with --global
-        #[arg(add = crate::completion::UidCompletion::Dial)]
-        uid: Option<String>,
+        /// Dial name, UID from `vu1ctl dial list`, or UID pattern with `*`; left out with --global
+        #[arg(value_name = "DIAL", add = UidCompletion::Dial)]
+        dial: Option<String>,
         /// Sensor identifier as printed by `vu1ctl sensors list`, e.g. k10temp-pci-00c3/temp1_input; left out with --file or --command
         sensor: Option<String>,
-        /// Bind every dial in the configuration
+        /// Set that source of every dial in the configuration
         #[arg(short = 'g', long)]
         global: bool,
-        /// File whose content is the reading
-        #[arg(long, conflicts_with = "command")]
-        file: Option<PathBuf>,
-        /// jq filter reducing the command's or file's JSON output to the reading, e.g. .cpu.temp, or . for a bare JSON number
-        #[arg(long)]
-        filter: Option<String>,
-        /// Reading shown as 0 %, a finite number; give with --max, or neither
-        #[arg(long, allow_negative_numbers = true, requires = "max", value_parser = parse_reading)]
-        min: Option<SensorValue>,
-        /// Reading shown as 100 %, a finite number; give with --min, or neither
-        #[arg(long, allow_negative_numbers = true, requires = "min", value_parser = parse_reading)]
-        max: Option<SensorValue>,
-        /// Program and its arguments whose output is the reading; takes every argument after it, so give it last
-        #[arg(long, num_args = 1.., allow_hyphen_values = true, value_name = "PROGRAM [ARG]")]
-        command: Vec<String>,
+        /// Source to set, counting from 1 in file order; one past the last adds a source
+        #[arg(long, value_name = "N", default_value_t = 1, value_parser = parse_source)]
+        source: usize,
+        /// Name of the entry a dial without one gets [default: the name [uids] gives the UID, else dial_UID]
+        #[arg(long, conflicts_with = "global", value_parser = parse_name)]
+        name: Option<EntryName>,
+        #[command(flatten)]
+        input: InputArgs,
     },
-    /// Remove a dial's entry
+    /// Remove a dial's entry, or one of its sources
     ///
     /// Rewrites the config file without its comments.
     Unbind {
         #[command(flatten)]
         dials: Dials,
+        /// Remove only this source, counting from 1 in file order; the sources after it move up
+        #[arg(long, value_name = "N", value_parser = parse_source)]
+        source: Option<usize>,
     },
-    /// Set how a dial's backlight follows its reading, or that it inherits the default
+    /// Add, remove or redirect a dial's sources
+    #[command(subcommand)]
+    Source(SourceCommand),
+    /// Set what a dial's sources inherit, or what one source uses itself
+    ///
+    /// Without --source, sets the dial's own values, which each source uses unless it sets its own; with --source, that source's. Only the given values change; `inherit` unsets one, so it is inherited again. Rewrites the config file without its comments.
+    Settings {
+        #[command(flatten)]
+        dials: Dials,
+        /// Set this source's own values, counting from 1 in file order
+        #[arg(long, value_name = "N", value_parser = parse_source)]
+        source: Option<usize>,
+        #[command(flatten)]
+        values: SettingArgs,
+    },
+    /// Rename a dial's entry
     ///
     /// Rewrites the config file without its comments.
+    Name {
+        /// Dial name, UID from `vu1ctl dial list`, or UID pattern with `*`
+        #[arg(value_parser = dial_ref, add = UidCompletion::Dial)]
+        dial: DialRef,
+        /// New name: a lowercase letter or _, then lowercase letters, digits and _, at most 32 characters
+        #[arg(value_parser = parse_name)]
+        name: EntryName,
+    },
+    /// Set how a dial's backlight follows its needle, or that it inherits the default
+    ///
+    /// Rules need a source that drives the needle. Rewrites the config file without its comments.
     Backlight {
         #[command(flatten)]
         dials: Dials,
@@ -187,7 +234,7 @@ pub enum SensorsCommand {
         #[arg(long, value_parser = ColorNames(parse_color), requires = "rule")]
         fallback: Option<Rgb>,
     },
-    /// Draw a dial's background from a stock face labelled with the active range
+    /// Draw a dial's background from a stock face labelled with the needle's range
     ///
     /// Rewrites the config file without its comments.
     Face {
@@ -196,13 +243,13 @@ pub enum SensorsCommand {
         /// Stop generating the background; the last one stays on the dial
         #[arg(long, conflicts_with_all = ["template", "title", "unit", "danger_zone"])]
         off: bool,
-        /// Stock face [default: cpu-temp for k10temp/coretemp/zenpower temperatures, gpu-temp for amdgpu/radeon/nouveau/i915/xe temperatures, fan-speed for fans, otherwise blank; --title or --unit alone means blank]
+        /// Stock face [default: for the sensor of the first needle source, else of the first source: cpu-temp for k10temp/coretemp/zenpower temperatures, gpu-temp for amdgpu/radeon/nouveau/i915/xe temperatures, fan-speed for fans; otherwise, and with --title or --unit alone, blank]
         #[arg(long, value_enum)]
         template: Option<Template>,
-        /// Title drawn in capitals, replacing a stock face's own [default: on blank, the sensor's label; none for commands and files]
+        /// Title drawn in capitals, replacing a stock face's own [default: on blank, that sensor's label; none for commands and files]
         #[arg(long, value_parser = parse_title)]
         title: Option<FaceText>,
-        /// Unit drawn in capitals, replacing a stock face's own [default: on blank, from the sensor's quantity, e.g. DEGREES C; none for commands and files]
+        /// Unit drawn in capitals, replacing a stock face's own [default: on blank, from that sensor's quantity, e.g. DEGREES C; none for commands and files]
         #[arg(long, value_parser = parse_unit)]
         unit: Option<FaceText>,
         /// Keep the stock heavy wedge marking the top of the scale (about 82–100 %)
@@ -211,15 +258,18 @@ pub enum SensorsCommand {
     },
     /// Set where faces draw their parts and how large, for one dial or all
     ///
-    /// Without a UID, sets the default every face inherits; with one, values of that dial's own. Only the given values change. Each value is absolute (e.g. 30, 6x9), N+/N- to add to or subtract from the inherited value, or %N/%N- to scale it up or down by N % (sizes: N+/N- step through 5x7, 6x9, 10x14, 12x18; %N picks the size nearest the scaled height). Rewrites the config file without its comments.
+    /// Without a dial, sets the default every face inherits; with one, values of that dial's own. Only the given values change. Each value is absolute (e.g. 30, 6x9), N+/N- to add to or subtract from the inherited value, or %N/%N- to scale it up or down by N % (sizes: N+/N- step through 5x7, 6x9, 10x14, 12x18; %N picks the size nearest the scaled height). Rewrites the config file without its comments.
     Layout(LayoutArgs),
-    /// Let a dial's range follow recent readings
+    /// Let a source's range follow recent readings
     ///
     /// Refits the range every --window and widens it once a reading stays outside for --settle. A preset that turns auto-range on (cpu-load) supplies what is not given. Rewrites the config file without its comments.
     AutoRange {
         #[command(flatten)]
         dials: Dials,
-        /// Keep the bound --min..--max range
+        /// Source whose range follows its readings, counting from 1 in file order
+        #[arg(long, value_name = "N", default_value_t = 1, value_parser = parse_source)]
+        source: usize,
+        /// Keep the source's --min..--max range
         #[arg(long, conflicts_with_all = ["window", "settle", "min_zoom", "start_around", "aim", "ceiling"])]
         off: bool,
         /// How often the range is refit to the readings seen since it last changed, e.g. 30m, 1h, 90s, 1500ms [default: the preset's, else 30m]
@@ -228,43 +278,32 @@ pub enum SensorsCommand {
         /// How long a reading must stay outside the range before the range widens to include it [default: the preset's, else 5s]
         #[arg(long, value_parser = parse_window)]
         settle: Option<WindowMillis>,
-        /// Narrowest range (max − min, in the reading's unit) the dial zooms in to, e.g. 0.5 for 0–0.5 Mbit/s; ranges never zoom below 0 when the readings do not, and the numbers on the scale stay whole for ranges at least 4 wide and in hundredths below that, so a range is at least 0.04 wide [default: the preset's, else a tenth of the bound --min..--max span]
+        /// Narrowest range (max − min, in the reading's unit) the source zooms in to, e.g. 0.5 for 0–0.5 Mbit/s; ranges never zoom below 0 when the readings do not, and the numbers on the scale stay whole for ranges at least 4 wide and in hundredths below that, so a range is at least 0.04 wide [default: the preset's, else a tenth of the source's --min..--max span]
         #[arg(long, value_parser = parse_span)]
         min_zoom: Option<Span>,
-        /// Start from the first reading ± this margin instead of the bound --min..--max, e.g. 10 for current °C ± 10 [default: the preset's margin (±5 for temperatures, ±4 % CPU load, ±0.5 Mbit/s, ±400 RPM, ±200 for coolant flow); without a preset the bound range]
+        /// Start from the first reading ± this margin instead of --min..--max, e.g. 10 for current °C ± 10 [default: the preset's margin (±5 for temperatures, ±4 % CPU load, ±0.5 Mbit/s, ±400 RPM, ±200 for coolant flow); without a preset --min..--max]
         #[arg(long, value_parser = parse_span)]
         start_around: Option<Span>,
-        /// Needle percentage the current reading lands on after each zoom: 50 centres it, e.g. 20 keeps it near the beginning and 80 near the end. Readings near 0 of a range that cannot go below 0 still rest at the beginning [default: default_auto_range_aim in the file, else 50]
+        /// Percentage of the range the current reading lands on after each zoom: 50 centres it, e.g. 20 keeps it near the beginning and 80 near the end. Readings near 0 of a range that cannot go below 0 still rest at the beginning [default: default_auto_range_aim in the file, else 50]
         #[arg(long, value_parser = percent)]
         aim: Option<Percent>,
         /// Highest the readings go, e.g. 100 for a percentage: no range passes it while the readings stay at or below it [default: the preset's (100 for cpu-load), else none]
         #[arg(long, allow_negative_numbers = true, value_parser = parse_reading)]
         ceiling: Option<SensorValue>,
     },
-    /// Read a dial's input at most once per interval
+    /// Write what a dial's display shows now to a PNG file, without touching the dial
     ///
-    /// Between reads the dial keeps showing its last reading, e.g. for an input that is slow or costly to read or that changes slowly. Without this the input is read every tick (interval_ms). Rewrites the config file without its comments.
-    PollInterval {
-        #[command(flatten)]
-        dials: Dials,
-        /// Least time between two reads, 1s to 24h, e.g. 2m, 90s, 1h, 1500ms
-        #[arg(long, required_unless_present = "off", value_parser = parse_poll_interval)]
-        every: Option<PollInterval>,
-        /// Read the input every tick again
-        #[arg(long, conflicts_with = "every")]
-        off: bool,
-    },
-    /// Write a dial's generated background to a PNG file, without touching the dial
+    /// Draws the dial's face labelled with its needle's range and the marks of its bar, arc and number sources from their current readings.
     Preview {
         #[command(flatten)]
         dials: Dials,
-        /// PNG file to write; with --global, one per dial named FILE-UID.png
+        /// PNG file to write; with --global, one per dial named FILE-NAME.png
         #[arg(long)]
         output: PathBuf,
     },
     /// Give the online dials presets in order: dials with an entry in the config file in file order, then the others in bus order (dial 0, dial 1, …)
     ///
-    /// Each item is a preset name; PRESET=SENSOR reads that sensor instead (fan-speed and temperature need one, and so does any preset that finds several); net-in=IFACE and net-out=IFACE read that interface; - leaves its dial as it is. Dials without an entry get one at the end of the file, in that order; move `[[dial]]` entries in the file to reorder the dials. Every preset must find its input on this machine, or nothing is saved and the error names each dial that failed. Entries of the other dials are kept. Lists the dials through -t/-a, and rewrites the config file without its comments; a running `sensors run` applies it within a tick.
+    /// Each item is a preset name; PRESET=SENSOR reads that sensor instead (fan-speed and temperature need one, and so does any preset that finds several); net-in=IFACE and net-out=IFACE read that interface; - leaves its dial as it is. The preset sets each dial's first source and its face. Dials without an entry get one at the end of the file, in that order, named after the preset (cpu_temp, then cpu_temp_2, …); move `[[dial]]` entries in the file to reorder the dials. Every preset must find its input on this machine, or nothing is saved and the error names each dial that failed. Entries of the other dials are kept. Lists the dials through -t/-a, and rewrites the config file without its comments; a running `sensors run` applies it within a tick.
     Init {
         /// Comma- or space-separated, e.g. cpu-temp,gpu-temp,fan-speed=nct6687-isa-0a20/fan3_input,net-out
         #[arg(required = true, value_delimiter = ',', value_parser = parse_slot, value_name = "PRESET[=SENSOR|IFACE]")]
@@ -273,15 +312,18 @@ pub enum SensorsCommand {
         #[arg(long)]
         icons: bool,
     },
-    /// Give a dial a preset: its input, range, face and backlight in one go
+    /// Give one of a dial's sources a preset: its input, range and auto-range, and the dial the preset's face
     ///
-    /// The preset finds its sensor or network interface on this machine where that can be done reliably (`vu1ctl sensors presets` shows what each finds); --sensor or --interface names one instead, and fan-speed and temperature need --sensor. `bind`, `backlight`, `face` and `auto-range` then override single settings, which the file keeps next to `preset`. Keeps the dial's auto-range and own face layout values and replaces the rest. Rewrites the config file without its comments.
+    /// The preset finds its sensor or network interface on this machine where that can be done reliably (`vu1ctl sensors presets` shows what each finds); --sensor or --interface names one instead, and fan-speed and temperature need --sensor. One past the dial's last source adds a source that drives the needle. The source keeps where its reading shows, its settings and its own auto-range; the face keeps the dial's own layout values. `bind`, `face` and `auto-range` then override single settings, which the file keeps next to `preset`. A dial without an entry gets one, named --name, else as [uids] names it, else dial_UID. Rewrites the config file without its comments.
     Preset {
-        /// Dial UID from `vu1ctl dial list`, a UID pattern with `*` matching one online dial, or a:ALIAS from [aliases]
-        #[arg(value_parser = dial_match, add = crate::completion::UidCompletion::Dial)]
-        uid: DialMatch,
+        /// Dial name, UID from `vu1ctl dial list`, or UID pattern with `*`
+        #[arg(value_parser = dial_ref, add = UidCompletion::Dial)]
+        dial: DialRef,
         #[arg(value_enum)]
         preset: Preset,
+        /// Source to set, counting from 1 in file order; one past the last adds a source
+        #[arg(long, value_name = "N", default_value_t = 1, value_parser = parse_source)]
+        source: usize,
         /// Sensor identifier to read instead of the one the preset finds, as printed by `vu1ctl sensors list`
         #[arg(long, conflicts_with = "interface")]
         sensor: Option<String>,
@@ -294,13 +336,343 @@ pub enum SensorsCommand {
         /// Draw the stock face with its icon for cpu-temp, gpu-temp, pump-speed and fan-speed, instead of a blank face with text
         #[arg(long)]
         icons: bool,
+        /// Name of the entry a dial without one gets [default: the name [uids] gives the UID, else dial_UID]
+        #[arg(long, value_parser = parse_name)]
+        name: Option<EntryName>,
     },
     /// List the presets, what each sets, and the input each finds on this machine
     Presets,
-    /// Show every binding's reading, percent and colour, without touching dials
+    /// Show each dial's needle and colour, and each source's reading and percent, without touching dials
     Show,
     /// Stream readings to the dials until interrupted
     Run(RunOptions),
+}
+
+#[derive(Subcommand)]
+pub enum SourceCommand {
+    /// Add a source to a dial: a sensor, a command's output or a file's content, shown by the needle or drawn on the display
+    ///
+    /// The needle follows the last needle source with a reading; bars, arcs and numbers are drawn in file order, later ones on top. Without --min and --max the range is ±10 % of the first reading. A dial without an entry gets one, named --name, else as [uids] names it, else dial_UID. Rewrites the config file without its comments.
+    Add {
+        /// Dial name, UID from `vu1ctl dial list`, or UID pattern with `*`
+        #[arg(value_parser = dial_ref, add = UidCompletion::Dial)]
+        dial: DialRef,
+        /// Sensor identifier as printed by `vu1ctl sensors list`; left out with --file or --command
+        sensor: Option<String>,
+        /// Where the reading shows: the needle, a bar along the scale, an arc below or above it, or a number on the display
+        #[arg(long, value_enum, default_value = "needle")]
+        sink: SinkKind,
+        #[command(flatten)]
+        options: SinkOptions,
+        /// Name of the entry a dial without one gets [default: the name [uids] gives the UID, else dial_UID]
+        #[arg(long, value_parser = parse_name)]
+        name: Option<EntryName>,
+        #[command(flatten)]
+        input: InputArgs,
+    },
+    /// Remove one of a dial's sources; the sources after it move up
+    ///
+    /// Rewrites the config file without its comments.
+    Remove {
+        /// Dial name, UID from `vu1ctl dial list`, or UID pattern with `*`
+        #[arg(value_parser = dial_ref, add = UidCompletion::Dial)]
+        dial: DialRef,
+        /// Source to remove, counting from 1 in file order
+        #[arg(value_name = "N", value_parser = parse_source)]
+        source: usize,
+    },
+    /// Change where one of a dial's sources shows its reading
+    ///
+    /// Options the kind does not set take their defaults. Rewrites the config file without its comments.
+    Sink {
+        /// Dial name, UID from `vu1ctl dial list`, or UID pattern with `*`
+        #[arg(value_parser = dial_ref, add = UidCompletion::Dial)]
+        dial: DialRef,
+        /// Source to change, counting from 1 in file order
+        #[arg(value_name = "N", value_parser = parse_source)]
+        source: usize,
+        /// Where the reading shows: the needle, a bar along the scale, an arc below or above it, or a number on the display
+        #[arg(long, value_enum)]
+        sink: SinkKind,
+        #[command(flatten)]
+        options: SinkOptions,
+    },
+}
+
+/// What a source reads, and its range.
+#[derive(Args)]
+pub struct InputArgs {
+    /// File whose content is the reading
+    #[arg(long, conflicts_with = "command")]
+    file: Option<PathBuf>,
+    /// jq filter reducing the command's or file's JSON output to the reading, e.g. .cpu.temp, or . for a bare JSON number
+    #[arg(long)]
+    filter: Option<String>,
+    /// Reading at 0 % of the range, a finite number; give with --max, or neither
+    #[arg(long, allow_negative_numbers = true, requires = "max", value_parser = parse_reading)]
+    min: Option<SensorValue>,
+    /// Reading at 100 % of the range, a finite number; give with --min, or neither
+    #[arg(long, allow_negative_numbers = true, requires = "min", value_parser = parse_reading)]
+    max: Option<SensorValue>,
+    /// Program and its arguments whose output is the reading; takes every argument after it, so give it last
+    #[arg(long, num_args = 1.., allow_hyphen_values = true, value_name = "PROGRAM [ARG]")]
+    command: Vec<String>,
+}
+impl InputArgs {
+    /// The input `sensor` or these options name, checking that the `kind`
+    /// source reports a sensor, and the range when one is given.
+    fn resolve(
+        self,
+        sensor: Option<String>,
+        config: &Config,
+        kind: SourceKind,
+    ) -> Result<(Input, Option<ScaleSetting>), RpcError> {
+        let sensor = sensor.map(|text| text.parse::<SensorId>()).transpose()?;
+        let input = match (sensor, self.file, self.command.is_empty()) {
+            (Some(sensor), None, true) => {
+                if self.filter.is_some() {
+                    return Err(RpcError::validation(
+                        "--filter needs --file or --command",
+                    ));
+                }
+                check_reported(config, kind, &sensor)?;
+                Input::Sensor(sensor)
+            }
+            (None, Some(file), true) => {
+                Input::External(External::file(file, self.filter)?)
+            }
+            (None, None, false) => {
+                Input::External(External::command(self.command, self.filter)?)
+            }
+            _ => {
+                return Err(RpcError::validation(
+                    "give one of SENSOR, --file and --command",
+                ));
+            }
+        };
+        let scale = match (self.min, self.max) {
+            (Some(min), Some(max)) => {
+                Some(ScaleSetting::Fixed(Scale::new(min, max)?))
+            }
+            (None, None) => None,
+            _ => {
+                return Err(RpcError::validation(
+                    "--min and --max must be given together",
+                ));
+            }
+        };
+        Ok((input, scale))
+    }
+}
+
+/// Where a source's reading shows, as the command line names it.
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SinkKind {
+    /// The dial's needle
+    Needle,
+    /// A black bar along the face's scale
+    Bar,
+    /// A progress arc below the face's scale
+    ArcBelow,
+    /// A progress arc above the face's scale
+    ArcAbove,
+    /// The reading as text at a place on the display
+    Number,
+}
+impl SinkKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Needle => "needle",
+            Self::Bar => "bar",
+            Self::ArcBelow => "arc-below",
+            Self::ArcAbove => "arc-above",
+            Self::Number => "number",
+        }
+    }
+}
+
+/// How a bar, arc or number draws.
+#[derive(Args)]
+pub struct SinkOptions {
+    /// Depth in pixels of a bar or arc, 1–40 [default: 8 for a bar, 4 for an arc]
+    #[arg(long, value_parser = parse_thickness)]
+    thickness: Option<Thickness>,
+    /// Pixels between the scale and an arc, 0–40 [default: 3]
+    #[arg(long, value_parser = parse_gap)]
+    gap: Option<Gap>,
+    /// Left pixel column of a number, 0–199; numbers need it
+    #[arg(long = "x", value_name = "COLUMN", value_parser = parse_column)]
+    x: Option<Column>,
+    /// Top pixel row of a number, 0–143; numbers need it
+    #[arg(long = "y", value_name = "ROW", value_parser = parse_row)]
+    y: Option<Row>,
+    /// Lettering of a number [default: 10x14]
+    #[arg(long, value_enum)]
+    size: Option<TextSize>,
+    /// Digits a number shows after the decimal point, 0–6 [default: 0]
+    #[arg(long, value_parser = parse_decimals)]
+    decimals: Option<Decimals>,
+    /// Text after a number, e.g. C or % [default: none]
+    #[arg(long, value_parser = parse_suffix)]
+    suffix: Option<FaceText>,
+    /// Text following an arc, on its side away from the scale, e.g. "disk" [default: none]
+    #[arg(long, value_parser = parse_label)]
+    label: Option<FaceText>,
+}
+impl SinkOptions {
+    /// A `kind` sink with these options, the defaults filling in the rest;
+    /// fails on options `kind` does not take.
+    fn sink(
+        self,
+        kind: SinkKind,
+    ) -> Result<Sink, RpcError> {
+        let Self {
+            thickness,
+            gap,
+            x,
+            y,
+            size,
+            decimals,
+            suffix,
+            label,
+        } = self;
+        let given = [
+            ("--thickness", thickness.is_some()),
+            ("--gap", gap.is_some()),
+            ("--x", x.is_some()),
+            ("--y", y.is_some()),
+            ("--size", size.is_some()),
+            ("--decimals", decimals.is_some()),
+            ("--suffix", suffix.is_some()),
+            ("--label", label.is_some()),
+        ];
+        let takes: &[&str] = match kind {
+            SinkKind::Needle => &[],
+            SinkKind::Bar => &["--thickness"],
+            SinkKind::ArcBelow | SinkKind::ArcAbove => &[
+                "--thickness",
+                "--gap",
+                "--label",
+            ],
+            SinkKind::Number => &[
+                "--x",
+                "--y",
+                "--size",
+                "--decimals",
+                "--suffix",
+            ],
+        };
+        if let Some((option, _)) = given
+            .iter()
+            .find(|(option, set)| *set && !takes.contains(option))
+        {
+            return Err(RpcError::validation(format!(
+                "{option} does not apply to a {} sink",
+                kind.name()
+            )));
+        }
+        let arc = |side| Sink::Arc {
+            side,
+            thickness: thickness.unwrap_or(ARC_THICKNESS),
+            gap: gap.unwrap_or(ARC_GAP),
+            label: label.clone().unwrap_or_default(),
+        };
+        Ok(match kind {
+            SinkKind::Needle => Sink::Needle,
+            SinkKind::Bar => Sink::Bar {
+                thickness: thickness.unwrap_or(BAR_THICKNESS),
+            },
+            SinkKind::ArcBelow => arc(Side::Inside),
+            SinkKind::ArcAbove => arc(Side::Outside),
+            SinkKind::Number => {
+                let (Some(x), Some(y)) = (x, y)
+                else {
+                    return Err(RpcError::validation(
+                        "a number sink needs --x and --y",
+                    ));
+                };
+                Sink::Number {
+                    x,
+                    y,
+                    size: size.unwrap_or(NUMBER_SIZE),
+                    decimals: decimals.unwrap_or(NUMBER_DECIMALS),
+                    suffix: suffix.unwrap_or_default(),
+                }
+            }
+        })
+    }
+}
+
+/// A setting's new value, or `inherit` to unset it.
+#[derive(Clone, Copy, Debug)]
+enum Own<T> {
+    Set(T),
+    Inherit,
+}
+impl<T> Own<T> {
+    fn apply(
+        self,
+        slot: &mut Option<T>,
+    ) {
+        *slot = match self {
+            Self::Set(value) => Some(value),
+            Self::Inherit => None,
+        };
+    }
+}
+/// `inherit`, or what `parse` makes of `text`.
+fn inheritable<T>(
+    text: &str,
+    parse: impl FnOnce(&str) -> Result<T, String>,
+) -> Result<Own<T>, String> {
+    if text.trim() == "inherit" {
+        Ok(Own::Inherit)
+    }
+    else {
+        parse(text).map(Own::Set)
+    }
+}
+
+#[derive(Args)]
+#[group(required = true, multiple = true)]
+pub struct SettingArgs {
+    /// Log the input's output and readings and what they drive: true, false, or inherit [default: false]
+    #[arg(long, value_name = "BOOL|inherit", value_parser = parse_debug)]
+    debug: Option<Own<bool>>,
+    /// Least time between two reads of the input, 1s to 24h, e.g. 2m, 90s, 1500ms; or inherit [default: every tick]
+    #[arg(long, value_name = "DURATION|inherit", value_parser = parse_poll_interval)]
+    poll_interval: Option<Own<PollInterval>>,
+    /// How long the input's command may run, 100ms to 60s; or inherit [default: sensors_timeout_ms, at most interval_ms]
+    #[arg(long = "timeout", value_name = "DURATION|inherit", value_parser = parse_timeout)]
+    command_timeout: Option<Own<CommandTimeout>>,
+    /// Least time between two redraws a bar, arc or number causes, 0 (none) to 24h; or inherit [default: 5s]
+    #[arg(long, value_name = "DURATION|inherit", value_parser = parse_redraw_interval)]
+    redraw_interval: Option<Own<RedrawInterval>>,
+    /// Least change of the reading its sink takes: a number in the reading's unit, e.g. 2.5, or a percentage of the source's range, e.g. 5%; or inherit [default: any change]
+    #[arg(long, value_name = "DELTA|inherit", value_parser = parse_delta)]
+    delta: Option<Own<Delta>>,
+}
+impl SettingArgs {
+    fn apply(
+        &self,
+        settings: &mut Settings,
+    ) {
+        if let Some(debug) = self.debug {
+            debug.apply(&mut settings.debug);
+        }
+        if let Some(poll_interval) = self.poll_interval {
+            poll_interval.apply(&mut settings.poll_interval);
+        }
+        if let Some(timeout) = self.command_timeout {
+            timeout.apply(&mut settings.timeout);
+        }
+        if let Some(redraw_interval) = self.redraw_interval {
+            redraw_interval.apply(&mut settings.redraw_interval);
+        }
+        if let Some(delta) = self.delta {
+            delta.apply(&mut settings.delta);
+        }
+    }
 }
 
 #[derive(Args)]
@@ -315,55 +687,55 @@ pub struct BacklightMode {
     /// Constant colour: a name such as green, or R,G,B (0–255 each)
     #[arg(long, value_parser = ColorNames(parse_color))]
     fixed: Option<Rgb>,
-    /// Colour up to a dial percentage as UP_TO=COLOR, e.g. 60=green or 60=0,255,0; repeat in ascending order
+    /// Colour up to a needle percentage as UP_TO=COLOR, e.g. 60=green or 60=0,255,0; repeat in ascending order
     #[arg(long, value_parser = parse_rule)]
     rule: Vec<Rule>,
 }
 
-/// One configured dial by UID, pattern or alias, or with --global every dial
+/// One configured dial by name, UID or pattern, or with --global every dial
 /// the command applies to.
 #[derive(Args, Clone)]
 pub struct Dials {
-    /// Dial UID from `vu1ctl dial list`, a UID pattern with `*`, or a:ALIAS from [aliases]
-    #[arg(required_unless_present = "global", conflicts_with = "global", value_parser = dial_match, add = crate::completion::UidCompletion::Dial)]
-    uid: Option<DialMatch>,
-    /// Apply to every dial in the configuration (face, auto-range, poll-interval: those with a bound input; preview: those with a face)
+    /// Dial name, UID from `vu1ctl dial list`, or UID pattern with `*`
+    #[arg(value_name = "DIAL", required_unless_present = "global", conflicts_with = "global", value_parser = dial_ref, add = UidCompletion::Dial)]
+    dial: Option<DialRef>,
+    /// Apply to every dial in the configuration (settings: those with the source, or with a source; auto-range: those with the source; preview: those with a face or a bar, arc or number source)
     #[arg(short = 'g', long)]
     global: bool,
 }
 impl Dials {
-    /// The given dial as its entry names it, or with --global every
-    /// configured entry that `applies`.
+    /// The names of the given dial's entry, or with --global of every entry
+    /// that `applies`.
     fn select(
         &self,
         config: &Config,
         applies: impl Fn(&DialBinding) -> bool,
         what: &str,
-    ) -> Result<Vec<DialMatch>, RpcError> {
-        if let Some(uid) = &self.uid {
-            return Ok(vec![config.key(uid.clone())]);
+    ) -> Result<Vec<EntryName>, RpcError> {
+        if let Some(dial) = &self.dial {
+            return Ok(vec![entry(config, dial)?.name.clone()]);
         }
-        let uids: Vec<_> = config
+        let names: Vec<_> = config
             .dials
             .iter()
             .filter(|dial| applies(dial))
-            .map(|dial| dial.uid.clone())
+            .map(|dial| dial.name.clone())
             .collect();
-        if uids.is_empty() {
+        if names.is_empty() {
             return Err(RpcError::validation(format!(
                 "--global found no {what} in the configuration"
             )));
         }
-        Ok(uids)
+        Ok(names)
     }
 }
 
 #[derive(Args)]
 pub struct LayoutArgs {
-    /// Dial whose own values to set; without it, the default every face inherits
-    #[arg(conflicts_with = "global", value_parser = dial_match, add = crate::completion::UidCompletion::Dial)]
-    uid: Option<DialMatch>,
-    /// Set the default every face inherits, the same as giving no UID
+    /// Dial whose own values to set, by name, UID or UID pattern; without it, the default every face inherits
+    #[arg(value_name = "DIAL", conflicts_with = "global", value_parser = dial_ref, add = UidCompletion::Dial)]
+    dial: Option<DialRef>,
+    /// Set the default every face inherits, the same as giving no dial
     #[arg(short = 'g', long)]
     global: bool,
     /// Forget the values set at this level first, so they are inherited again
@@ -373,17 +745,16 @@ pub struct LayoutArgs {
     values: LayoutPatch,
 }
 
-/// `FILE-DIAL.ext` beside `path`, for commands writing one file per dial; a
-/// pattern's `*` becomes `_` and an alias's `:` `-`.
+/// `FILE-DIAL.ext` beside `path`, for commands writing one file per dial;
+/// `dial` is an entry's name or a dial's UID.
 pub fn per_dial_path(
     path: &Path,
-    uid: &DialMatch,
+    dial: &str,
 ) -> PathBuf {
     let stem = path
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let dial = uid.to_string().replace('*', "_").replace(':', "-");
     path.with_file_name(match path.extension() {
         Some(extension) => {
             format!("{stem}-{dial}.{}", extension.to_string_lossy())
@@ -392,28 +763,153 @@ pub fn per_dial_path(
     })
 }
 
-/// Replaces each selected entry's binding by `change` and saves once. With
-/// `global`, an error names its dial and nothing is saved.
+/// The entry `dial` names.
+fn entry<'c>(
+    config: &'c Config,
+    dial: &DialRef,
+) -> Result<&'c DialBinding, RpcError> {
+    config.find(dial).ok_or_else(|| {
+        RpcError::validation(match dial {
+            DialRef::Name(name) => format!("no dial is named {name}"),
+            DialRef::Match(target) => format!(
+                "dial {target} has no entry; create one with `vu1ctl sensors bind`, `sensors source add` or `sensors preset`"
+            ),
+        })
+    })
+}
+
+/// The entry `dial` names, or a new one: for a name `[uids]` maps, or for a
+/// UID or pattern without an entry, named `name`, else as `[uids]` names it,
+/// else after the UID.
+fn entry_or_new(
+    config: &Config,
+    dial: &DialRef,
+    name: Option<EntryName>,
+) -> Result<DialBinding, RpcError> {
+    if let Some(existing) = config.find(dial) {
+        return match name {
+            Some(_) => Err(RpcError::validation(format!(
+                "dial {dial} already has an entry, named {}; rename it with `vu1ctl sensors name {} NEW_NAME`",
+                existing.name, existing.name
+            ))),
+            None => Ok(existing.clone()),
+        };
+    }
+    let target = match dial {
+        DialRef::Name(mapped) => match config.uids.get(mapped) {
+            Some(target) if name.is_none() => {
+                return Ok(DialBinding::new(mapped.clone(), target.clone()));
+            }
+            Some(_) => {
+                return Err(RpcError::validation(format!(
+                    "{mapped} is the dial's name already; leave out --name"
+                )));
+            }
+            None => {
+                return Err(RpcError::validation(format!(
+                    "no dial is named {mapped}; give the dial's UID to create an entry, and --name {mapped} to name it, or map the name to the UID in [uids]"
+                )));
+            }
+        },
+        DialRef::Match(target) => target,
+    };
+    let name = match (name, config.mapped(target), target) {
+        (Some(name), _, _) => name,
+        (None, Some(mapped), _) => mapped.clone(),
+        (None, None, DialMatch::Uid(uid)) => EntryName::of_uid(*uid),
+        (None, None, DialMatch::Glob(_)) => {
+            return Err(RpcError::validation(format!(
+                "{target} has no entry; give --name to name the new one"
+            )));
+        }
+    };
+    if let Some(taken) = config.named(&name) {
+        return Err(RpcError::validation(format!(
+            "the name {name} is taken by the entry for {}; give another with --name",
+            taken.uid
+        )));
+    }
+    Ok(DialBinding::new(name, target.clone()))
+}
+
+/// `binding` once validated; a source driving the needle replaces the
+/// dial's fixed `value`.
+fn finish(mut binding: DialBinding) -> Result<DialBinding, RpcError> {
+    if binding.has_needle() {
+        binding.value = None;
+    }
+    binding.checked()
+}
+
+/// Source `number` (from 1) of `binding`; with `extend`, None for the one
+/// after the last, which adds a source.
+fn source_at(
+    binding: &DialBinding,
+    number: usize,
+    extend: bool,
+) -> Result<Option<&SourceBinding>, RpcError> {
+    let count = binding.sources.len();
+    if let Some(source) = binding.sources.get(number - 1) {
+        return Ok(Some(source));
+    }
+    if extend && number == count + 1 {
+        return Ok(None);
+    }
+    Err(RpcError::validation(match (count, extend) {
+        (0, false) => format!("dial {} has no sources", binding.name),
+        (_, false) => format!(
+            "dial {} has {count} source(s): give 1 to {count}",
+            binding.name
+        ),
+        (_, true) => format!(
+            "dial {} has {count} source(s): give 1 to {count}, or {} to add one",
+            binding.name,
+            count + 1
+        ),
+    }))
+}
+
+/// Puts `source` at `number` (from 1): replaces that source, or adds it
+/// after the last.
+fn put(
+    binding: &mut DialBinding,
+    number: usize,
+    source: SourceBinding,
+) {
+    match binding.sources.get_mut(number - 1) {
+        Some(slot) => *slot = source,
+        None => binding.sources.push(source),
+    }
+}
+
+/// Replaces each selected entry by what `change` makes of it, and saves
+/// once. With `global`, an error names its dial and nothing is saved.
 fn edit_each(
     path: &Path,
     config: &mut Config,
     global: bool,
-    uids: Vec<DialMatch>,
-    change: impl Fn(&Config, DialMatch) -> Result<DialBinding, RpcError>,
+    names: Vec<EntryName>,
+    change: impl Fn(&Config, DialBinding) -> Result<DialBinding, RpcError>,
 ) -> Result<Value, RpcError> {
-    let mut saved = Vec::with_capacity(uids.len());
-    for uid in uids {
-        let binding = change(config, uid.clone()).map_err(|error| {
-            if global {
-                RpcError {
-                    message: format!("dial {uid}: {}", error.message),
-                    ..error
+    let mut saved = Vec::with_capacity(names.len());
+    for name in names {
+        let existing = config
+            .named(&name)
+            .cloned()
+            .expect("selected entries exist");
+        let binding =
+            change(config, existing).and_then(finish).map_err(|error| {
+                let prefix = format!("dial {name}: ");
+                if global && !error.message.starts_with(&prefix) {
+                    RpcError {
+                        message: format!("{prefix}{}", error.message),
+                        ..error
+                    }
                 }
-            }
-            else {
-                error
-            }
-        })?;
+                else {
+                    error
+                }
+            })?;
         saved.push(describe(&binding));
         config.set_binding(binding);
     }
@@ -424,6 +920,20 @@ fn edit_each(
     else {
         json!({"config": path, "binding": saved.pop()})
     })
+}
+
+/// Validates `binding`, puts it in place of the entry with its name or
+/// appends it, and saves.
+fn save_one(
+    path: &Path,
+    config: &mut Config,
+    binding: DialBinding,
+) -> Result<Value, RpcError> {
+    let binding = finish(binding)?;
+    let saved = describe(&binding);
+    config.set_binding(binding);
+    config_store::save(path, config)?;
+    Ok(json!({"config": path, "binding": saved}))
 }
 
 fn parse_rule(text: &str) -> Result<Rule, String> {
@@ -439,6 +949,112 @@ fn parse_reading(text: &str) -> Result<SensorValue, String> {
             "`{text}` is not a reading: give a finite number, e.g. 30 or -5.5"
         )
     })
+}
+fn parse_name(text: &str) -> Result<EntryName, String> {
+    text.trim().parse()
+}
+fn parse_source(text: &str) -> Result<usize, String> {
+    text.trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|number| *number >= 1)
+        .ok_or_else(|| {
+            format!(
+                "`{text}` is not a source: give its number, counting from 1"
+            )
+        })
+}
+/// `text` as a whole number in `make`'s domain `min`–`max`, named `what`.
+fn whole<T, N: std::str::FromStr + fmt::Display, E>(
+    text: &str,
+    what: &str,
+    (min, max): (N, N),
+    make: fn(N) -> Result<T, E>,
+) -> Result<T, String> {
+    text.trim()
+        .parse::<N>()
+        .ok()
+        .and_then(|number| make(number).ok())
+        .ok_or_else(|| {
+            format!("`{text}` is not {what}: give a whole number {min}–{max}")
+        })
+}
+fn parse_thickness(text: &str) -> Result<Thickness, String> {
+    whole(
+        text,
+        "a thickness",
+        (Thickness::MIN.raw(), Thickness::MAX.raw()),
+        Thickness::try_make,
+    )
+}
+fn parse_gap(text: &str) -> Result<Gap, String> {
+    whole(
+        text,
+        "a gap",
+        (Gap::MIN.raw(), Gap::MAX.raw()),
+        Gap::try_make,
+    )
+}
+fn parse_column(text: &str) -> Result<Column, String> {
+    whole(
+        text,
+        "a column",
+        (Column::MIN.raw(), Column::MAX.raw()),
+        Column::try_make,
+    )
+}
+fn parse_row(text: &str) -> Result<Row, String> {
+    whole(
+        text,
+        "a row",
+        (Row::MIN.raw(), Row::MAX.raw()),
+        Row::try_make,
+    )
+}
+fn parse_decimals(text: &str) -> Result<Decimals, String> {
+    whole(
+        text,
+        "a number of decimals",
+        (Decimals::MIN.raw(), Decimals::MAX.raw()),
+        Decimals::try_make,
+    )
+}
+fn parse_suffix(text: &str) -> Result<FaceText, String> {
+    FaceText::parse("number suffix", text).map_err(|error| error.message)
+}
+fn parse_label(text: &str) -> Result<FaceText, String> {
+    FaceText::parse("arc label", text).map_err(|error| error.message)
+}
+fn parse_debug(text: &str) -> Result<Own<bool>, String> {
+    inheritable(text, |text| match text.trim() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(format!("`{text}` is not true, false or inherit")),
+    })
+}
+fn parse_poll_interval(text: &str) -> Result<Own<PollInterval>, String> {
+    inheritable(text, |text| {
+        PollInterval::try_make(parse_duration(text)?).map_err(|_| {
+            format!("`{text}` is not a poll interval from 1s to 24h")
+        })
+    })
+}
+fn parse_timeout(text: &str) -> Result<Own<CommandTimeout>, String> {
+    inheritable(text, |text| {
+        CommandTimeout::try_make(parse_duration(text)?).map_err(|_| {
+            format!("`{text}` is not a command timeout from 100ms to 60s")
+        })
+    })
+}
+fn parse_redraw_interval(text: &str) -> Result<Own<RedrawInterval>, String> {
+    inheritable(text, |text| {
+        RedrawInterval::try_make(parse_duration(text)?).map_err(|_| {
+            format!("`{text}` is not a redraw interval from 0 to 24h")
+        })
+    })
+}
+fn parse_delta(text: &str) -> Result<Own<Delta>, String> {
+    inheritable(text, str::parse)
 }
 /// `auto-range` without `--window`, `--settle` or a preset's.
 const DEFAULT_WINDOW: WindowMillis = window_millis!(30 * 60 * 1000);
@@ -491,7 +1107,7 @@ fn parse_slot(text: &str) -> Result<Slot, String> {
     Ok(Slot::Preset(preset, choice))
 }
 
-/// Interface `name` of a net-in or net-out dial, a pattern with `*` whose
+/// Interface `name` of a net-in or net-out source, a pattern with `*` whose
 /// interfaces are added up with `sum`.
 fn interface_input(
     preset: Preset,
@@ -513,50 +1129,87 @@ fn interface_input(
     }))
 }
 
-/// Dial `uid` with `preset`'s settings, reading `input`, with the stock face
-/// and its icon when asked and the preset has one; keeps the dial's
-/// auto-range and own face layout values.
-fn preset_binding(
+/// `binding` with source `number` (from 1, one past the last adding one)
+/// reading `input` with `preset`'s range and auto-range, and the preset's
+/// stock face, with its icon when asked and the preset has one. The source
+/// keeps its sink, settings and own auto-range; the face keeps the dial's own
+/// layout values.
+fn with_preset(
     config: &Config,
-    uid: DialMatch,
+    mut binding: DialBinding,
+    number: usize,
     preset: Preset,
     input: Input,
     icons: bool,
 ) -> Result<DialBinding, RpcError> {
-    let existing = config.entry(&uid);
-    let timeout = existing
-        .and_then(|binding| binding.timeout)
-        .filter(|_| input.may_run_command());
+    let old = source_at(&binding, number, true)?.cloned();
+    let mut settings = old
+        .as_ref()
+        .map_or_else(Settings::default, |old| old.settings);
+    // A command's timeout means nothing to another kind of input.
+    if !input.may_run_command() {
+        settings.timeout = None;
+    }
+    let auto_range = old
+        .as_ref()
+        .and_then(|old| old.auto_range)
+        .or(preset.auto_range());
+    let source = SourceBinding {
+        preset: Some(preset),
+        auto_range,
+        settings,
+        sink: old.map_or(Sink::Needle, |old| old.sink),
+        ..SourceBinding::new(input, ScaleSetting::Fixed(preset.scale()))
+    };
+    put(&mut binding, number, source);
     let (template, title, unit) = icons
         .then(|| preset.icon_face())
         .flatten()
         .unwrap_or_else(|| preset.face());
-    let face = Face::new(template, title, unit)?.with_layout(
-        config.base_layout(),
-        existing
-            .and_then(|binding| binding.face.as_ref())
-            .map_or_else(LayoutPatch::default, Face::overrides),
-    )?;
-    DialBinding::new(
-        uid,
-        Some((input, ScaleSetting::Fixed(preset.scale()))),
-        Backlight::Inherit,
-    )?
-    .with_debug(existing.is_some_and(|binding| binding.debug))
-    .with_critical(
-        existing
-            .map(|binding| binding.critical.clone())
-            .unwrap_or_default(),
-    )
-    .with_preset(Some(preset))?
-    .with_face(Some(face))?
-    .with_auto_range(
-        existing
-            .and_then(|binding| binding.auto_range)
-            .or(preset.auto_range()),
-    )?
-    .with_poll_interval(existing.and_then(|binding| binding.poll_interval))?
-    .with_timeout(timeout)
+    binding.face = Some(
+        Face::new(template, title, unit)?.with_layout(
+            config.base_layout(),
+            binding
+                .face
+                .as_ref()
+                .map_or_else(LayoutPatch::default, Face::overrides),
+        )?,
+    );
+    Ok(binding)
+}
+
+/// The name an entry `init` creates for dial `uid` with `preset` takes: the
+/// one `[uids]` gives the UID, else the preset's, with `_2`, `_3`, … when
+/// taken by an entry or in `[uids]`.
+fn preset_entry_name(
+    config: &Config,
+    uid: DialUid,
+    preset: Preset,
+) -> EntryName {
+    if let Some(mapped) = config.mapped(&DialMatch::Uid(uid)) {
+        return mapped.clone();
+    }
+    let base = preset.name().replace('-', "_");
+    (1..)
+        .map(|count| match count {
+            1 => base.clone(),
+            _ => format!("{base}_{count}"),
+        })
+        .filter_map(|name| name.parse::<EntryName>().ok())
+        .find(|name| {
+            config.named(name).is_none() && !config.uids.contains_key(name)
+        })
+        .expect("some numbered name is free")
+}
+
+/// The source `face` labels its defaults from: the first driving the needle,
+/// else the first.
+fn face_source(binding: &DialBinding) -> Option<&SourceBinding> {
+    binding
+        .sources
+        .iter()
+        .find(|source| source.sink == Sink::Needle)
+        .or(binding.sources.first())
 }
 
 /// Executes a sensors command; only `run` and `init` resolve and contact a target.
@@ -585,131 +1238,203 @@ pub fn execute(
             Ok(json!({"source": kind, "readings": readings}))
         }
         SensorsCommand::Bind {
-            uid,
+            dial,
             sensor,
             global,
-            file,
-            filter,
-            min,
-            max,
-            command,
+            source: number,
+            name,
+            input,
         } => {
             // Two optional positionals: with --global the first one is the sensor.
-            let (uid, sensor) = match (global, uid, sensor) {
+            let (dial, sensor) = match (global, dial, sensor) {
                 (true, Some(_), Some(_)) => {
-                    return Err(RpcError::validation("--global takes no UID"));
+                    return Err(RpcError::validation("--global takes no dial"));
                 }
                 (true, first, second) => (None, first.or(second)),
-                (false, Some(uid), sensor) => (
-                    Some(dial_match(&uid).map_err(RpcError::validation)?),
+                (false, Some(dial), sensor) => (
+                    Some(dial_ref(&dial).map_err(RpcError::validation)?),
                     sensor,
                 ),
                 (false, None, _) => {
                     return Err(RpcError::validation(
-                        "give a dial UID, or --global",
+                        "give a dial, or --global",
                     ));
                 }
             };
-            let dials = Dials { uid, global };
-            let sensor =
-                sensor.map(|text| text.parse::<SensorId>()).transpose()?;
             let mut config = Config::load_or_default(&path)?;
-            let input = match (sensor, file, command.is_empty()) {
-                (Some(sensor), None, true) => {
-                    if filter.is_some() {
-                        return Err(RpcError::validation(
-                            "--filter needs --file or --command",
-                        ));
-                    }
-                    check_reported(
-                        &config,
-                        args.source.unwrap_or(config.source),
-                        &sensor,
-                    )?;
-                    Input::Sensor(sensor)
-                }
-                (None, Some(file), true) => {
-                    Input::External(External::file(file, filter)?)
-                }
-                (None, None, false) => {
-                    Input::External(External::command(command, filter)?)
-                }
-                _ => {
-                    return Err(RpcError::validation(
-                        "give one of SENSOR, --file and --command",
-                    ));
-                }
-            };
-            let setting = match (min, max) {
-                (Some(min), Some(max)) => {
-                    Some(ScaleSetting::Fixed(Scale::new(min, max)?))
-                }
-                (None, None) => None,
-                _ => {
-                    return Err(RpcError::validation(
-                        "--min and --max must be given together",
-                    ));
-                }
-            };
-            let uids = dials.select(&config, |_| true, "dials")?;
-            edit_each(&path, &mut config, dials.global, uids, |config, uid| {
-                let existing = config.entry(&uid);
-                let preset = existing.and_then(|binding| binding.preset);
-                // A preset dial keeps its range unless --min and --max are given.
-                let kept = existing
-                    .filter(|_| preset.is_some())
-                    .and_then(|binding| binding.input.as_ref())
-                    .map(|(_, setting)| *setting);
-                DialBinding::new(
-                    uid,
-                    Some((
+            let kind = args.source.unwrap_or(config.source);
+            let (input, scale) = input.resolve(sensor, &config, kind)?;
+            let rebind = |mut binding: DialBinding| {
+                let source = match source_at(&binding, number, true)? {
+                    None => SourceBinding::new(
                         input.clone(),
-                        setting.or(kept).unwrap_or(ScaleSetting::Current),
-                    )),
-                    existing.map_or(Backlight::Inherit, |binding| {
-                        binding.backlight.clone()
-                    }),
-                )?
-                .with_debug(existing.is_some_and(|binding| binding.debug))
-                .with_critical(
-                    existing
-                        .map(|binding| binding.critical.clone())
-                        .unwrap_or_default(),
-                )
-                .with_preset(preset)?
-                .with_face(existing.and_then(|binding| binding.face.clone()))?
-                .with_auto_range(
-                    existing.and_then(|binding| binding.auto_range),
-                )?
-                .with_poll_interval(
-                    existing.and_then(|binding| binding.poll_interval),
-                )?
-                // A command's timeout means nothing to another kind of input.
-                .with_timeout(
-                    existing
-                        .and_then(|binding| binding.timeout)
-                        .filter(|_| input.may_run_command()),
-                )
-            })
-        }
-        SensorsCommand::Unbind { dials } => {
-            let mut config = Config::load_or_default(&path)?;
-            let uids = dials.select(&config, |_| true, "dials")?;
-            for uid in &uids {
-                if !config.remove(uid) {
-                    return Err(RpcError::validation(format!(
-                        "dial {uid} has no entry in {}",
-                        path.display()
-                    )));
+                        scale.unwrap_or(ScaleSetting::Current),
+                    ),
+                    Some(old) => {
+                        let mut settings = old.settings;
+                        // A command's timeout means nothing to another kind of input.
+                        if !input.may_run_command() {
+                            settings.timeout = None;
+                        }
+                        // A preset source keeps its range unless one is given.
+                        let kept = old.preset.map(|_| old.scale);
+                        SourceBinding {
+                            input: input.clone(),
+                            scale: scale
+                                .or(kept)
+                                .unwrap_or(ScaleSetting::Current),
+                            settings,
+                            ..old.clone()
+                        }
+                    }
+                };
+                put(&mut binding, number, source);
+                Ok(binding)
+            };
+            match dial {
+                Some(dial) => {
+                    let binding = entry_or_new(&config, &dial, name)?;
+                    save_one(&path, &mut config, rebind(binding)?)
                 }
+                None => {
+                    let dials = Dials {
+                        dial: None,
+                        global: true,
+                    };
+                    let names = dials.select(&config, |_| true, "dials")?;
+                    edit_each(&path, &mut config, true, names, |_, binding| {
+                        rebind(binding)
+                    })
+                }
+            }
+        }
+        SensorsCommand::Unbind { dials, source } => {
+            let mut config = Config::load_or_default(&path)?;
+            let names = dials.select(
+                &config,
+                |dial| source.is_none_or(|number| dial.sources.len() >= number),
+                "dial with that source",
+            )?;
+            if let Some(number) = source {
+                return edit_each(
+                    &path,
+                    &mut config,
+                    dials.global,
+                    names,
+                    |_, mut binding| {
+                        source_at(&binding, number, false)?;
+                        binding.sources.remove(number - 1);
+                        Ok(binding)
+                    },
+                );
+            }
+            for name in &names {
+                config.remove(name);
             }
             config_store::save(&path, &config)?;
             Ok(if dials.global {
-                json!({"config": path, "removed": uids})
+                json!({"config": path, "removed": names})
             }
             else {
-                json!({"config": path, "removed": uids[0]})
+                json!({"config": path, "removed": names[0]})
             })
+        }
+        SensorsCommand::Source(SourceCommand::Add {
+            dial,
+            sensor,
+            sink,
+            options,
+            name,
+            input,
+        }) => {
+            let mut config = Config::load_or_default(&path)?;
+            let kind = args.source.unwrap_or(config.source);
+            let sink = options.sink(sink)?;
+            let (input, scale) = input.resolve(sensor, &config, kind)?;
+            let mut binding = entry_or_new(&config, &dial, name)?;
+            binding.sources.push(SourceBinding {
+                sink,
+                ..SourceBinding::new(
+                    input,
+                    scale.unwrap_or(ScaleSetting::Current),
+                )
+            });
+            save_one(&path, &mut config, binding)
+        }
+        SensorsCommand::Source(SourceCommand::Remove { dial, source }) => {
+            let mut config = Config::load_or_default(&path)?;
+            let mut binding = entry(&config, &dial)?.clone();
+            source_at(&binding, source, false)?;
+            binding.sources.remove(source - 1);
+            save_one(&path, &mut config, binding)
+        }
+        SensorsCommand::Source(SourceCommand::Sink {
+            dial,
+            source,
+            sink,
+            options,
+        }) => {
+            let mut config = Config::load_or_default(&path)?;
+            let sink = options.sink(sink)?;
+            let mut binding = entry(&config, &dial)?.clone();
+            source_at(&binding, source, false)?;
+            binding.sources[source - 1].sink = sink;
+            save_one(&path, &mut config, binding)
+        }
+        SensorsCommand::Settings {
+            dials,
+            source,
+            values,
+        } => {
+            let mut config = Config::load_or_default(&path)?;
+            let names = dials.select(
+                &config,
+                |dial| dial.sources.len() >= source.unwrap_or(1),
+                match source {
+                    Some(_) => "dial with that source",
+                    None => "dial with a source",
+                },
+            )?;
+            edit_each(
+                &path,
+                &mut config,
+                dials.global,
+                names,
+                |_, mut binding| {
+                    match source {
+                        None => values.apply(&mut binding.settings),
+                        Some(number) => {
+                            source_at(&binding, number, false)?;
+                            values.apply(
+                                &mut binding.sources[number - 1].settings,
+                            );
+                        }
+                    }
+                    Ok(binding)
+                },
+            )
+        }
+        SensorsCommand::Name { dial, name } => {
+            let mut config = Config::load_or_default(&path)?;
+            let binding = entry(&config, &dial)?.clone();
+            if let Some(taken) =
+                config.named(&name).filter(|taken| taken.uid != binding.uid)
+            {
+                return Err(RpcError::validation(format!(
+                    "the name {name} is taken by the entry for {}",
+                    taken.uid
+                )));
+            }
+            let old = binding.name.clone();
+            let renamed = DialBinding { name, ..binding };
+            let saved = describe(&renamed);
+            // The name [uids] gives the dial moves with it.
+            if let Some(uid) = config.uids.remove(&old) {
+                config.uids.insert(renamed.name.clone(), uid);
+            }
+            config.replace(&old, renamed);
+            config_store::save(&path, &config)?;
+            Ok(json!({"config": path, "renamed": old, "binding": saved}))
         }
         SensorsCommand::Backlight {
             dials,
@@ -729,30 +1454,12 @@ pub fn execute(
             else {
                 Backlight::rules(mode.rule, fallback)?
             };
-            let uids = dials.select(&config, |_| true, "dials")?;
-            edit_each(&path, &mut config, dials.global, uids, |config, uid| {
-                let existing = config.entry(&uid);
-                DialBinding::new(
-                    uid,
-                    existing.and_then(|binding| binding.input.clone()),
-                    backlight.clone(),
-                )?
-                .with_debug(existing.is_some_and(|binding| binding.debug))
-                .with_critical(
-                    existing
-                        .map(|binding| binding.critical.clone())
-                        .unwrap_or_default(),
-                )
-                .with_preset(existing.and_then(|binding| binding.preset))?
-                .with_face(existing.and_then(|binding| binding.face.clone()))?
-                .with_auto_range(
-                    existing.and_then(|binding| binding.auto_range),
-                )?
-                .with_poll_interval(
-                    existing.and_then(|binding| binding.poll_interval),
-                )?
-                .with_timeout(existing.and_then(|binding| binding.timeout))?
-                .with_value(existing.and_then(|binding| binding.value))
+            let names = dials.select(&config, |_| true, "dials")?;
+            edit_each(&path, &mut config, dials.global, names, |_, binding| {
+                Ok(DialBinding {
+                    backlight: backlight.clone(),
+                    ..binding
+                })
             })
         }
         SensorsCommand::Face {
@@ -764,18 +1471,14 @@ pub fn execute(
             danger_zone,
         } => {
             let mut config = Config::load_or_default(&path)?;
-            let uids = dials.select(
-                &config,
-                |dial| dial.input.is_some(),
-                "dial with a bound input",
-            )?;
+            let names = dials.select(&config, |_| true, "dials")?;
             // The sensors are consulted only for what was not given, and only
-            // when some selected dial reads a sensor.
-            let reads_sensor = uids.iter().any(|uid| {
+            // when some selected dial defaults from a sensor.
+            let reads_sensor = names.iter().any(|name| {
                 config
-                    .entry(uid)
-                    .and_then(|binding| binding.input.as_ref())
-                    .is_some_and(|(input, _)| input.sensor().is_some())
+                    .named(name)
+                    .and_then(face_source)
+                    .is_some_and(|source| source.input.sensor().is_some())
             });
             let readings = if !off
                 && reads_sensor
@@ -793,82 +1496,80 @@ pub fn execute(
             else {
                 None
             };
-            edit_each(&path, &mut config, dials.global, uids, |config, uid| {
-                let binding = bound(config, &uid)?;
-                let face = if off {
-                    None
-                }
-                else {
-                    let (input, _) =
-                        binding.input.as_ref().ok_or_else(|| {
-                            RpcError::validation(format!(
-                                "dial {uid} has no bound input"
-                            ))
-                        })?;
-                    // Commands and files have no label or quantity to default from.
-                    let reading = match (input.sensor(), readings.as_ref()) {
+            edit_each(
+                &path,
+                &mut config,
+                dials.global,
+                names,
+                |config, binding| {
+                    let face = if off {
+                        None
+                    }
+                    else {
+                        // Commands and files have no label or quantity to default from.
+                        let sensor = face_source(&binding)
+                            .and_then(|source| source.input.sensor());
+                        let reading = match (sensor, readings.as_ref()) {
                         (Some(id), Some(readings)) => Some(readings.iter().find(|reading| &reading.id == id)
                             .ok_or_else(|| RpcError::validation(format!("sensor {id} is not reported now; pass --template, or --title and --unit")))?),
                         _ => None,
                     };
-                    let template = template.unwrap_or_else(|| {
-                        match (&title, &unit, reading) {
-                            (None, None, Some(reading)) => {
-                                stock_template(reading)
+                        let template = template.unwrap_or_else(|| {
+                            match (&title, &unit, reading) {
+                                (None, None, Some(reading)) => {
+                                    stock_template(reading)
+                                }
+                                _ => Template::Blank,
                             }
-                            _ => Template::Blank,
+                        });
+                        let face = if template == Template::Blank {
+                            let title = match (&title, reading) {
+                                (Some(title), _) => title.clone(),
+                                (None, Some(reading)) => FaceText::parse(
+                                    "title",
+                                    reading.label.as_str(),
+                                )?,
+                                (None, None) => FaceText::default(),
+                            };
+                            let unit = match (&unit, reading) {
+                                (Some(unit), _) => unit.clone(),
+                                (None, Some(reading)) => FaceText::parse(
+                                    "unit",
+                                    stock_unit(reading.quantity),
+                                )?,
+                                (None, None) => FaceText::default(),
+                            };
+                            Face::new(template, title, unit)?
                         }
-                    });
-                    let face = if template == Template::Blank {
-                        let title = match (&title, reading) {
-                            (Some(title), _) => title.clone(),
-                            (None, Some(reading)) => FaceText::parse(
-                                "title",
-                                reading.label.as_str(),
-                            )?,
-                            (None, None) => FaceText::default(),
+                        else {
+                            Face::new(
+                                template,
+                                title.clone().unwrap_or_default(),
+                                unit.clone().unwrap_or_default(),
+                            )?
                         };
-                        let unit = match (&unit, reading) {
-                            (Some(unit), _) => unit.clone(),
-                            (None, Some(reading)) => FaceText::parse(
-                                "unit",
-                                stock_unit(reading.quantity),
-                            )?,
-                            (None, None) => FaceText::default(),
-                        };
-                        Face::new(template, title, unit)?
-                    }
-                    else {
-                        Face::new(
-                            template,
-                            title.clone().unwrap_or_default(),
-                            unit.clone().unwrap_or_default(),
-                        )?
-                    };
-                    // A new face keeps the dial's own layout values.
-                    Some(
-                        face.with_danger_zone(danger_zone).with_layout(
+                        // A new face keeps the dial's own layout values.
+                        Some(face.with_danger_zone(danger_zone).with_layout(
                             config.base_layout(),
                             binding.face.as_ref().map_or_else(
                                 LayoutPatch::default,
                                 Face::overrides,
                             ),
-                        )?,
-                    )
-                };
-                binding.with_face(face)
-            })
+                        )?)
+                    };
+                    Ok(DialBinding { face, ..binding })
+                },
+            )
         }
         SensorsCommand::Layout(LayoutArgs {
-            uid: Some(uid),
+            dial: Some(dial),
             reset,
             values,
             ..
         }) => {
             let mut config = Config::load_or_default(&path)?;
-            let uid = config.key(uid);
-            let binding = bound(&config, &uid)?;
-            let face = binding.face.clone().ok_or_else(|| RpcError::validation(format!("dial {uid} has no generated face; enable it with `vu1ctl sensors face {uid}`")))?;
+            let mut binding = entry(&config, &dial)?.clone();
+            let face = binding.face.clone().ok_or_else(|| RpcError::validation(format!("dial {} has no generated face; enable it with `vu1ctl sensors face {}`", binding.name, binding.name)))?;
             let overrides = if reset {
                 LayoutPatch::default()
             }
@@ -876,16 +1577,12 @@ pub fn execute(
                 face.overrides()
             }
             .merge(values);
-            let binding = binding.with_face(Some(
-                face.with_layout(config.base_layout(), overrides)?,
-            ))?;
-            let saved = describe(&binding);
-            config.set_binding(binding);
-            config_store::save(&path, &config)?;
-            Ok(json!({"config": path, "binding": saved}))
+            binding.face =
+                Some(face.with_layout(config.base_layout(), overrides)?);
+            save_one(&path, &mut config, binding)
         }
         SensorsCommand::Layout(LayoutArgs {
-            uid: None,
+            dial: None,
             reset,
             values,
             ..
@@ -907,6 +1604,7 @@ pub fn execute(
         }
         SensorsCommand::AutoRange {
             dials,
+            source: number,
             off,
             window,
             settle,
@@ -916,121 +1614,144 @@ pub fn execute(
             ceiling,
         } => {
             let mut config = Config::load_or_default(&path)?;
-            let uids = dials.select(
+            let names = dials.select(
                 &config,
-                |dial| dial.input.is_some(),
-                "dial with a bound input",
+                |dial| dial.sources.len() >= number,
+                "dial with that source",
             )?;
-            let given = |config: &Config, uid: &DialMatch| {
-                config
-                    .entry(uid)
-                    .and_then(|binding| binding.preset)
-                    .and_then(Preset::auto_range)
+            let given = |source: &SourceBinding| {
+                source.preset.and_then(Preset::auto_range)
             };
-            // Without a preset's, the default min_zoom is a tenth of the dial's
-            // span; a ±10 % range only has one once the input has been read.
-            let samples = if !off
-                && min_zoom.is_none()
-                && uids.iter().any(|uid| given(&config, uid).is_none())
-            {
-                bound_samples(
+            // Without a preset's, the default min_zoom is a tenth of the
+            // source's span; a ±10 % range only has one once it has been read.
+            let samples = if !off && min_zoom.is_none() {
+                let wanted: Vec<_> = names
+                    .iter()
+                    .filter_map(|name| config.named(name))
+                    .filter_map(|dial| {
+                        dial.sources
+                            .get(number - 1)
+                            .filter(|source| {
+                                given(source).is_none()
+                                    && source.scale == ScaleSetting::Current
+                            })
+                            .map(|source| (dial, source))
+                    })
+                    .collect();
+                sample_sources(
                     &config,
                     &mut Source::from_config(
                         &config,
                         args.source.unwrap_or(config.source),
                     ),
-                    true,
+                    wanted,
                 )
             }
             else {
                 BTreeMap::new()
             };
-            edit_each(&path, &mut config, dials.global, uids, |config, uid| {
-                let binding = bound(config, &uid)?;
-                let given = given(config, &uid);
-                let auto_range = if off {
-                    None
-                }
-                else {
-                    let min_zoom = match min_zoom
-                        .or(given.map(|given| given.min_zoom()))
-                    {
-                        Some(min_zoom) => min_zoom,
-                        None => {
-                            let scale = current_scale(&binding, &samples)
+            edit_each(
+                &path,
+                &mut config,
+                dials.global,
+                names,
+                |_, mut binding| {
+                    let source = source_at(&binding, number, false)?
+                        .expect("an existing source");
+                    let given = given(source);
+                    let auto_range = if off {
+                        None
+                    }
+                    else {
+                        let min_zoom = match min_zoom
+                            .or(given.map(|given| given.min_zoom()))
+                        {
+                            Some(min_zoom) => min_zoom,
+                            None => {
+                                let scale = current_scale(source, &samples)
                                 .map_err(|reason| {
                                     RpcError::validation(format!(
-                                        "dial {uid}: no range to size min_zoom from ({reason}); pass --min-zoom"
+                                        "dial {} source {number}: no range to size min_zoom from ({reason}); pass --min-zoom",
+                                        binding.name
                                     ))
                                 })?;
-                            let span = (scale.max() - scale.min()).abs();
-                            Span::try_make(span / 10.0).map_err(|_| {
+                                let span = (scale.max() - scale.min()).abs();
+                                Span::try_make(span / 10.0).map_err(|_| {
                                 RpcError::validation(
                                     "auto-range min_zoom must be a positive number",
                                 )
                             })?
-                        }
+                            }
+                        };
+                        Some(
+                            AutoRange::new(
+                                window
+                                    .or(given.map(|given| given.window()))
+                                    .unwrap_or(DEFAULT_WINDOW),
+                                settle
+                                    .or(given.map(|given| given.settle()))
+                                    .unwrap_or(DEFAULT_SETTLE),
+                                min_zoom,
+                            )?
+                            .with_start_around(start_around)
+                            .with_aim(aim)
+                            .with_ceiling(ceiling),
+                        )
                     };
-                    Some(
-                        AutoRange::new(
-                            window
-                                .or(given.map(|given| given.window()))
-                                .unwrap_or(DEFAULT_WINDOW),
-                            settle
-                                .or(given.map(|given| given.settle()))
-                                .unwrap_or(DEFAULT_SETTLE),
-                            min_zoom,
-                        )?
-                        .with_start_around(start_around)
-                        .with_aim(aim)
-                        .with_ceiling(ceiling),
-                    )
-                };
-                binding.with_auto_range(auto_range)
-            })
-        }
-        SensorsCommand::PollInterval {
-            dials,
-            every,
-            off: _,
-        } => {
-            let mut config = Config::load_or_default(&path)?;
-            let uids = dials.select(
-                &config,
-                |dial| dial.input.is_some(),
-                "dial with a bound input",
-            )?;
-            edit_each(&path, &mut config, dials.global, uids, |config, uid| {
-                bound(config, &uid)?.with_poll_interval(every)
-            })
+                    binding.sources[number - 1].auto_range = auto_range;
+                    Ok(binding)
+                },
+            )
         }
         SensorsCommand::Preview { dials, output } => {
             let config = Config::load(&path)?;
             let kind = args.source.unwrap_or(config.source);
-            let samples = bound_samples(
+            let draws = |dial: &DialBinding| {
+                dial.face.is_some()
+                    || dial
+                        .sources
+                        .iter()
+                        .any(|source| source.sink.is_display())
+            };
+            let names = dials.select(
+                &config,
+                draws,
+                "dial with a face or a bar, arc or number source",
+            )?;
+            let selected: Vec<&DialBinding> =
+                names.iter().filter_map(|name| config.named(name)).collect();
+            if let [dial] = selected[..]
+                && !draws(dial)
+            {
+                return Err(RpcError::validation(format!(
+                    "dial {} draws nothing: give it a face with `vu1ctl sensors face {}`, or a bar, arc or number source",
+                    dial.name, dial.name
+                )));
+            }
+            let samples = sample_sources(
                 &config,
                 &mut Source::from_config(&config, kind),
-                true,
+                selected.iter().flat_map(|dial| {
+                    dial.sources.iter().map(move |source| (*dial, source))
+                }),
             );
-            let uids = dials.select(
-                &config,
-                |dial| dial.face.is_some() && dial.input.is_some(),
-                "dial with a generated face",
-            )?;
-            let mut written = Vec::with_capacity(uids.len());
-            for uid in uids {
-                let binding = bound(&config, &uid)?;
-                let face = binding.face.as_ref()
-                    .ok_or_else(|| RpcError::validation(format!("dial {uid} has no generated face; enable it with `vu1ctl sensors face {uid}`")))?;
-                let scale =
-                    current_scale(&binding, &samples).map_err(|reason| {
-                        RpcError::validation(format!(
-                            "dial {uid}: no range to label: {reason}"
-                        ))
-                    })?;
-                let png = face.render(scale, &binding.critical)?;
+            let mut written = Vec::with_capacity(selected.len());
+            for binding in selected {
+                let readings = readings(binding, &samples);
+                let shown = binding.shown(&values(binding, &readings));
+                let picture = Picture {
+                    face: binding.face.clone(),
+                    layout: binding
+                        .face
+                        .as_ref()
+                        .map_or_else(|| config.base_layout(), Face::layout),
+                    scale: shown.scale,
+                    critical: binding.critical.clone(),
+                    marks: shown.marks,
+                };
+                let png = picture.render()?;
                 let file = if dials.global {
-                    per_dial_path(&output, &uid)
+                    per_dial_path(&output, binding.name.as_str())
                 }
                 else {
                     output.clone()
@@ -1041,7 +1762,17 @@ pub fn execute(
                         format!("{}: {error}", file.display()),
                     )
                 })?;
-                written.push(json!({"uid": uid, "output": file, "bytes": png.len(), "min": scale.min(), "max": scale.max()}));
+                let errors: Vec<_> = readings
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, reading)| {
+                        reading.as_ref().err().map(
+                            |error| json!({"source": index + 1, "error": error}),
+                        )
+                    })
+                    .collect();
+                written.push(json!({"name": binding.name, "uid": binding.uid, "output": file, "bytes": png.len(),
+                    "min": shown.scale.map(|scale| scale.min()), "max": shown.scale.map(|scale| scale.max()), "errors": errors}));
             }
             Ok(if dials.global {
                 json!({"outputs": written})
@@ -1053,43 +1784,51 @@ pub fn execute(
         SensorsCommand::Show => {
             let config = Config::load(&path)?;
             let kind = args.source.unwrap_or(config.source);
-            let mut source = Source::from_config(&config, kind);
-            let samples = bound_samples(&config, &mut source, false);
+            let mut sensors = Source::from_config(&config, kind);
+            let samples = sample_sources(
+                &config,
+                &mut sensors,
+                config.dials.iter().flat_map(|dial| {
+                    dial.sources.iter().map(move |source| (dial, source))
+                }),
+            );
             let bindings: Vec<_> = config
                 .dials
                 .iter()
                 .map(|binding| {
-                    let reading = binding
-                        .input
-                        .as_ref()
-                        .map(|(input, _)| reading_of(&samples, input));
-                    let value = reading.clone().and_then(Result::ok);
-                    let scale = binding.scale_for(value);
+                    let readings = readings(binding, &samples);
+                    let values = values(binding, &readings);
+                    let shown = binding.shown(&values);
                     let (percent, color) =
-                        binding.evaluate_with(scale, value, config.defaults);
+                        binding.evaluate(shown.needle, config.defaults);
+                    let sources: Vec<_> = binding
+                        .sources
+                        .iter()
+                        .zip(readings)
+                        .zip(values)
+                        .enumerate()
+                        .map(|(index, ((source, reading), (value, scale)))| {
+                            let mut entry = describe_source(source);
+                            entry["index"] = json!(index + 1);
+                            entry["input"] =
+                                json!(sensors.describe(&source.input));
+                            entry["value"] = json!(value);
+                            entry["error"] = json!(reading.err());
+                            entry["min"] =
+                                json!(scale.map(|scale| scale.min()));
+                            entry["max"] =
+                                json!(scale.map(|scale| scale.max()));
+                            entry["percent"] =
+                                json!(scale.zip(value).and_then(
+                                    |(scale, value)| { scale.percent(value) }
+                                ));
+                            entry
+                        })
+                        .collect();
                     let mut entry = describe(binding);
-                    let input = binding
-                        .input
-                        .as_ref()
-                        .map(|(input, _)| source.describe(input));
-                    if let Some(object) = entry.as_object_mut() {
-                        object.insert("input".into(), json!(input));
-                        object.insert("value".into(), json!(value));
-                        object.insert(
-                            "error".into(),
-                            json!(reading.and_then(Result::err)),
-                        );
-                        object.insert(
-                            "min".into(),
-                            json!(scale.map(|scale| scale.min())),
-                        );
-                        object.insert(
-                            "max".into(),
-                            json!(scale.map(|scale| scale.max())),
-                        );
-                        object.insert("percent".into(), json!(percent));
-                        object.insert("color".into(), json!(color));
-                    }
+                    entry["percent"] = json!(percent);
+                    entry["color"] = json!(color);
+                    entry["sources"] = json!(sources);
                     entry
                 })
                 .collect();
@@ -1098,12 +1837,14 @@ pub fn execute(
             )
         }
         SensorsCommand::Preset {
-            uid,
+            dial,
             preset,
+            source: number,
             sensor,
             interface,
             sum_interfaces,
             icons,
+            name,
         } => {
             let mut config = Config::load_or_default(&path)?;
             let kind = args.source.unwrap_or(config.source);
@@ -1127,19 +1868,24 @@ pub fn execute(
                     ));
                 }
             };
-            let uid = config.key(uid);
-            let binding = preset_binding(&config, uid, preset, input, icons)?;
+            let binding = entry_or_new(&config, &dial, name)?;
+            let binding = finish(with_preset(
+                &config,
+                binding,
+                number,
+                preset,
+                input,
+                icons,
+            )?)?;
             // What the preset finds here, for the record; another machine may differ.
-            let mut source = Source::from_config(&config, kind);
-            let (input, _) =
-                binding.input.as_ref().expect("a preset dial has an input");
+            let mut sensors = Source::from_config(&config, kind);
+            let input = &binding.sources[number - 1].input;
             if let Input::Detected(preset) = input {
-                source.detect([*preset]);
+                sensors.detect([*preset]);
             }
             let mut saved = describe(&binding);
-            if let Some(object) = saved.as_object_mut() {
-                object.insert("input".into(), json!(source.describe(input)));
-            }
+            saved["sources"][number - 1]["input"] =
+                json!(sensors.describe(input));
             config.set_binding(binding);
             config_store::save(&path, &config)?;
             Ok(json!({"config": path, "binding": saved}))
@@ -1267,25 +2013,34 @@ pub fn execute(
             let mut described: Vec<_> = listed
                 .iter()
                 .map(|(index, uid)| {
-                    json!({"order": null, "index": index, "uid": uid, "preset": null, "input": null})
+                    json!({"order": null, "index": index, "uid": uid, "name": null, "preset": null, "input": null})
                 })
                 .collect();
             for (index, uid, preset, input) in assigned {
                 // The entry driving the dial, when one does, else a new one.
-                let key = resolution.entry(uid).map_or_else(
-                    || config.key_for(uid),
-                    |entry| config.dials[entry].uid.clone(),
-                );
-                let binding =
-                    preset_binding(&config, key, preset, input, icons)?;
-                let (input, _) =
-                    binding.input.as_ref().expect("a preset dial has an input");
+                let binding = match resolution.entry(uid) {
+                    Some(entry) => config.dials[entry].clone(),
+                    None => DialBinding::new(
+                        preset_entry_name(&config, uid, preset),
+                        DialMatch::Uid(uid),
+                    ),
+                };
+                let binding = finish(with_preset(
+                    &config,
+                    binding,
+                    1,
+                    preset,
+                    input,
+                    icons,
+                )?)?;
                 if let Some(entry) = described
                     .iter_mut()
                     .find(|entry| entry["index"] == index.raw())
                 {
+                    entry["name"] = json!(binding.name);
                     entry["preset"] = json!(preset.name());
-                    entry["input"] = json!(source.describe(input));
+                    entry["input"] =
+                        json!(source.describe(&binding.sources[0].input));
                 }
                 config.set_binding(binding);
             }
@@ -1375,23 +2130,23 @@ fn check_listed(
     }
 }
 
-/// A reading, or why there is none, per input of `config`'s dials from
-/// `source`; with `ranging_only`, just of dials whose range comes from the reading.
-fn bound_samples(
-    config: &Config,
-    source: &mut Source,
-    ranging_only: bool,
-) -> Samples {
-    let inputs = config.dials.iter().filter_map(|dial| match &dial.input {
-        Some((_, ScaleSetting::Fixed(_))) if ranging_only => None,
-        Some((input, _)) => {
-            Some((input, dial.debug, config.input_timeout(dial)))
-        }
-        None => None,
-    });
-    super::sample(source, inputs)
-}
 type Samples = BTreeMap<Input, Result<SensorValue, String>>;
+
+/// A reading, or why there is none, of each of `sources` (with its dial),
+/// each input read once.
+fn sample_sources<'a>(
+    config: &Config,
+    sensors: &mut Source,
+    sources: impl IntoIterator<Item = (&'a DialBinding, &'a SourceBinding)>,
+) -> Samples {
+    super::sample(
+        sensors,
+        sources.into_iter().map(|(dial, source)| {
+            let settings = dial.settings_of(source);
+            (&source.input, settings.debug(), config.timeout(settings))
+        }),
+    )
+}
 
 fn reading_of(
     samples: &Samples,
@@ -1403,19 +2158,47 @@ fn reading_of(
         .unwrap_or_else(|| Err(format!("{input} was not read")))
 }
 
-/// The dial's scale now: the fixed one, or from its input's reading in `samples`.
-fn current_scale(
+/// Each of `binding`'s sources' reading in `samples`, in order.
+fn readings(
     binding: &DialBinding,
     samples: &Samples,
+) -> Vec<Result<SensorValue, String>> {
+    binding
+        .sources
+        .iter()
+        .map(|source| reading_of(samples, &source.input))
+        .collect()
+}
+
+/// Each source's value and the scale it gives, for `DialBinding::shown`.
+fn values(
+    binding: &DialBinding,
+    readings: &[Result<SensorValue, String>],
+) -> Vec<(Option<SensorValue>, Option<Scale>)> {
+    binding
+        .sources
+        .iter()
+        .zip(readings)
+        .map(|(source, reading)| {
+            let value = reading.as_ref().ok().copied();
+            (value, source.scale_for(value))
+        })
+        .collect()
+}
+
+/// The source's scale now: the fixed one, or from its reading in `samples`.
+fn current_scale(
+    source: &SourceBinding,
+    samples: &Samples,
 ) -> Result<Scale, String> {
-    let (input, _) = binding.input.as_ref().ok_or("no bound input")?;
-    let reading = reading_of(samples, input);
-    match (binding.scale_for(reading.clone().ok()), reading) {
+    let reading = reading_of(samples, &source.input);
+    match (source.scale_for(reading.clone().ok()), reading) {
         (Some(scale), _) => Ok(scale),
         (None, Err(reason)) => Err(reason),
-        (None, Ok(value)) => {
-            Err(format!("{input} reads {value}, which gives no ±10 % range"))
-        }
+        (None, Ok(value)) => Err(format!(
+            "{} reads {value}, which gives no ±10 % range",
+            source.input
+        )),
     }
 }
 
@@ -1430,39 +2213,76 @@ fn describe_backlight(backlight: &Backlight) -> Value {
     }
 }
 
+/// The settings that are set, by their `vu1.toml` keys.
+fn describe_settings(settings: Settings) -> Value {
+    let Settings {
+        debug,
+        poll_interval,
+        timeout,
+        redraw_interval,
+        delta,
+    } = settings;
+    let mut object = Map::new();
+    if let Some(debug) = debug {
+        object.insert("debug".into(), json!(debug));
+    }
+    if let Some(interval) = poll_interval {
+        object.insert("poll_interval_ms".into(), json!(interval.count()));
+    }
+    if let Some(timeout) = timeout {
+        object.insert("timeout_ms".into(), json!(timeout.count()));
+    }
+    if let Some(interval) = redraw_interval {
+        object.insert("redraw_interval_ms".into(), json!(interval.count()));
+    }
+    if let Some(delta) = delta {
+        object.insert("delta".into(), json!(delta));
+    }
+    Value::Object(object)
+}
+
+fn describe_sink(sink: &Sink) -> Value {
+    match sink {
+        Sink::Needle => json!({"kind": sink.kind()}),
+        Sink::Bar { thickness } => {
+            json!({"kind": sink.kind(), "thickness": thickness})
+        }
+        Sink::Arc {
+            thickness,
+            gap,
+            label,
+            ..
+        } => {
+            json!({"kind": sink.kind(), "thickness": thickness, "gap": gap, "label": label})
+        }
+        Sink::Number {
+            x,
+            y,
+            size,
+            decimals,
+            suffix,
+        } => {
+            json!({"kind": sink.kind(), "x": x, "y": y, "size": size.name(), "decimals": decimals, "suffix": suffix})
+        }
+    }
+}
+
+fn describe_source(source: &SourceBinding) -> Value {
+    let (min, max) = match source.scale {
+        ScaleSetting::Fixed(scale) => (Some(scale.min()), Some(scale.max())),
+        ScaleSetting::Current => (None, None),
+    };
+    let auto_range = source.auto_range.map(|auto| json!({"window_ms": auto.window().count(), "settle_ms": auto.settle().count(), "min_zoom": auto.min_zoom(), "start_around": auto.start_around(), "aim": auto.aim(), "ceiling": auto.ceiling()}));
+    json!({"input": source.input.to_string(), "preset": source.preset.map(Preset::name), "min": min, "max": max,
+        "auto_range": auto_range, "settings": describe_settings(source.settings), "sink": describe_sink(&source.sink)})
+}
+
 fn describe(binding: &DialBinding) -> Value {
-    let backlight = describe_backlight(&binding.backlight);
-    let (input, min, max) = match &binding.input {
-        Some((input, ScaleSetting::Fixed(scale))) => {
-            (Some(input), Some(scale.min()), Some(scale.max()))
-        }
-        Some((input, ScaleSetting::Current)) => (Some(input), None, None),
-        None => (None, None, None),
-    };
-    let (sensor, command, file, filter, interface) = match input {
-        None | Some(Input::Detected(_) | Input::Cpu(_)) => {
-            (None, None, None, None, None)
-        }
-        Some(Input::Sensor(id)) => {
-            (Some(id.to_string()), None, None, None, None)
-        }
-        Some(Input::External(external)) => match external.origin() {
-            Origin::Command(argv) => {
-                (None, Some(argv), None, external.filter(), None)
-            }
-            Origin::File(path) => {
-                (None, None, Some(path), external.filter(), None)
-            }
-        },
-        Some(Input::Network(network)) => {
-            (None, None, None, None, Some(network.interface.as_str()))
-        }
-    };
     let face = binding.face.as_ref().map(|face| json!({"template": face.template().name(), "title": face.title(), "unit": face.unit(), "danger_zone": face.danger_zone(),
         "layout": describe_layout(face.layout()), "layout_set": face.overrides()}));
-    let auto_range = binding.auto_range.map(|auto| json!({"window_ms": auto.window().count(), "settle_ms": auto.settle().count(), "min_zoom": auto.min_zoom(), "start_around": auto.start_around(), "aim": auto.aim(), "ceiling": auto.ceiling()}));
-    json!({"uid": binding.uid, "preset": binding.preset.map(Preset::name), "sensor": sensor, "command": command, "file": file, "filter": filter, "interface": interface, "min": min, "max": max, "fixed_percent": binding.value, "backlight": backlight, "critical": binding.critical, "face": face, "auto_range": auto_range,
-        "poll_interval_ms": binding.poll_interval.map(PollInterval::count), "timeout_ms": binding.timeout.map(CommandTimeout::count)})
+    json!({"name": binding.name, "uid": binding.uid, "settings": describe_settings(binding.settings),
+        "backlight": describe_backlight(&binding.backlight), "face": face, "critical": binding.critical, "value": binding.value,
+        "sources": binding.sources.iter().map(describe_source).collect::<Vec<_>>()})
 }
 
 fn describe_layout(layout: Layout) -> Value {
@@ -1476,13 +2296,6 @@ fn describe_layout(layout: Layout) -> Value {
         "middle_number_top": top(layout.middle_number_top), "quarter_numbers_top": top(layout.quarter_numbers_top), "number_size": layout.number_size.name(),
         "arc_diameter": layout.arc_diameter, "major_tick_length": layout.major_tick_length, "minor_tick_length": layout.minor_tick_length,
     })
-}
-
-fn bound(
-    config: &Config,
-    uid: &DialMatch,
-) -> Result<DialBinding, RpcError> {
-    config.entry(uid).cloned().ok_or_else(|| RpcError::validation(format!("dial {uid} has no entry; bind a sensor first with `vu1ctl sensors bind`")))
 }
 
 /// The stock face matching a sensor, by chip driver and quantity.
@@ -1526,6 +2339,7 @@ fn stock_unit(quantity: Quantity) -> &'static str {
 
 /// A whole number with an optional unit: 1500ms, 90 or 90s, 30m, 1h.
 pub fn parse_duration(text: &str) -> Result<Duration, String> {
+    let text = text.trim();
     let (number, unit) = text
         .find(|c: char| !c.is_ascii_digit())
         .map_or((text, ""), |at| text.split_at(at));
@@ -1547,11 +2361,6 @@ pub fn parse_duration(text: &str) -> Result<Duration, String> {
         .checked_mul(millis_per_unit)
         .map(Duration::from_millis)
         .ok_or_else(|| format!("`{text}` is too long"))
-}
-
-fn parse_poll_interval(text: &str) -> Result<PollInterval, String> {
-    PollInterval::try_make(parse_duration(text)?)
-        .map_err(|_| format!("`{text}` is not a poll interval from 1s to 24h"))
 }
 
 fn parse_window(text: &str) -> Result<WindowMillis, String> {

@@ -1,6 +1,6 @@
 //! Names that stand for one or more things: `*` globs over dial UIDs and
-//! network interfaces, aliases of dial UIDs, and the `uid` of a `[[dial]]`
-//! entry, which may be any of a UID, a glob and an alias.
+//! network interfaces, the `uid` of a `[[dial]]` entry (a UID or a glob), its
+//! `name`, and how the command line names a dial: by either.
 use std::fmt;
 use std::str::FromStr;
 
@@ -82,32 +82,49 @@ impl FromStr for UidGlob {
     }
 }
 
-/// An alias of a dial UID or UID pattern: a letter or `_`, then letters,
-/// digits and `_`; written `a:NAME` where a dial is named.
+/// A dial entry's name: a lowercase letter or `_`, then lowercase letters,
+/// digits and `_`, at most 32 characters; never 24 hex digits, which name a
+/// dial by its UID.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct AliasName(String);
-impl AliasName {
+pub struct EntryName(String);
+impl EntryName {
+    const MAX: usize = 32;
+    /// The name an entry created for dial `uid` takes: `dial_` and the UID.
+    pub fn of_uid(uid: DialUid) -> Self {
+        Self(format!("dial_{uid}"))
+    }
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
-impl FromStr for AliasName {
+impl FromStr for EntryName {
     type Err = String;
     fn from_str(text: &str) -> Result<Self, String> {
-        let mut chars = text.chars();
-        let valid = chars
-            .next()
-            .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
-            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+        let mut bytes = text.bytes();
+        let valid = text.len() <= Self::MAX
+            && bytes.next().is_some_and(|first| {
+                first.is_ascii_lowercase() || first == b'_'
+            })
+            && bytes.all(|byte| {
+                byte.is_ascii_lowercase()
+                    || byte.is_ascii_digit()
+                    || byte == b'_'
+            });
         if !valid {
             return Err(format!(
-                "{text:?} is not an alias name: a letter or `_`, then letters, digits and `_`"
+                "{text:?} is not a dial name: a lowercase letter or `_`, then lowercase letters, digits and `_`, at most {} characters",
+                Self::MAX
+            ));
+        }
+        if text.parse::<DialUid>().is_ok() {
+            return Err(format!(
+                "{text:?} is not a dial name: it reads as a dial UID"
             ));
         }
         Ok(Self(text.to_owned()))
     }
 }
-impl fmt::Display for AliasName {
+impl fmt::Display for EntryName {
     fn fmt(
         &self,
         f: &mut fmt::Formatter<'_>,
@@ -115,7 +132,7 @@ impl fmt::Display for AliasName {
         f.write_str(&self.0)
     }
 }
-impl Serialize for AliasName {
+impl Serialize for EntryName {
     fn serialize<S: serde::Serializer>(
         &self,
         serializer: S,
@@ -123,7 +140,7 @@ impl Serialize for AliasName {
         serializer.serialize_str(&self.0)
     }
 }
-impl<'de> Deserialize<'de> for AliasName {
+impl<'de> Deserialize<'de> for EntryName {
     fn deserialize<D: serde::Deserializer<'de>>(
         deserializer: D
     ) -> Result<Self, D::Error> {
@@ -133,22 +150,19 @@ impl<'de> Deserialize<'de> for AliasName {
     }
 }
 
-/// What names the dial of a `[[dial]]` entry: its UID, a UID pattern the one
-/// online dial it matches takes, or an alias (`a:NAME`) of either.
+/// What a `[[dial]]` entry's `uid` names: one dial by its UID, or a UID
+/// pattern the one online dial it matches takes.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DialMatch {
     Uid(DialUid),
     Glob(UidGlob),
-    Alias(AliasName),
 }
 impl DialMatch {
-    /// The prefix of an alias.
-    pub const ALIAS: &str = "a:";
     /// The UID, when this names one dial by it.
     pub fn uid(&self) -> Option<DialUid> {
         match self {
             Self::Uid(uid) => Some(*uid),
-            Self::Glob(_) | Self::Alias(_) => None,
+            Self::Glob(_) => None,
         }
     }
     /// Whether this names `uid`, a pattern among them when it matches.
@@ -159,7 +173,6 @@ impl DialMatch {
         match self {
             Self::Uid(own) => *own == uid,
             Self::Glob(glob) => glob.matches(uid),
-            Self::Alias(_) => false,
         }
     }
 }
@@ -171,15 +184,12 @@ impl From<DialUid> for DialMatch {
 impl FromStr for DialMatch {
     type Err = String;
     fn from_str(text: &str) -> Result<Self, String> {
-        if let Some(name) = text.strip_prefix(Self::ALIAS) {
-            return name.parse().map(Self::Alias);
-        }
         if is_glob(text) {
             return text.parse().map(Self::Glob);
         }
         text.parse().map(Self::Uid).map_err(|_| {
             format!(
-                "{text:?} is not a dial: 24 hex digits, a pattern with `*`, or a:ALIAS"
+                "{text:?} is not a dial: 24 hex digits or a pattern with `*`"
             )
         })
     }
@@ -192,7 +202,6 @@ impl fmt::Display for DialMatch {
         match self {
             Self::Uid(uid) => uid.fmt(f),
             Self::Glob(glob) => f.write_str(glob.as_str()),
-            Self::Alias(name) => write!(f, "{}{name}", Self::ALIAS),
         }
     }
 }
@@ -214,10 +223,45 @@ impl<'de> Deserialize<'de> for DialMatch {
     }
 }
 
+/// How the command line names a dial entry: by its name, or by the UID or
+/// UID pattern its `uid` holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DialRef {
+    Name(EntryName),
+    Match(DialMatch),
+}
+impl FromStr for DialRef {
+    type Err = String;
+    fn from_str(text: &str) -> Result<Self, String> {
+        let text = text.trim();
+        if let Ok(target) = text.parse() {
+            return Ok(Self::Match(target));
+        }
+        text.parse().map(Self::Name).map_err(|_| {
+            format!(
+                "`{text}` is not a dial: give its name, its 24 hexadecimal characters as `vu1ctl dial list` shows them, or a pattern of them with `*`"
+            )
+        })
+    }
+}
+impl fmt::Display for DialRef {
+    fn fmt(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        match self {
+            Self::Name(name) => name.fmt(f),
+            Self::Match(target) => target.fmt(f),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         DialMatch,
+        DialRef,
+        EntryName,
         glob_matches,
     };
 
@@ -245,7 +289,7 @@ mod tests {
     }
 
     #[test]
-    fn a_dial_is_a_uid_a_pattern_or_an_alias() {
+    fn a_dial_is_a_uid_or_a_pattern() {
         let uid = "000102030405060708090a0b";
         let parsed: DialMatch = uid.parse().unwrap();
         assert_eq!(parsed.uid(), Some(uid.parse().unwrap()));
@@ -253,19 +297,52 @@ mod tests {
         assert_eq!(glob.to_string(), "0001*0a0b");
         assert!(glob.matches(uid.parse().unwrap()));
         assert!(!glob.matches("ff0102030405060708090a0b".parse().unwrap()));
-        assert_eq!(
-            "a:cpu_1".parse::<DialMatch>().unwrap().to_string(),
-            "a:cpu_1"
-        );
         for bad in [
-            "a:1cpu",
-            "a:",
-            "a:cpu-1",
+            "cpu",
             "00*g",
             "0123",
             "*0*0*0*0*0*0*0*0*0*0*0*0*0*0*0*0*0*0*0*0*0*0*0*0*0",
         ] {
             assert!(bad.parse::<DialMatch>().is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn entry_names_are_lowercase_identifiers_that_are_not_uids() {
+        for good in [
+            "cpu",
+            "_x",
+            "gpu_temp_2",
+            &"a".repeat(32),
+        ] {
+            assert_eq!(good.parse::<EntryName>().unwrap().as_str(), good);
+        }
+        for bad in [
+            "",
+            "1cpu",
+            "Cpu",
+            "cpu-1",
+            "cpu temp",
+            &"a".repeat(33),
+            "abcdef0102030405060708ab",
+        ] {
+            assert!(bad.parse::<EntryName>().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_command_line_names_a_dial_by_uid_pattern_or_name() {
+        assert!(matches!(
+            "000102030405060708090a0b".parse(),
+            Ok(DialRef::Match(DialMatch::Uid(_)))
+        ));
+        assert!(matches!(
+            "00*".parse(),
+            Ok(DialRef::Match(DialMatch::Glob(_)))
+        ));
+        assert!(
+            matches!(" cpu ".parse(), Ok(DialRef::Name(name)) if name.as_str() == "cpu")
+        );
+        assert!("Cpu".parse::<DialRef>().is_err());
     }
 }

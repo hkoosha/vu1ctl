@@ -135,7 +135,7 @@ fn commands_read_numbers_or_filtered_json() {
         .unwrap()
     };
     let read = |script: &str, filter: Option<&str>| {
-        sh(script, filter).read(Duration::from_secs(5), false)
+        sh(script, filter).read(Duration::from_secs(5), None)
     };
     let value = |raw: f64| SensorValue::try_make(raw).unwrap();
     assert_eq!(
@@ -159,7 +159,7 @@ fn commands_read_numbers_or_filtered_json() {
         let started = Instant::now();
         assert!(
             sh(script, None)
-                .read(Duration::from_millis(500), false)
+                .read(Duration::from_millis(500), None)
                 .is_err(),
             "{why} gives no reading"
         );
@@ -181,7 +181,7 @@ fn each_command_runs_for_its_dials_longest_timeout() {
             .enumerate()
             .map(|(n, timeout)| {
                 format!(
-                    "[[dial]]\nuid = \"{n:024}\"\ncommand = [\"sh\", \"-c\", \"sleep 0.4; echo 5\"]\n{timeout}\n"
+                    "[[dial]]\nname = \"d{n}\"\nuid = \"{n:024}\"\n[[dial.source]]\ncommand = [\"sh\", \"-c\", \"sleep 0.4; echo 5\"]\n{timeout}\n"
                 )
             })
             .collect();
@@ -195,8 +195,12 @@ fn each_command_runs_for_its_dials_longest_timeout() {
         let readings = vu1ctl::sensors::sample(
             &mut source,
             config.dials.iter().map(|dial| {
-                let (input, _) = dial.input.as_ref().unwrap();
-                (input, false, config.input_timeout(dial))
+                let source = &dial.sources[0];
+                (
+                    &source.input,
+                    false,
+                    config.timeout(dial.settings_of(source)),
+                )
             }),
         );
         assert_eq!(readings.len(), 1, "the shared command runs once");

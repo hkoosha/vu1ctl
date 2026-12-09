@@ -1,4 +1,5 @@
 //! Live shell completion, using the same command tree to find config overrides.
+use std::collections::BTreeSet;
 use std::ffi::{
     OsStr,
     OsString,
@@ -158,7 +159,7 @@ fn protect_values(
 pub enum UidCompletion {
     Uid,
     UidOrColor,
-    /// A `[[dial]]` entry's dial: a UID or `a:ALIAS`.
+    /// A configured dial: the UID or the name of a `[[dial]]` entry.
     Dial,
 }
 impl ArgExt for UidCompletion {}
@@ -245,24 +246,36 @@ fn candidates(
     };
     let mut candidates = Vec::new();
     if let Some(config) = path.and_then(|path| Config::load(path).ok()) {
-        // UIDs the entries name, directly or through an alias.
+        // UIDs the entries and [uids] name, and the names of both.
+        let uids: BTreeSet<String> = config
+            .dials
+            .iter()
+            .map(|dial| &dial.uid)
+            .chain(config.uids.values())
+            .filter_map(|target| match target {
+                DialMatch::Uid(uid) => Some(uid.to_string()),
+                DialMatch::Glob(_) => None,
+            })
+            .collect();
         if current.len() <= 24
             && current.bytes().all(|byte| byte.is_ascii_hexdigit())
         {
-            for dial in &config.dials {
-                if let Some(DialMatch::Uid(uid)) = config.target(&dial.uid) {
-                    let uid = uid.to_string();
-                    if uid[..current.len()].eq_ignore_ascii_case(current) {
-                        candidates.push(CompletionCandidate::new(uid));
-                    }
+            for uid in uids {
+                if uid[..current.len()].eq_ignore_ascii_case(current) {
+                    candidates.push(CompletionCandidate::new(uid));
                 }
             }
         }
         if matches!(kind, UidCompletion::Dial) {
-            for name in config.aliases.keys() {
-                let alias = format!("{}{name}", DialMatch::ALIAS);
-                if alias.starts_with(current) {
-                    candidates.push(CompletionCandidate::new(alias));
+            let names: BTreeSet<&str> = config
+                .dials
+                .iter()
+                .map(|dial| dial.name.as_str())
+                .chain(config.uids.keys().map(|name| name.as_str()))
+                .collect();
+            for name in names {
+                if name.starts_with(current) {
+                    candidates.push(CompletionCandidate::new(name));
                 }
             }
         }

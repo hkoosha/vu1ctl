@@ -6,8 +6,11 @@
 //! zone wedge when kept) and the active range's numbers on the bold 25 %, 50 % and
 //! 75 % ticks.
 //! A [`Layout`] sets where each text sits, how large it is and the scale's size.
+//! A [`Picture`] draws [`Mark`]s over the face, or over a blank display: bars
+//! along the scale, progress arcs inside or beyond it, and numbers anywhere.
 use std::fmt;
 use std::ops::Range;
+use std::sync::Arc;
 
 use image::codecs::png::PngEncoder;
 use image::{
@@ -28,6 +31,7 @@ use crate::serial::image::{
     HEIGHT,
     WIDTH,
 };
+use crate::serial::needle::Percent;
 use crate::server::rpc::RpcError;
 
 /// The stock face a generated background starts from.
@@ -257,6 +261,23 @@ pub struct ArcDiameter(u32);
     with = [serde, display],
 )]
 pub struct TickLength(u32);
+/// The left pixel column of a part of the display, on its 200 columns.
+#[typekin::point(
+    domain = 0..200,
+    error = ColumnError,
+    without = lit_macro,
+    with = [serde, display]
+)]
+pub struct Column(u32);
+/// How deep a bar or arc mark is, in pixels.
+#[typekin::int(domain = 1..=40, error = ThicknessError, with = [serde, display])]
+pub struct Thickness(u32);
+/// Pixels between the scale and an arc mark.
+#[typekin::int(domain = 0..=40, error = GapError, with = [serde, display])]
+pub struct Gap(u32);
+/// Digits a number mark shows after the decimal point.
+#[typekin::int(domain = 0..=6, error = DecimalsError, with = [serde, display])]
+pub struct Decimals(u8);
 
 /// Layout values in pixels: given outright as plain digits, moved by offsets.
 trait Pixels: Copy + fmt::Display {
@@ -868,6 +889,10 @@ const DANGER_DEGREES: Range<f32> = 27.5..41.0;
 const QUARTER_ANGLE: f32 = 0.25 * SWEEP_DEGREES;
 /// Numbers placed outside the arc keep this gap beyond the bold ticks.
 const NUMBER_GAP: f32 = 6.0;
+/// Pixels between an arc mark and its label.
+const LABEL_GAP: f32 = 2.0;
+/// Samples per pixel side when drawing a label's turned glyphs.
+const LABEL_SAMPLES: u32 = 4;
 
 /// A generated background: a stock face whose scale numbers follow the active range.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -989,17 +1014,6 @@ impl Face {
         }
         Ok(self)
     }
-    /// PNG source bytes of this face labelled for `scale`.
-    pub fn render(
-        &self,
-        scale: Scale,
-        critical: &[CriticalRange],
-    ) -> Result<Vec<u8>, RpcError> {
-        let mut canvas = self.draw()?;
-        canvas.arc(self.danger_zone, &self.layout, Some(scale), critical);
-        canvas.numbers(scale, &self.layout);
-        canvas.png()
-    }
     /// PNG source bytes of this face without numbers, marked ERROR: its input has
     /// no usable reading.
     pub fn render_stall(&self) -> Result<Vec<u8>, RpcError> {
@@ -1058,6 +1072,130 @@ impl Face {
         );
         Ok(canvas)
     }
+}
+
+/// Which side of the scale an arc mark runs along.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    /// Inside the scale's inner edge: below it on the display.
+    Inside,
+    /// Beyond the ticks' outer ends: above them on the display.
+    Outside,
+}
+
+/// What a display sink draws over the face from its source's reading.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Mark {
+    /// Black along the scale from 0 % to `percent`, `thickness` deep from the
+    /// scale's inner edge; the ticks it covers stay visible in white.
+    Bar {
+        thickness: Thickness,
+        percent: Percent,
+    },
+    /// A progress arc `gap` pixels from the scale on `side`: outlined over the
+    /// whole sweep, filled from 0 % to `percent`. A `label` follows the arc
+    /// in the 5x7 lettering from its 0 % end, on the side of the arc away
+    /// from the scale: below an inside arc, above an outside one.
+    Arc {
+        side: Side,
+        thickness: Thickness,
+        gap: Gap,
+        percent: Percent,
+        label: FaceText,
+    },
+    /// `text` in the face lettering with its top-left pixel at (`x`, `y`);
+    /// what passes the display's edges is cut off.
+    Number {
+        x: Column,
+        y: Row,
+        size: TextSize,
+        text: String,
+    },
+}
+
+/// Everything vu1ctl draws on a dial's display.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Picture {
+    /// The generated face, or None for a blank display.
+    pub face: Option<Face>,
+    /// Where the scale lies: the face's layout, else the configured base layout.
+    pub layout: Layout,
+    /// The range the face's numbers label; None draws the face without numbers.
+    pub scale: Option<Scale>,
+    /// Sensor-value intervals the face's arc marks on `scale`.
+    pub critical: Arc<[CriticalRange]>,
+    /// Drawn in order over the face, later ones on top.
+    pub marks: Vec<Mark>,
+}
+impl Picture {
+    /// PNG source bytes of the display.
+    pub fn render(&self) -> Result<Vec<u8>, RpcError> {
+        self.canvas()?.png()
+    }
+    fn canvas(&self) -> Result<Canvas, RpcError> {
+        let mut canvas = match &self.face {
+            Some(face) => {
+                let mut canvas = face.draw()?;
+                canvas.arc(
+                    face.danger_zone,
+                    &self.layout,
+                    self.scale,
+                    &self.critical,
+                );
+                if let Some(scale) = self.scale {
+                    canvas.numbers(scale, &self.layout);
+                }
+                canvas
+            }
+            None => Canvas::blank(),
+        };
+        for mark in &self.marks {
+            canvas.mark(mark, &self.layout, self.face.is_some());
+        }
+        Ok(canvas)
+    }
+}
+
+/// Where the pixel at (`x`, `y`) lies along the scale, 0 at 0 % and 1 at 100 %,
+/// when it lies within the sweep at a distance from the pivot within `depth`.
+fn along(
+    x: i32,
+    y: i32,
+    depth: &Range<f32>,
+) -> Option<f64> {
+    let (dx, dy) = (x as f32 - PIVOT.0, PIVOT.1 - y as f32);
+    if !depth.contains(&dx.hypot(dy)) {
+        return None;
+    }
+    let degrees = f64::from(dx).atan2(f64::from(dy)).to_degrees();
+    let fraction = degrees / f64::from(SWEEP_DEGREES) + 0.5;
+    (0.0..=1.0).contains(&fraction).then_some(fraction)
+}
+
+/// The pixel rows of the tick `step` twentieths along the scale, each with the
+/// columns its stroke covers: bold every fifth step, minor between.
+fn tick_rows(
+    layout: &Layout,
+    step: u32,
+) -> impl Iterator<Item = (i32, Range<i32>)> {
+    let radius = layout.radius();
+    let (length, width) = if step % 5 == 0 {
+        (layout.major_tick_length.into_f32(), MAJOR_WIDTH)
+    }
+    else {
+        (layout.minor_tick_length.into_f32(), MINOR_WIDTH)
+    };
+    let (sin, cos) = ((step as f32 / 20.0 - 0.5) * SWEEP_DEGREES)
+        .to_radians()
+        .sin_cos();
+    ((PIVOT.1 - (radius + length) * cos).round() as i32
+        ..=(PIVOT.1 - radius * cos).round() as i32)
+        .map(move |y| {
+            // `width` pixels centred where the tick's line crosses this row.
+            let centre = PIVOT.0 + (PIVOT.1 - y as f32) * sin / cos;
+            let left = (centre - (width - 1) as f32 / 2.0).round() as i32;
+            (y, left..left + width)
+        })
 }
 
 /// PNG source bytes of a blank display marked ERROR, for a dial without a
@@ -1285,38 +1423,179 @@ impl Canvas {
             }
         }
         for step in 0..=20 {
-            let ink = if critical_at(f64::from(step) / 20.0) {
-                255
-            }
-            else {
-                0
-            };
-            let (length, width) = if step % 5 == 0 {
-                (layout.major_tick_length.into_f32(), MAJOR_WIDTH)
-            }
-            else {
-                (layout.minor_tick_length.into_f32(), MINOR_WIDTH)
-            };
-            let (sin, cos) = ((step as f32 / 20.0 - 0.5) * SWEEP_DEGREES)
-                .to_radians()
-                .sin_cos();
-            for y in (PIVOT.1 - (radius + length) * cos).round() as i32
-                ..=(PIVOT.1 - radius * cos).round() as i32
-            {
-                // `width` pixels centred where the tick's line crosses this row.
-                let centre = PIVOT.0 + (PIVOT.1 - y as f32) * sin / cos;
-                let left = (centre - (width - 1) as f32 / 2.0).round() as i32;
-                if ink == 255 {
+            let white = critical_at(f64::from(step) / 20.0);
+            for (y, columns) in tick_rows(layout, step) {
+                if white {
                     // Closed endpoints and single-value intervals still need
                     // a black surround on both sides of their white stroke.
-                    for x in left - 2..left + width + 2 {
+                    for x in columns.start - 2..columns.end + 2 {
                         self.set(x, y, 0);
                     }
                 }
-                for x in left..left + width {
-                    self.set(x, y, ink);
+                for x in columns {
+                    self.set(x, y, if white { 255 } else { 0 });
                 }
             }
+        }
+    }
+    /// Draws `mark` over what is there. A bar draws the face's ticks it covers
+    /// in white when the display has a `face`.
+    fn mark(
+        &mut self,
+        mark: &Mark,
+        layout: &Layout,
+        face: bool,
+    ) {
+        match mark {
+            Mark::Bar { thickness, percent } => {
+                let radius = layout.radius();
+                let depth = radius..radius + thickness.into_f32();
+                let filled = percent.into_f64() / 100.0;
+                let ticks = face.then(|| {
+                    let mut ticks = Canvas::blank();
+                    for step in 0..=20 {
+                        for (y, columns) in tick_rows(layout, step) {
+                            for x in columns {
+                                ticks.set(x, y, 0);
+                            }
+                        }
+                    }
+                    ticks
+                });
+                for y in 0..HEIGHT as i32 {
+                    for x in 0..WIDTH as i32 {
+                        if along(x, y, &depth)
+                            .is_some_and(|fraction| fraction < filled)
+                        {
+                            let tick = ticks
+                                .as_ref()
+                                .is_some_and(|ticks| ticks.get(x, y) == 0);
+                            self.set(x, y, if tick { 255 } else { 0 });
+                        }
+                    }
+                }
+            }
+            Mark::Arc {
+                side,
+                thickness,
+                gap,
+                percent,
+                label,
+            } => {
+                let (thickness, gap) = (thickness.into_f32(), gap.into_f32());
+                let start = match side {
+                    Side::Inside => layout.radius() - gap - thickness,
+                    Side::Outside => {
+                        layout.radius()
+                            + layout
+                                .major_tick_length
+                                .into_f32()
+                                .max(layout.minor_tick_length.into_f32())
+                            + gap
+                    }
+                };
+                let depth = start..start + thickness;
+                let filled = percent.into_f64() / 100.0;
+                for y in 0..HEIGHT as i32 {
+                    for x in 0..WIDTH as i32 {
+                        let Some(fraction) = along(x, y, &depth)
+                        else {
+                            continue;
+                        };
+                        // A pixel next to one outside the band outlines it.
+                        let edge = [
+                            (x - 1, y),
+                            (x + 1, y),
+                            (x, y - 1),
+                            (x, y + 1),
+                        ]
+                        .into_iter()
+                        .any(|(x, y)| along(x, y, &depth).is_none());
+                        if edge || fraction < filled {
+                            self.set(x, y, 0);
+                        }
+                    }
+                }
+                if !label.is_empty() {
+                    let style = TextSize::Small.style();
+                    let half = style.height() as f32 / 2.0;
+                    let radius = match side {
+                        Side::Inside => start - LABEL_GAP - half,
+                        Side::Outside => start + thickness + LABEL_GAP + half,
+                    };
+                    self.curved(label, radius, style);
+                }
+            }
+            Mark::Number { x, y, size, text } => {
+                self.text(text, x.into_i32(), y.into_i32(), size.style())
+            }
+        }
+    }
+    /// `text` along the circle of `radius` around the needle's pivot, from
+    /// the 0 % end of the sweep and read from left to right: each glyph turned
+    /// to stand on the circle, its middle on it.
+    fn curved(
+        &mut self,
+        text: &str,
+        radius: f32,
+        style: Style,
+    ) {
+        let scale = style.scale as f32;
+        // Distance along the circle from the middle of the sweep.
+        let mut along = -(SWEEP_DEGREES / 2.0).to_radians() * radius;
+        for c in text.chars() {
+            let advance = style.advance(c) as f32;
+            if let Some(rows) = style.glyph(c) {
+                let width = rows[0].len() as f32 * scale;
+                let height = rows.len() as f32 * scale;
+                let (sin, cos) = ((along + advance / 2.0) / radius).sin_cos();
+                let (centre_x, centre_y) =
+                    (PIVOT.0 + radius * sin, PIVOT.1 - radius * cos);
+                let reach = width.hypot(height) / 2.0 + 1.0;
+                for y in (centre_y - reach).floor() as i32
+                    ..=(centre_y + reach).ceil() as i32
+                {
+                    for x in (centre_x - reach).floor() as i32
+                        ..=(centre_x + reach).ceil() as i32
+                    {
+                        // How much of the pixel the turned glyph inks: its
+                        // strokes, a pixel wide, cross pixels at a slant,
+                        // so a pixel is inked once a quarter of it is.
+                        let inked = (0..LABEL_SAMPLES * LABEL_SAMPLES)
+                            .filter(|sample| {
+                                let offset = |index: u32| {
+                                    (index as f32 + 0.5) / LABEL_SAMPLES as f32
+                                        - 0.5
+                                };
+                                let dx = x as f32
+                                    + offset(sample % LABEL_SAMPLES)
+                                    - centre_x;
+                                let dy = y as f32
+                                    + offset(sample / LABEL_SAMPLES)
+                                    - centre_y;
+                                // Back into the glyph: across it along the
+                                // circle, down it toward the pivot.
+                                let across = dx * cos + dy * sin + width / 2.0;
+                                let down = dy * cos - dx * sin + height / 2.0;
+                                across >= 0.0
+                                    && down >= 0.0
+                                    && rows
+                                        .get((down / scale) as usize)
+                                        .and_then(|line| {
+                                            line.as_bytes()
+                                                .get((across / scale) as usize)
+                                        })
+                                        == Some(&b'#')
+                            })
+                            .count();
+                        if inked * 4 >= (LABEL_SAMPLES * LABEL_SAMPLES) as usize
+                        {
+                            self.set(x, y, 0);
+                        }
+                    }
+                }
+            }
+            along += advance + style.gap as f32;
         }
     }
     /// The active range's numbers on the bold 25 %, 50 % and 75 % ticks, each at its
@@ -1366,6 +1645,14 @@ impl Canvas {
             }
         }
     }
+    /// The pixel at (`x`, `y`), which lies on the display.
+    fn get(
+        &self,
+        x: i32,
+        y: i32,
+    ) -> u8 {
+        self.0[(y as u32 * WIDTH + x as u32) as usize]
+    }
     fn set(
         &mut self,
         x: i32,
@@ -1379,16 +1666,17 @@ impl Canvas {
 }
 
 /// The stock faces' 5×7 lettering: digits, D E G R S C P M and % are copied from
-/// them; the rest follows the same style.
+/// them, except a slashed 0, told apart from O, and a 1 that is a plain stroke;
+/// the rest follows the same style.
 const FONT: Font = &[
     (
         '0',
         &[
             ".###.",
             "#...#",
-            "#...#",
-            "#...#",
-            "#...#",
+            "#..##",
+            "#.#.#",
+            "##..#",
             "#...#",
             ".###.",
         ],
@@ -1396,13 +1684,13 @@ const FONT: Font = &[
     (
         '1',
         &[
-            ".#.",
-            "##.",
-            ".#.",
-            ".#.",
-            ".#.",
-            ".#.",
-            "###",
+            "#",
+            "#",
+            "#",
+            "#",
+            "#",
+            "#",
+            "#",
         ],
     ),
     (
@@ -1991,10 +2279,10 @@ const UNIT_FONT: Font = &[
             ".####.",
             "#....#",
             "#....#",
-            "#....#",
-            "#....#",
-            "#....#",
-            "#....#",
+            "#...##",
+            "#..#.#",
+            "#.#..#",
+            "##...#",
             "#....#",
             ".####.",
         ],
@@ -2002,15 +2290,15 @@ const UNIT_FONT: Font = &[
     (
         '1',
         &[
-            ".#.",
-            "##.",
-            ".#.",
-            ".#.",
-            ".#.",
-            ".#.",
-            ".#.",
-            ".#.",
-            "###",
+            "#",
+            "#",
+            "#",
+            "#",
+            "#",
+            "#",
+            "#",
+            "#",
+            "#",
         ],
     ),
     (
@@ -2689,6 +2977,218 @@ const UNIT_FONT: Font = &[
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::serial::needle::{
+        Percent,
+        percent,
+    };
+
+    fn blank_face() -> Face {
+        Face::new(Template::Blank, FaceText::default(), FaceText::default())
+            .unwrap()
+    }
+    fn draw(
+        face: Option<Face>,
+        marks: Vec<Mark>,
+    ) -> Canvas {
+        Picture {
+            face,
+            layout: Layout::DEFAULT,
+            scale: None,
+            critical: Arc::from([]),
+            marks,
+        }
+        .canvas()
+        .unwrap()
+    }
+    fn bar(percent: Percent) -> Mark {
+        Mark::Bar {
+            thickness: thickness!(8),
+            percent,
+        }
+    }
+    fn outside_arc(percent: Percent) -> Mark {
+        Mark::Arc {
+            side: Side::Outside,
+            thickness: thickness!(4),
+            gap: gap!(3),
+            percent,
+            label: FaceText::default(),
+        }
+    }
+    /// "7" in the small lettering with its top-left pixel at (`x`, `y`).
+    fn seven(
+        x: u32,
+        y: u32,
+    ) -> Mark {
+        Mark::Number {
+            x: Column::try_make(x).unwrap(),
+            y: Row::try_make(y).unwrap(),
+            size: TextSize::Small,
+            text: "7".into(),
+        }
+    }
+    /// The pixel `fraction` along the scale and `distance` from the pivot.
+    fn point(
+        fraction: f32,
+        distance: f32,
+    ) -> (i32, i32) {
+        let (sin, cos) =
+            ((fraction - 0.5) * SWEEP_DEGREES).to_radians().sin_cos();
+        (
+            (PIVOT.0 + distance * sin).round() as i32,
+            (PIVOT.1 - distance * cos).round() as i32,
+        )
+    }
+    fn pixels() -> impl Iterator<Item = (i32, i32)> {
+        (0..HEIGHT as i32).flat_map(|y| (0..WIDTH as i32).map(move |x| (x, y)))
+    }
+
+    #[test]
+    fn a_bar_fills_the_scale_from_zero_to_its_percent() {
+        let canvas = draw(None, vec![bar(percent!(50))]);
+        let middle = Layout::DEFAULT.radius() + 4.0;
+        let (x, y) = point(0.25, middle);
+        assert_eq!(canvas.get(x, y), 0, "25 % at ({x}, {y})");
+        let (x, y) = point(0.75, middle);
+        assert_eq!(canvas.get(x, y), 255, "75 % at ({x}, {y})");
+    }
+
+    #[test]
+    fn a_bar_draws_the_ticks_it_covers_in_white() {
+        let face = draw(Some(blank_face()), Vec::new());
+        let barred = draw(Some(blank_face()), vec![bar(percent!(100))]);
+        let radius = Layout::DEFAULT.radius();
+        let depth = radius..radius + 8.0;
+        let mut ticks = 0;
+        for (x, y) in pixels() {
+            if along(x, y, &depth).is_some_and(|fraction| fraction < 1.0) {
+                let tick = face.get(x, y) == 0;
+                ticks += usize::from(tick);
+                assert_eq!(
+                    barred.get(x, y),
+                    if tick { 255 } else { 0 },
+                    "({x}, {y})"
+                );
+            }
+        }
+        assert!(ticks > 0);
+    }
+
+    #[test]
+    fn an_empty_outside_arc_is_outlined_and_a_full_one_filled() {
+        let inked = |canvas: Canvas| {
+            (0..HEIGHT as i32)
+                .filter(|&y| canvas.get(CENTRE, y) == 0)
+                .collect::<Vec<_>>()
+        };
+        let full = inked(draw(None, vec![outside_arc(percent!(100))]));
+        assert_eq!(full.len(), 4);
+        assert_eq!(full[3] - full[0], 3, "contiguous: {full:?}");
+        assert_eq!(
+            inked(draw(None, vec![outside_arc(percent!(0))])),
+            [
+                full[0],
+                full[3]
+            ]
+        );
+    }
+
+    #[test]
+    fn a_number_draws_its_glyphs_from_its_top_left_pixel() {
+        let canvas = draw(None, vec![seven(10, 100)]);
+        let glyph = TextSize::Small.style().glyph('7').unwrap();
+        assert_eq!(canvas.get(10, 100), 0);
+        for (x, y) in pixels() {
+            let ink = usize::try_from(y - 100)
+                .ok()
+                .zip(usize::try_from(x - 10).ok())
+                .and_then(|(row, column)| {
+                    glyph.get(row)?.as_bytes().get(column)
+                })
+                .is_some_and(|&pixel| pixel == b'#');
+            assert_eq!(canvas.get(x, y) == 0, ink, "({x}, {y})");
+        }
+    }
+
+    #[test]
+    fn a_number_past_the_display_edge_is_cut_off() {
+        let canvas = draw(None, vec![seven(198, 0)]);
+        assert_eq!(canvas.get(199, 0), 0);
+        assert!(
+            pixels()
+                .filter(|&(x, _)| x < 198)
+                .all(|(x, y)| canvas.get(x, y) == 255)
+        );
+    }
+
+    #[test]
+    fn later_marks_draw_over_earlier_ones() {
+        // A pixel of the 50 % tick, inside the bar.
+        let (x, y) = (99, 78);
+        assert_eq!(draw(Some(blank_face()), Vec::new()).get(x, y), 0);
+        let number = seven(99, 78);
+        let bar = bar(percent!(100));
+        let over = draw(
+            Some(blank_face()),
+            vec![
+                number.clone(),
+                bar.clone(),
+            ],
+        );
+        assert_eq!(over.get(x, y), 255);
+        let under = draw(
+            Some(blank_face()),
+            vec![
+                bar,
+                number,
+            ],
+        );
+        assert_eq!(under.get(x, y), 0);
+    }
+
+    #[test]
+    fn an_arc_label_follows_the_arc_on_its_far_side_from_the_scale() {
+        let labelled = |side: Side, label: &str| Mark::Arc {
+            side,
+            thickness: thickness!(4),
+            gap: gap!(3),
+            percent: percent!(50),
+            label: FaceText::try_from_str(label).unwrap(),
+        };
+        // Long enough that straight text would end over 15 pixels off the arc.
+        let long = "QUOTA USED THIS MONTH";
+        let half = TextSize::Small.style().height() as f32 / 2.0;
+        let radius = Layout::DEFAULT.radius();
+        let outside = radius + 15.0 + 3.0 + 4.0 + LABEL_GAP + half;
+        for (side, centre) in [
+            (Side::Inside, radius - 3.0 - 4.0 - LABEL_GAP - half),
+            (Side::Outside, outside),
+        ] {
+            let bare = draw(None, vec![labelled(side, "")]);
+            let canvas = draw(None, vec![labelled(side, long)]);
+            let ink: Vec<_> = pixels()
+                .filter(|&(x, y)| canvas.get(x, y) != bare.get(x, y))
+                .collect();
+            assert!(ink.len() > 100, "{side:?}: {} pixels", ink.len());
+            let reach = half * 2.0_f32.sqrt() + 1.0;
+            for (x, y) in &ink {
+                let distance = (*x as f32 - PIVOT.0).hypot(PIVOT.1 - *y as f32);
+                assert!(
+                    (distance - centre).abs() <= reach,
+                    "{side:?}: ({x}, {y}) is {distance} from the pivot, not about {centre}"
+                );
+            }
+            // From the 0 % end of the sweep, which only an inside arc's
+            // label reaches on the display.
+            if side == Side::Inside {
+                let start = point(0.0, centre);
+                let first = ink.iter().map(|&(x, _)| x).min().unwrap();
+                assert!(first.abs_diff(start.0) <= 3, "{first} {start:?}");
+            }
+        }
+    }
+
     #[test]
     fn glyphs_line_up_and_both_fonts_cover_the_same_characters() {
         for (font, height) in [

@@ -16,13 +16,24 @@ use vu1ctl::os::{
     host,
 };
 use vu1ctl::sensors::binding::{
+    ARC_GAP,
+    ARC_THICKNESS,
+    BAR_THICKNESS,
     Backlight,
+    CommandTimeout,
     Defaults,
+    Delta,
     DialBinding,
+    NUMBER_DECIMALS,
+    PollInterval,
+    RedrawInterval,
     Rule,
     Scale,
     ScaleSetting,
     SensorValue,
+    Settings,
+    Sink,
+    SourceBinding,
 };
 use vu1ctl::sensors::config::{
     Config,
@@ -33,12 +44,23 @@ use vu1ctl::sensors::config_store::{
     self,
     Saved,
 };
+use vu1ctl::sensors::face::{
+    Column,
+    Mark,
+    Row,
+    Side,
+    TextSize,
+};
 use vu1ctl::sensors::input::{
     External,
     Input,
 };
 use vu1ctl::sensors::lhm::LhmUrl;
-use vu1ctl::sensors::matching::DialMatch;
+use vu1ctl::sensors::matching::{
+    DialMatch,
+    DialRef,
+    EntryName,
+};
 use vu1ctl::serial::backlight::{
     ColorChannel,
     Rgb,
@@ -74,10 +96,8 @@ interval_ms = 500                      # 200..=60000
 # sysfs_root = "/sys"
 
 [[dial]]
+name = "cpu"
 uid = "000102030405060708090a0b"
-sensor = "k10temp-pci-00c3/temp1_input"
-min = 30.0
-max = 90.0
 backlight = "rules"                    # "none" | "fixed" | "rules"
 fixed = { red = 0, green = 0, blue = 255 }  # rules fallback
 rules = [
@@ -85,10 +105,25 @@ rules = [
   { up_to = 85,  red = 255, green = 128, blue = 0 },
   { up_to = 100, red = 255, green = 0,   blue = 0 },
 ]
+
+[[dial.source]]
+sensor = "k10temp-pci-00c3/temp1_input"
+min = 30.0
+max = 90.0
 "#;
 
 fn uid(text: &str) -> DialUid {
     text.parse().unwrap()
+}
+fn name(text: &str) -> EntryName {
+    text.parse().unwrap()
+}
+/// An entry named `entry` for `dial`, with nothing else set.
+fn entry(
+    entry: &str,
+    dial: &str,
+) -> DialBinding {
+    DialBinding::new(name(entry), dial.parse().unwrap())
 }
 fn percent(value: u8) -> Percent {
     Percent::try_make(value).unwrap()
@@ -117,6 +152,13 @@ fn scale(
 ) -> Scale {
     Scale::new(value(min), value(max)).unwrap()
 }
+/// The CPU sensor on `min..max`, driving the needle.
+fn needle(
+    min: f64,
+    max: f64,
+) -> SourceBinding {
+    SourceBinding::new(sensor(), ScaleSetting::Fixed(scale(min, max)))
+}
 fn plan_rules() -> Vec<Rule> {
     vec![
         Rule {
@@ -133,6 +175,20 @@ fn plan_rules() -> Vec<Rule> {
         },
     ]
 }
+/// Needle percent and colour of `binding` with `readings`, one per source.
+fn evaluate(
+    binding: &DialBinding,
+    readings: &[Option<SensorValue>],
+    defaults: Defaults,
+) -> (Option<Percent>, Option<Rgb>) {
+    let values: Vec<_> = binding
+        .sources
+        .iter()
+        .zip(readings)
+        .map(|(source, value)| (*value, source.scale_for(*value)))
+        .collect();
+    binding.evaluate(binding.shown(&values).needle, defaults)
+}
 
 #[test]
 fn plan_example_parses_and_round_trips() {
@@ -146,14 +202,15 @@ fn plan_example_parses_and_round_trips() {
         ),
         ("sensors".as_ref(), Duration::from_secs(2), "/sys".as_ref())
     );
-    let expected = DialBinding::new(
-        uid(UID),
-        Some((sensor(), ScaleSetting::Fixed(scale(30.0, 90.0)))),
-        Backlight::rules(plan_rules(), Some(rgb(0, 0, 255))).unwrap(),
-    )
-    .unwrap();
+    let expected = DialBinding {
+        backlight: Backlight::rules(plan_rules(), Some(rgb(0, 0, 255)))
+            .unwrap(),
+        sources: vec![needle(30.0, 90.0)],
+        ..entry("cpu", UID)
+    };
     assert_eq!(config.dials, std::slice::from_ref(&expected));
     assert_eq!(config.binding(uid(UID)), Some(&expected));
+    assert_eq!(config.named(&name("cpu")), Some(&expected));
 
     let dir = TempDir::new("roundtrip");
     let path = dir.0.join("nested/vu1/vu1.toml");
@@ -173,25 +230,20 @@ fn plan_example_parses_and_round_trips() {
         edited.lhm_url =
             LhmUrl::try_from_str("http://192.168.1.2:8086/data.json").unwrap();
     }
-    edited.set_binding(
-        DialBinding::new(
-            uid("ffffffffffffffffffffffff"),
-            None,
-            Backlight::Fixed(rgb(1, 2, 3)),
-        )
-        .unwrap(),
-    );
-    edited.set_binding(
-        DialBinding::new(
-            uid("aaaaaaaaaaaaaaaaaaaaaaaa"),
-            Some((
+    edited.set_binding(DialBinding {
+        backlight: Backlight::Fixed(rgb(1, 2, 3)),
+        ..entry("lamp", "ffffffffffffffffffffffff")
+    });
+    edited.set_binding(DialBinding {
+        backlight: Backlight::None,
+        sources: vec![
+            SourceBinding::new(
                 Input::Sensor("nct6798-isa-0290/fan1_input".parse().unwrap()),
                 ScaleSetting::Fixed(scale(2000.0, 0.0)),
-            )),
-            Backlight::None,
-        )
-        .unwrap(),
-    );
+            ),
+        ],
+        ..entry("fan", "aaaaaaaaaaaaaaaaaaaaaaaa")
+    });
     config_store::save(&path, &edited).unwrap();
     assert_eq!(Config::load(&path).unwrap(), edited);
     assert_eq!(Config::load_or_default(&path).unwrap(), edited);
@@ -207,34 +259,51 @@ fn plan_example_parses_and_round_trips() {
     left.sort();
     assert_eq!(left, ["vu1.toml"], "no temporary files left behind");
 
-    // set_binding replaces in place; remove keeps the order of the rest.
-    let replacement =
-        DialBinding::new(uid(UID), None, Backlight::None).unwrap();
+    // set_binding replaces the entry of that name in place; remove keeps the
+    // order of the rest.
+    let replacement = DialBinding {
+        backlight: Backlight::None,
+        ..entry("cpu", UID)
+    };
     edited.set_binding(replacement.clone());
-    assert_eq!(
-        edited
+    let names = |config: &Config| {
+        config
             .dials
             .iter()
-            .map(|d| d.uid.to_string())
-            .collect::<Vec<_>>(),
+            .map(|d| d.name.to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        names(&edited),
         [
-            UID,
-            "ffffffffffffffffffffffff",
-            "aaaaaaaaaaaaaaaaaaaaaaaa"
+            "cpu",
+            "lamp",
+            "fan"
         ]
     );
     assert_eq!(edited.binding(uid(UID)), Some(&replacement));
-    assert!(edited.remove(&uid("ffffffffffffffffffffffff").into()));
-    assert!(!edited.remove(&uid("ffffffffffffffffffffffff").into()));
+    assert!(edited.remove(&name("lamp")));
+    assert!(!edited.remove(&name("lamp")));
     assert_eq!(
-        edited
-            .dials
-            .iter()
-            .map(|d| d.uid.to_string())
-            .collect::<Vec<_>>(),
+        names(&edited),
         [
-            UID,
-            "aaaaaaaaaaaaaaaaaaaaaaaa"
+            "cpu",
+            "fan"
+        ]
+    );
+    // replace may rename an entry, keeping its place.
+    assert!(edited.replace(
+        &name("cpu"),
+        DialBinding {
+            name: name("processor"),
+            ..replacement
+        }
+    ));
+    assert_eq!(
+        names(&edited),
+        [
+            "processor",
+            "fan"
         ]
     );
     config_store::save(&path, &edited).unwrap();
@@ -259,24 +328,22 @@ fn defaults_and_missing_files() {
     );
     assert!(defaults.dials.is_empty());
     assert_eq!(Config::parse("version = 1\n").unwrap(), Config::default());
-    let config = Config::parse(&format!("version = 1\n[[dial]]\nuid = \"{UID}\"\nbacklight = \"fixed\"\nfixed = {{ red = 1, green = 2, blue = 3 }}\n")).unwrap();
+    let config = Config::parse(&format!("version = 1\n[[dial]]\nname = \"lamp\"\nuid = \"{UID}\"\nbacklight = \"fixed\"\nfixed = {{ red = 1, green = 2, blue = 3 }}\n")).unwrap();
     assert_eq!(config.dials[0].backlight, Backlight::Fixed(rgb(1, 2, 3)));
-    assert!(Config::parse(&format!("version = 1\n[[dial]]\nuid = \"{UID}\"\nbacklight = \"fixed\"\nfixed = {{ red = 1, green = 2, blue = 3, white = 4 }}\n")).is_err(), "the unlit white channel is not configurable");
-    let config = Config::parse(&format!("version = 1\n[[dial]]\nuid = \"{UID}\"\nsensor = \"k10temp-pci-00c3/temp1_input\"\nmin = 30\nmax = 90\n")).unwrap();
+    assert!(Config::parse(&format!("version = 1\n[[dial]]\nname = \"lamp\"\nuid = \"{UID}\"\nbacklight = \"fixed\"\nfixed = {{ red = 1, green = 2, blue = 3, white = 4 }}\n")).is_err(), "the unlit white channel is not configurable");
+    let config = Config::parse(&format!("version = 1\n[[dial]]\nname = \"cpu\"\nuid = \"{UID}\"\n[[dial.source]]\nsensor = \"k10temp-pci-00c3/temp1_input\"\nmin = 30\nmax = 90\n")).unwrap();
     assert_eq!(
         config.dials[0],
-        DialBinding::new(
-            uid(UID),
-            Some((sensor(), ScaleSetting::Fixed(scale(30.0, 90.0)))),
-            Backlight::Inherit
-        )
-        .unwrap(),
-        "integers are accepted; without a backlight key the dial inherits"
+        DialBinding {
+            sources: vec![needle(30.0, 90.0)],
+            ..entry("cpu", UID)
+        },
+        "integers are accepted; without a sink the source drives the needle; without a backlight key the dial inherits"
     );
-    let config = Config::parse(&format!("version = 1\n[[dial]]\nuid = \"{UID}\"\nsensor = \"k10temp-pci-00c3/temp1_input\"\n")).unwrap();
+    let config = Config::parse(&format!("version = 1\n[[dial]]\nname = \"cpu\"\nuid = \"{UID}\"\n[[dial.source]]\nsensor = \"k10temp-pci-00c3/temp1_input\"\n")).unwrap();
     assert_eq!(
-        config.dials[0].input,
-        Some((sensor(), ScaleSetting::Current)),
+        config.dials[0].sources[0].scale,
+        ScaleSetting::Current,
         "without min and max the range comes from the reading"
     );
 
@@ -312,13 +379,21 @@ fn defaults_and_missing_files() {
 #[test]
 fn invalid_configurations_are_rejected() {
     let dial = |body: &str| {
-        format!("version = 1\n[[dial]]\nuid = \"{UID}\"\n{body}\n")
+        format!(
+            "version = 1\n[[dial]]\nname = \"cpu\"\nuid = \"{UID}\"\n{body}\n"
+        )
+    };
+    // `dial` keys, then a source with `source` keys.
+    let sourced = |body: &str, source: &str| {
+        dial(&format!("{body}\n[[dial.source]]\n{source}"))
     };
     let bound = |body: &str| {
-        dial(&format!(
-            "sensor = \"k10temp-pci-00c3/temp1_input\"\nmin = 30.0\nmax = 90.0\n{body}"
-        ))
+        sourced(
+            body,
+            "sensor = \"k10temp-pci-00c3/temp1_input\"\nmin = 30.0\nmax = 90.0",
+        )
     };
+    let source = |body: &str| sourced("", body);
     let cases = [
         ("missing version", String::new()),
         ("version 2", "version = 2\n".into()),
@@ -351,7 +426,45 @@ fn invalid_configurations_are_rejected() {
             "version = 1\nsource = \"libsensors\"\n".into(),
         ),
         ("unknown top-level key", "version = 1\nport = 1\n".into()),
-        ("unknown dial key", dial("name = \"cpu\"")),
+        (
+            "an [aliases] table",
+            format!("version = 1\n[aliases]\ncpu = \"{UID}\"\n"),
+        ),
+        ("unknown dial key", dial("label = \"cpu\"")),
+        ("unknown source key", source("label = \"cpu\"")),
+        (
+            "missing name",
+            format!("version = 1\n[[dial]]\nuid = \"{UID}\"\n"),
+        ),
+        (
+            "missing uid",
+            "version = 1\n[[dial]]\nname = \"cpu\"\n".into(),
+        ),
+        (
+            "capitals in a name",
+            format!("version = 1\n[[dial]]\nname = \"Cpu\"\nuid = \"{UID}\"\n"),
+        ),
+        (
+            "a name starting with a digit",
+            format!("version = 1\n[[dial]]\nname = \"1cpu\"\nuid = \"{UID}\"\n"),
+        ),
+        (
+            "a name with a hyphen",
+            format!("version = 1\n[[dial]]\nname = \"cpu-temp\"\nuid = \"{UID}\"\n"),
+        ),
+        (
+            "a name that reads as a UID",
+            format!(
+                "version = 1\n[[dial]]\nname = \"abcdef0102030405060708ab\"\nuid = \"{UID}\"\n"
+            ),
+        ),
+        (
+            "a name over 32 characters",
+            format!(
+                "version = 1\n[[dial]]\nname = \"{}\"\nuid = \"{UID}\"\n",
+                "a".repeat(33)
+            ),
+        ),
         (
             "unknown colour key",
             dial(
@@ -364,48 +477,67 @@ fn invalid_configurations_are_rejected() {
                 "backlight = \"rules\"\nrules = [{ up_to = 10, red = 1, green = 2, blue = 3, below = 1 }]",
             ),
         ),
-        ("bad uid", "version = 1\n[[dial]]\nuid = \"0001\"\n".into()),
+        (
+            "bad uid",
+            "version = 1\n[[dial]]\nname = \"cpu\"\nuid = \"0001\"\n".into(),
+        ),
         (
             "duplicate uid",
             format!(
-                "version = 1\n[[dial]]\nuid = \"{UID}\"\n[[dial]]\nuid = \"{}\"\n",
+                "version = 1\n[[dial]]\nname = \"cpu\"\nuid = \"{UID}\"\n[[dial]]\nname = \"gpu\"\nuid = \"{}\"\n",
                 UID.to_uppercase()
             ),
         ),
         (
+            "duplicate name",
+            format!(
+                "version = 1\n[[dial]]\nname = \"cpu\"\nuid = \"{UID}\"\n[[dial]]\nname = \"cpu\"\nuid = \"ffffffffffffffffffffffff\"\n"
+            ),
+        ),
+        (
             "sensor without chip",
-            dial("sensor = \"temp1_input\"\nmin = 0\nmax = 1"),
+            source("sensor = \"temp1_input\"\nmin = 0\nmax = 1"),
         ),
         (
             "unknown subfeature",
-            dial("sensor = \"k10temp-pci-00c3/temp1_bogus\"\nmin = 0\nmax = 1"),
+            source("sensor = \"k10temp-pci-00c3/temp1_bogus\"\nmin = 0\nmax = 1"),
         ),
         (
             "blank in chip",
-            dial("sensor = \"k10 temp/temp1_input\"\nmin = 0\nmax = 1"),
+            source("sensor = \"k10 temp/temp1_input\"\nmin = 0\nmax = 1"),
         ),
         (
             "min without max",
-            dial("sensor = \"k10temp-pci-00c3/temp1_input\"\nmin = 0"),
+            source("sensor = \"k10temp-pci-00c3/temp1_input\"\nmin = 0"),
         ),
-        ("scale without sensor", dial("min = 0\nmax = 1")),
+        ("a source without an input", source("min = 0\nmax = 1")),
+        (
+            "a range on the dial without an input",
+            dial("min = 0\nmax = 1"),
+        ),
+        (
+            "a sink on the dial",
+            dial(
+                "sensor = \"k10temp-pci-00c3/temp1_input\"\nsink = { kind = \"bar\" }",
+            ),
+        ),
         (
             "max without min",
-            dial("sensor = \"k10temp-pci-00c3/temp1_input\"\nmax = 1"),
+            source("sensor = \"k10temp-pci-00c3/temp1_input\"\nmax = 1"),
         ),
         (
             "min equals max",
-            dial("sensor = \"k10temp-pci-00c3/temp1_input\"\nmin = 5\nmax = 5"),
+            source("sensor = \"k10temp-pci-00c3/temp1_input\"\nmin = 5\nmax = 5"),
         ),
         (
             "nan scale",
-            dial(
+            source(
                 "sensor = \"k10temp-pci-00c3/temp1_input\"\nmin = nan\nmax = 5",
             ),
         ),
         (
             "infinite scale",
-            dial(
+            source(
                 "sensor = \"k10temp-pci-00c3/temp1_input\"\nmin = 0\nmax = inf",
             ),
         ),
@@ -429,7 +561,7 @@ fn invalid_configurations_are_rejected() {
             "none with colour",
             dial("backlight = \"none\"\nfixed = { red = 1, green = 2, blue = 3 }"),
         ),
-        ("value with a sensor", bound("value = 50")),
+        ("value with a needle source", bound("value = 50")),
         ("value above 100", dial("value = 101")),
         ("default value above 100", "version = 1\ndefault_value = 101\n".into()),
         (
@@ -478,10 +610,58 @@ fn invalid_configurations_are_rejected() {
             dial("backlight = \"fixed\"\nfixed = { red = 1, green = 2 }"),
         ),
         (
-            "rules without sensor",
+            "rules without a source",
             dial(
                 "backlight = \"rules\"\nrules = [{ up_to = 10, red = 1, green = 2, blue = 3 }]",
             ),
+        ),
+        (
+            "rules with only a bar source",
+            sourced(
+                "backlight = \"rules\"\nrules = [{ up_to = 10, red = 1, green = 2, blue = 3 }]",
+                "sensor = \"k10temp-pci-00c3/temp1_input\"\nmin = 0\nmax = 1\nsink = { kind = \"bar\" }",
+            ),
+        ),
+        ("a poll interval without a source", dial("poll_interval_ms = 2000")),
+        ("a delta without a source", dial("delta = 2")),
+        (
+            "a redraw interval without a source",
+            dial("redraw_interval_ms = 1000"),
+        ),
+        (
+            "a redraw interval over a day",
+            bound("redraw_interval_ms = 86400001"),
+        ),
+        ("a negative delta", bound("delta = -1")),
+        ("a delta over 100 %", bound("delta = \"150%\"")),
+        ("a delta that is no number", bound("delta = \"lots\"")),
+        (
+            "an unknown sink",
+            source("sensor = \"k10temp-pci-00c3/temp1_input\"\nsink = { kind = \"dial\" }"),
+        ),
+        (
+            "a number without its place",
+            source("sensor = \"k10temp-pci-00c3/temp1_input\"\nsink = { kind = \"number\", x = 10 }"),
+        ),
+        (
+            "a number off the display",
+            source("sensor = \"k10temp-pci-00c3/temp1_input\"\nsink = { kind = \"number\", x = 200, y = 0 }"),
+        ),
+        (
+            "a bar with a gap",
+            source("sensor = \"k10temp-pci-00c3/temp1_input\"\nsink = { kind = \"bar\", gap = 1 }"),
+        ),
+        (
+            "a bar of thickness 0",
+            source("sensor = \"k10temp-pci-00c3/temp1_input\"\nsink = { kind = \"bar\", thickness = 0 }"),
+        ),
+        (
+            "a needle with a thickness",
+            source("sensor = \"k10temp-pci-00c3/temp1_input\"\nsink = { kind = \"needle\", thickness = 1 }"),
+        ),
+        (
+            "seven decimals",
+            source("sensor = \"k10temp-pci-00c3/temp1_input\"\nsink = { kind = \"number\", x = 1, y = 1, decimals = 7 }"),
         ),
         ("not toml", "version = = 1".into()),
     ];
@@ -546,9 +726,9 @@ fn invalid_configurations_are_rejected() {
 
 #[test]
 fn rejected_values_say_why() {
-    let sensor = format!(
-        "version = 1\n[[dial]]\nuid = \"{UID}\"\nsensor = \"k10temp-pci-00c3/temp1_input\"\nmin = 1.0\nmax = 2.0\n"
-    );
+    let dial =
+        format!("version = 1\n[[dial]]\nname = \"cpu\"\nuid = \"{UID}\"\n");
+    let source = "[[dial.source]]\nsensor = \"k10temp-pci-00c3/temp1_input\"\nmin = 1.0\nmax = 2.0\n";
     for (text, why) in [
         (
             "version = 1\ndefault_value = 150\n".to_owned(),
@@ -567,14 +747,40 @@ fn rejected_values_say_why() {
             "arc_diameter 300+ takes the inherited 290 out of range: arc diameter 590 is outside 200–450",
         ),
         (
-            format!("{sensor}face = {{ title = \"a~b\" }}\n"),
+            format!("{dial}face = {{ title = \"a~b\" }}\n{source}"),
             "contains `~`, which the face lettering cannot draw",
         ),
         (
             format!(
-                "{sensor}auto_range = {{ window_ms = 10000, settle_ms = 5000, min_zoom = 0.0 }}\n"
+                "{dial}{source}auto_range = {{ window_ms = 10000, settle_ms = 5000, min_zoom = 0.0 }}\n"
             ),
             "Span: value not in",
+        ),
+        (
+            format!("version = 1\n[[dial]]\nname = \"Cpu\"\nuid = \"{UID}\"\n"),
+            "\"Cpu\" is not a dial name",
+        ),
+        (
+            format!(
+                "{dial}[[dial]]\nname = \"cpu\"\nuid = \"ffffffffffffffffffffffff\"\n"
+            ),
+            "dial cpu is configured more than once",
+        ),
+        (
+            format!("{dial}value = 50\n{source}"),
+            "dial cpu: value is for a dial without a needle source",
+        ),
+        (
+            format!(
+                "{dial}backlight = \"rules\"\nrules = [{{ up_to = 10, red = 1, green = 2, blue = 3 }}]\n"
+            ),
+            "dial cpu: backlight rules need a needle source",
+        ),
+        (
+            format!(
+                "{dial}{source}[[dial.source]]\nsensor = \"k10temp-pci-00c3/temp1_input\"\ntimeout_ms = 1000\n"
+            ),
+            "dial cpu: source 2:",
         ),
     ] {
         let error = Config::parse(&text).expect_err(why);
@@ -742,48 +948,67 @@ fn backlight_rules_follow_find_threshold() {
         .is_err()
     );
 
+    let ruled = |sources: Vec<SourceBinding>| DialBinding {
+        backlight: rules.clone(),
+        sources,
+        ..entry("cpu", UID)
+    };
+    assert!(ruled(Vec::new()).checked().is_err(), "rules need a needle");
+    let bar = SourceBinding {
+        sink: Sink::Bar {
+            thickness: BAR_THICKNESS,
+        },
+        ..needle(30.0, 90.0)
+    };
     assert!(
-        DialBinding::new(uid(UID), None, rules.clone()).is_err(),
-        "rules need a sensor"
+        ruled(vec![bar.clone()]).checked().is_err(),
+        "a bar does not drive the needle the rules follow"
     );
-    let binding = DialBinding::new(
-        uid(UID),
-        Some((sensor(), ScaleSetting::Fixed(scale(30.0, 90.0)))),
-        rules.clone(),
-    )
+    let binding = ruled(vec![
+        needle(30.0, 90.0),
+        bar,
+    ])
+    .checked()
     .unwrap();
-    let evaluate = |binding: &DialBinding, reading: Option<SensorValue>| {
-        binding.evaluate_with(
-            binding.scale_for(reading),
-            reading,
-            Defaults::default(),
-        )
+    let defaults = Defaults::default();
+    let both = |v: f64| {
+        [
+            Some(value(v)),
+            Some(value(v)),
+        ]
     };
     assert_eq!(
-        evaluate(&binding, Some(value(66.0))),
+        evaluate(&binding, &both(66.0), defaults),
         (Some(percent(60)), Some(green))
     );
     assert_eq!(
-        evaluate(&binding, Some(value(66.7))),
+        evaluate(&binding, &both(66.7), defaults),
         (Some(percent(61)), Some(orange))
     );
     assert_eq!(
-        evaluate(&binding, Some(value(200.0))),
+        evaluate(&binding, &both(200.0), defaults),
         (Some(percent(100)), Some(red))
     );
-    assert_eq!(evaluate(&binding, None), (None, None));
-    let fixed_only =
-        DialBinding::new(uid(UID), None, Backlight::Fixed(red)).unwrap();
-    assert_eq!(evaluate(&fixed_only, Some(value(50.0))), (None, Some(red)));
+    assert_eq!(
+        evaluate(
+            &binding,
+            &[
+                None,
+                None
+            ],
+            defaults
+        ),
+        (None, None)
+    );
+    let fixed_only = DialBinding {
+        backlight: Backlight::Fixed(red),
+        ..entry("lamp", UID)
+    };
+    assert_eq!(evaluate(&fixed_only, &[], defaults), (None, Some(red)));
 
     // Without min/max the range is the reading ± 10 %, widened to whole numbers
     // whose span is a multiple of 4 so the 25 %, 50 % and 75 % numbers are whole.
-    let current = DialBinding::new(
-        uid(UID),
-        Some((sensor(), ScaleSetting::Current)),
-        rules,
-    )
-    .unwrap();
+    let current = SourceBinding::new(sensor(), ScaleSetting::Current);
     assert_eq!(
         current.scale_for(Some(value(60.0))),
         Some(scale(54.0, 66.0))
@@ -803,6 +1028,71 @@ fn backlight_rules_follow_find_threshold() {
     assert_eq!(current.scale_for(Some(value(0.3))), Some(scale(-2.0, 2.0)));
     assert_eq!(current.scale_for(Some(value(0.0))), None);
     assert_eq!(current.scale_for(None), None);
+}
+
+#[test]
+fn the_last_needle_source_with_a_reading_drives_the_needle() {
+    let first = needle(0.0, 100.0);
+    let second = SourceBinding {
+        input: Input::External(External::file("/x".into(), None).unwrap()),
+        ..needle(0.0, 10.0)
+    };
+    let arc = SourceBinding {
+        sink: Sink::Arc {
+            side: Side::Outside,
+            thickness: ARC_THICKNESS,
+            gap: ARC_GAP,
+            label: Default::default(),
+        },
+        ..needle(0.0, 200.0)
+    };
+    let binding = DialBinding {
+        sources: vec![
+            first,
+            arc,
+            second,
+        ],
+        ..entry("cpu", UID)
+    }
+    .checked()
+    .unwrap();
+    let shown = |readings: [Option<f64>; 3]| {
+        let values: Vec<_> = binding
+            .sources
+            .iter()
+            .zip(readings)
+            .map(|(source, reading)| {
+                let reading = reading.map(value);
+                (reading, source.scale_for(reading))
+            })
+            .collect();
+        binding.shown(&values)
+    };
+    let all = shown([
+        Some(30.0),
+        Some(50.0),
+        Some(5.0),
+    ]);
+    assert_eq!(
+        (all.needle, all.scale),
+        (Some(percent(50)), Some(scale(0.0, 10.0))),
+        "the later needle source wins and labels the face"
+    );
+    assert!(
+        matches!(all.marks[..], [Mark::Arc { percent: p, side: Side::Outside, .. }] if p == percent(25)),
+        "{:?}",
+        all.marks
+    );
+    let failing = shown([
+        Some(30.0),
+        None,
+        None,
+    ]);
+    assert_eq!(
+        (failing.needle, failing.scale, failing.marks.len()),
+        (Some(percent(30)), Some(scale(0.0, 100.0)), 0),
+        "a failing source leaves the needle to the one before it"
+    );
 }
 
 #[test]
@@ -856,9 +1146,12 @@ fn saves_keep_the_previous_version_as_a_backup() {
 fn defaults_and_fixed_values_round_trip_and_dials_inherit_them() {
     let text = format!(
         "version = 1\ndefault_value = 30\ndefault_backlight = {{ red = 255, green = 255, blue = 0 }}\n\n\
-         [[dial]]\nuid = \"{UID}\"\nvalue = 70\n\n\
-         [[dial]]\nuid = \"ffffffffffffffffffffffff\"\nbacklight = \"none\"\n\n\
-         [[dial]]\nuid = \"aaaaaaaaaaaaaaaaaaaaaaaa\"\nsensor = \"k10temp-pci-00c3/temp1_input\"\nmin = 30\nmax = 90\n"
+         [[dial]]\nname = \"own\"\nuid = \"{UID}\"\nvalue = 70\n\n\
+         [[dial]]\nname = \"dark\"\nuid = \"ffffffffffffffffffffffff\"\nbacklight = \"none\"\n\n\
+         [[dial]]\nname = \"bound\"\nuid = \"aaaaaaaaaaaaaaaaaaaaaaaa\"\n\
+         [[dial.source]]\nsensor = \"k10temp-pci-00c3/temp1_input\"\nmin = 30\nmax = 90\n\n\
+         [[dial]]\nname = \"barred\"\nuid = \"bbbbbbbbbbbbbbbbbbbbbbbb\"\nvalue = 10\n\
+         [[dial.source]]\nsensor = \"k10temp-pci-00c3/temp1_input\"\nmin = 30\nmax = 90\nsink = {{ kind = \"bar\" }}\n"
     );
     let config = Config::parse(&text).unwrap();
     let yellow = rgb(255, 255, 0);
@@ -873,34 +1166,37 @@ fn defaults_and_fixed_values_round_trip_and_dials_inherit_them() {
         own,
         dark,
         bound,
+        barred,
     ] = &config.dials[..]
     else {
-        panic!("three dials: {:?}", config.dials);
+        panic!("four dials: {:?}", config.dials);
     };
     assert_eq!(
         (own.value, &own.backlight),
         (Some(percent(70)), &Backlight::Inherit),
         "a missing backlight key inherits"
     );
-    let evaluate = |binding: &DialBinding, reading: Option<SensorValue>| {
-        binding.evaluate_with(
-            binding.scale_for(reading),
-            reading,
-            config.defaults,
-        )
-    };
-    assert_eq!(evaluate(own, None), (Some(percent(70)), Some(yellow)));
+    let defaults = config.defaults;
     assert_eq!(
-        evaluate(dark, None),
+        evaluate(own, &[], defaults),
+        (Some(percent(70)), Some(yellow))
+    );
+    assert_eq!(
+        evaluate(dark, &[], defaults),
         (Some(percent(30)), None),
         "the default value; \"none\" keeps the default colour away"
     );
     assert_eq!(
-        evaluate(bound, Some(value(60.0))),
+        evaluate(bound, &[Some(value(60.0))], defaults),
         (Some(percent(50)), Some(yellow)),
-        "a sensor drives the needle, not the default value"
+        "a needle source drives the needle, not the default value"
     );
-    assert_eq!(evaluate(bound, None), (None, Some(yellow)));
+    assert_eq!(evaluate(bound, &[None], defaults), (None, Some(yellow)));
+    assert_eq!(
+        evaluate(barred, &[Some(value(60.0))], defaults),
+        (Some(percent(10)), Some(yellow)),
+        "a dial whose sources draw on the display keeps its own value"
+    );
     assert_eq!(Config::parse(&config.to_toml().unwrap()).unwrap(), config);
 
     let mut plain = Config::default();
@@ -908,12 +1204,10 @@ fn defaults_and_fixed_values_round_trip_and_dials_inherit_them() {
         !plain.to_toml().unwrap().contains("default_"),
         "unset defaults are left out"
     );
-    plain.set_binding(
-        DialBinding::new(uid(UID), None, Backlight::Inherit)
-            .unwrap()
-            .with_value(Some(percent(5)))
-            .unwrap(),
-    );
+    plain.set_binding(DialBinding {
+        value: Some(percent(5)),
+        ..entry("own", UID)
+    });
     let written = plain.to_toml().unwrap();
     assert!(
         !written.contains("backlight"),
@@ -921,10 +1215,17 @@ fn defaults_and_fixed_values_round_trip_and_dials_inherit_them() {
     );
     assert_eq!(Config::parse(&written).unwrap(), plain);
 
-    let error = bound.clone().with_value(Some(percent(5))).unwrap_err();
+    let error = DialBinding {
+        value: Some(percent(5)),
+        ..bound.clone()
+    }
+    .checked()
+    .unwrap_err();
     assert!(
-        error.message.contains("unbind it first"),
-        "a fixed value excludes an input: {error}"
+        error
+            .message
+            .contains("value is for a dial without a needle source"),
+        "a fixed value excludes a needle source: {error}"
     );
 }
 
@@ -934,22 +1235,20 @@ fn dials_without_an_entry_go_dark_unless_told_to_take_the_defaults() {
     let shown = |unconfigured: &str| {
         let config = Config::parse(&format!(
             "version = 1\n{unconfigured}default_value = 30\ndefault_backlight = {{ red = 255, green = 255, blue = 255 }}\n\n\
-             [[dial]]\nuid = \"{UID}\"\nvalue = 70\n"
+             [[dial]]\nname = \"own\"\nuid = \"{UID}\"\nvalue = 70\n"
         ))
         .unwrap();
         assert!(
-            config.unconfigured_binding(uid(UID)).is_none(),
+            config.unconfigured(uid(UID)).is_none(),
             "a dial with an entry"
         );
         assert_eq!(Config::parse(&config.to_toml().unwrap()).unwrap(), config);
-        config
-            .unconfigured_binding(other)
-            .map(|binding| binding.evaluate_with(None, None, config.defaults))
+        config.unconfigured(other)
     };
-    assert_eq!(shown(""), Some((Some(percent(0)), Some(rgb(0, 0, 0)))));
+    assert_eq!(shown(""), Some((percent(0), rgb(0, 0, 0))));
     assert_eq!(
         shown("unconfigured = \"defaults\"\n"),
-        Some((Some(percent(30)), Some(rgb(255, 255, 255))))
+        Some((percent(30), rgb(255, 255, 255)))
     );
     assert_eq!(shown("unconfigured = \"leave\"\n"), None);
 }
@@ -1024,8 +1323,11 @@ fn colours_are_names_in_any_case_or_three_channels() {
 #[test]
 #[cfg(feature = "source_json")]
 fn commands_and_files_are_inputs_and_round_trip() {
-    let dial =
-        |n: u8, body: &str| format!("[[dial]]\nuid = \"{n:024}\"\n{body}\n");
+    let dial = |n: u8, body: &str| {
+        format!(
+            "[[dial]]\nname = \"d{n}\"\nuid = \"{n:024}\"\n[[dial.source]]\n{body}\n"
+        )
+    };
     let text = format!(
         "version = 1\n{}{}{}",
         dial(
@@ -1039,11 +1341,12 @@ fn commands_and_files_are_inputs_and_round_trip() {
         ),
     );
     let config = Config::parse(&text).unwrap();
-    assert!(config.dials[2].debug);
+    let third = &config.dials[2];
+    assert!(third.settings_of(&third.sources[0]).debug() && !third.debug());
     let inputs: Vec<_> = config
         .dials
         .iter()
-        .map(|dial| dial.input.clone().unwrap())
+        .map(|dial| (dial.sources[0].input.clone(), dial.sources[0].scale))
         .collect();
     assert_eq!(
         inputs,
@@ -1116,46 +1419,216 @@ fn commands_and_files_are_inputs_and_round_trip() {
 }
 
 #[test]
-fn a_dial_timeout_bounds_its_command_beyond_the_tick() {
-    let config = |body: &str| {
+fn a_timeout_bounds_its_command_beyond_the_tick() {
+    let config = |dial: &str, source: &str| {
         Config::parse(&format!(
-            "version = 1\ninterval_ms = 200\nsensors_timeout_ms = 2000\n[[dial]]\nuid = \"{UID}\"\n{body}\n"
+            "version = 1\ninterval_ms = 200\nsensors_timeout_ms = 2000\n[[dial]]\nname = \"cpu\"\nuid = \"{UID}\"\n{dial}\n[[dial.source]]\n{source}\n"
         ))
     };
-    let own = config("command = [\"x\"]\ntimeout_ms = 5000").unwrap();
+    let timeout = |config: &Config| {
+        let dial = &config.dials[0];
+        config.timeout(dial.settings_of(&dial.sources[0]))
+    };
+    let own = config("", "command = [\"x\"]\ntimeout_ms = 5000").unwrap();
     assert_eq!(
-        own.input_timeout(&own.dials[0]),
+        timeout(&own),
         Duration::from_secs(5),
         "not shortened to the tick"
     );
     assert_eq!(Config::parse(&own.to_toml().unwrap()).unwrap(), own);
-    let shared = config("command = [\"x\"]").unwrap();
+    let inherited = config("timeout_ms = 4000", "command = [\"x\"]").unwrap();
+    assert_eq!(timeout(&inherited), Duration::from_secs(4), "the dial's");
+    let shared = config("", "command = [\"x\"]").unwrap();
     assert_eq!(
-        shared.input_timeout(&shared.dials[0]),
+        timeout(&shared),
         Duration::from_millis(200),
         "without one, sensors_timeout_ms shortened to the tick"
     );
-    let gpu = config("preset = \"gpu-temp\"\ntimeout_ms = 100").unwrap();
-    assert_eq!(gpu.input_timeout(&gpu.dials[0]), Duration::from_millis(100));
+    let gpu = config("", "preset = \"gpu-temp\"\ntimeout_ms = 100").unwrap();
+    assert_eq!(timeout(&gpu), Duration::from_millis(100));
     assert_eq!(Config::parse(&gpu.to_toml().unwrap()).unwrap(), gpu);
 
-    for (body, why) in [
-        ("command = [\"x\"]\ntimeout_ms = 99", "too short"),
-        ("command = [\"x\"]\ntimeout_ms = 60001", "too long"),
+    for (dial, source, why) in [
+        ("", "command = [\"x\"]\ntimeout_ms = 99", "too short"),
+        ("", "command = [\"x\"]\ntimeout_ms = 60001", "too long"),
         (
+            "",
             "sensor = \"k10temp-pci-00c3/temp1_input\"\ntimeout_ms = 1000",
             "on a sensor",
         ),
-        ("file = \"/x\"\ntimeout_ms = 1000", "on a file"),
+        ("", "file = \"/x\"\ntimeout_ms = 1000", "on a file"),
         (
+            "",
             "preset = \"cpu-temp\"\ntimeout_ms = 1000",
             "on a sensor preset",
         ),
-        ("timeout_ms = 1000", "without an input"),
+        (
+            "timeout_ms = 1000",
+            "file = \"/x\"",
+            "on a dial without a command",
+        ),
     ] {
-        let error = config(body).expect_err(why);
+        let error = config(dial, source).expect_err(why);
         assert_eq!(error.code, "configuration", "{why}: {error}");
     }
+}
+
+#[test]
+fn sources_inherit_the_dials_settings_and_round_trip() {
+    let config = Config::parse(&format!(
+        "version = 1\n[[dial]]\nname = \"credits\"\nuid = \"{UID}\"\n\
+         debug = true\npoll_interval_ms = 60000\ntimeout_ms = 5000\nredraw_interval_ms = 0\ndelta = 2\n\
+         [[dial.source]]\ncommand = [\"x\"]\nmin = 0\nmax = 100\n\
+         [[dial.source]]\nfile = \"/x\"\nmin = 0\nmax = 200\ndebug = false\npoll_interval_ms = 1000\nredraw_interval_ms = 2500\ndelta = \"5%\"\nsink = {{ kind = \"bar\" }}\n"
+    ))
+    .unwrap();
+    let dial = &config.dials[0];
+    let (first, second) = (&dial.sources[0], &dial.sources[1]);
+    let poll =
+        |ms| Some(PollInterval::try_make(Duration::from_millis(ms)).unwrap());
+    let redraw =
+        |ms| Some(RedrawInterval::try_make(Duration::from_millis(ms)).unwrap());
+    assert_eq!(
+        dial.settings,
+        Settings {
+            debug: Some(true),
+            poll_interval: poll(60_000),
+            timeout: Some(
+                CommandTimeout::try_make(Duration::from_secs(5)).unwrap()
+            ),
+            redraw_interval: redraw(0),
+            delta: Some(Delta::Absolute(2.0)),
+        }
+    );
+    assert_eq!(dial.settings_of(first), dial.settings, "all inherited");
+    let own = dial.settings_of(second);
+    assert_eq!(
+        (
+            own.debug(),
+            own.poll_interval,
+            own.timeout,
+            own.redraw_interval(),
+            own.delta
+        ),
+        (
+            false,
+            poll(1000),
+            dial.settings.timeout,
+            Duration::from_millis(2500),
+            Some(Delta::Percent(5.0))
+        ),
+        "a source's own values win, the rest inherited"
+    );
+    let range = Some(scale(0.0, 200.0));
+    assert_eq!(
+        (
+            dial.settings_of(first).threshold(range),
+            own.threshold(range)
+        ),
+        (2.0, 10.0),
+        "an absolute delta in the reading's unit, a percentage of the range"
+    );
+    assert_eq!(
+        Settings::default().redraw_interval(),
+        Duration::from_secs(5)
+    );
+
+    let text = config.to_toml().unwrap();
+    assert!(
+        text.contains("delta = 2.0") && text.contains("delta = \"5%\""),
+        "{text}"
+    );
+    assert_eq!(Config::parse(&text).unwrap(), config);
+}
+
+#[test]
+fn sinks_round_trip_and_leave_their_defaults_out() {
+    let text = |sinks: &[&str]| {
+        let sources: String = sinks
+            .iter()
+            .map(|sink| {
+                format!(
+                    "[[dial.source]]\nsensor = \"k10temp-pci-00c3/temp1_input\"\nmin = 0\nmax = 100\nsink = {sink}\n"
+                )
+            })
+            .collect();
+        format!(
+            "version = 1\n[[dial]]\nname = \"cpu\"\nuid = \"{UID}\"\n{sources}"
+        )
+    };
+    let defaults = Config::parse(&text(&[
+        "{ kind = \"needle\" }",
+        "{ kind = \"bar\" }",
+        "{ kind = \"arc_below\" }",
+        "{ kind = \"arc_above\" }",
+        "{ kind = \"number\", x = 10, y = 100 }",
+    ]))
+    .unwrap();
+    let sinks: Vec<_> = defaults.dials[0]
+        .sources
+        .iter()
+        .map(|source| source.sink.clone())
+        .collect();
+    assert_eq!(
+        sinks,
+        [
+            Sink::Needle,
+            Sink::Bar {
+                thickness: BAR_THICKNESS
+            },
+            Sink::Arc {
+                side: Side::Inside,
+                thickness: ARC_THICKNESS,
+                gap: ARC_GAP,
+                label: Default::default(),
+            },
+            Sink::Arc {
+                side: Side::Outside,
+                thickness: ARC_THICKNESS,
+                gap: ARC_GAP,
+                label: Default::default(),
+            },
+            Sink::Number {
+                x: Column::try_make(10).unwrap(),
+                y: Row::try_make(100).unwrap(),
+                size: TextSize::Large,
+                decimals: NUMBER_DECIMALS,
+                suffix: Default::default(),
+            },
+        ]
+    );
+    let written = defaults.to_toml().unwrap();
+    for key in [
+        "thickness",
+        "gap",
+        "size",
+        "decimals",
+        "suffix",
+        "label",
+        "\"needle\"",
+    ] {
+        assert!(!written.contains(key), "{key} is a default: {written}");
+    }
+    assert_eq!(Config::parse(&written).unwrap(), defaults);
+
+    let own = Config::parse(&text(&[
+        "{ kind = \"bar\", thickness = 12 }",
+        "{ kind = \"arc_above\", thickness = 2, gap = 0, label = \"swap\" }",
+        "{ kind = \"number\", x = 0, y = 143, size = \"5x7\", decimals = 2, suffix = \"C\" }",
+    ]))
+    .unwrap();
+    let written = own.to_toml().unwrap();
+    for key in [
+        "thickness = 12",
+        "gap = 0",
+        "size = \"5x7\"",
+        "decimals = 2",
+        "suffix = \"C\"",
+        "label = \"swap\"",
+    ] {
+        assert!(written.contains(key), "{key}: {written}");
+    }
+    assert_eq!(Config::parse(&written).unwrap(), own);
 }
 
 #[test]
@@ -1167,8 +1640,7 @@ fn files_read_numbers_or_filtered_json() {
         fs::write(&path, content).unwrap();
         path
     };
-    let read =
-        |external: External| external.read(Duration::from_secs(5), false);
+    let read = |external: External| external.read(Duration::from_secs(5), None);
 
     assert_eq!(
         read(External::file(file("n", " 17\n"), None).unwrap()),
@@ -1215,7 +1687,7 @@ fn files_read_numbers_or_filtered_json() {
     ] {
         let started = std::time::Instant::now();
         assert!(
-            external.read(Duration::from_millis(500), false).is_err(),
+            external.read(Duration::from_millis(500), None).is_err(),
             "{why} gives no reading"
         );
         assert!(
@@ -1228,7 +1700,7 @@ fn files_read_numbers_or_filtered_json() {
 #[test]
 fn critical_ranges_round_trip_without_a_generated_face() {
     let text = format!(
-        "version = 1\n[[dial]]\nuid = \"{UID}\"\ncritical = [\"0..23\", \"32..1112\", \"-2.5..-1.25\", \"7..7\"]\n"
+        "version = 1\n[[dial]]\nname = \"cpu\"\nuid = \"{UID}\"\ncritical = [\"0..23\", \"32..1112\", \"-2.5..-1.25\", \"7..7\"]\n"
     );
     let config = Config::parse(&text).unwrap();
     let ranges = &config.dials[0].critical;
@@ -1280,7 +1752,7 @@ fn critical_ranges_reject_malformed_nonfinite_and_reversed_bounds() {
         "0..1e999",
     ] {
         let text = format!(
-            "version = 1\n[[dial]]\nuid = \"{UID}\"\ncritical = [{range:?}]\n"
+            "version = 1\n[[dial]]\nname = \"cpu\"\nuid = \"{UID}\"\ncritical = [{range:?}]\n"
         );
         let error = Config::parse(&text).unwrap_err();
         assert!(error.message.contains("critical range"), "{range}: {error}");
@@ -1291,30 +1763,44 @@ fn critical_ranges_reject_malformed_nonfinite_and_reversed_bounds() {
         "[true]",
     ] {
         let text = format!(
-            "version = 1\n[[dial]]\nuid = \"{UID}\"\ncritical = {ranges}\n"
+            "version = 1\n[[dial]]\nname = \"cpu\"\nuid = \"{UID}\"\ncritical = {ranges}\n"
         );
         assert!(Config::parse(&text).is_err(), "{ranges}");
     }
 }
 
 #[test]
-fn patterns_and_aliases_pick_the_dials_entries_drive() {
+fn patterns_pick_the_dials_entries_drive() {
     let cpu = uid("aaaaaaaaaaaaaaaaaaaa0001");
     let gpu = uid("aaaaaaaaaaaaaaaaaaaa0002");
     let net = uid("bbbbbbbbbbbbbbbbbbbb0003");
     let config = Config::parse(
-        "version = 1\n\n[aliases]\ncpu = \"aaaaaaaaaaaaaaaaaaaa0001\"\nrest = \"bbbb*\"\n\n\
-         [[dial]]\nuid = \"a:cpu\"\nvalue = 10\n\n\
-         [[dial]]\nuid = \"aaaa*\"\nvalue = 20\n\n\
-         [[dial]]\nuid = \"a:rest\"\nvalue = 30\n",
+        "version = 1\n\n\
+         [[dial]]\nname = \"cpu\"\nuid = \"aaaaaaaaaaaaaaaaaaaa0001\"\nvalue = 10\n\n\
+         [[dial]]\nname = \"gpu\"\nuid = \"aaaa*\"\nvalue = 20\n\n\
+         [[dial]]\nname = \"net\"\nuid = \"bbbb*\"\nvalue = 30\n",
     )
     .unwrap();
-    let text = config.to_toml().unwrap();
-    assert!(text.contains("[aliases]\ncpu = \"aaaaaaaaaaaaaaaaaaaa0001\""));
-    assert_eq!(Config::parse(&text).unwrap(), config);
-    let alias: DialMatch = "a:cpu".parse().unwrap();
-    assert_eq!(config.key_for(cpu), alias);
-    assert_eq!(config.binding(cpu).map(|b| &b.uid), Some(&alias));
+    assert_eq!(Config::parse(&config.to_toml().unwrap()).unwrap(), config);
+    // The command line finds an entry by its name, or by what its uid holds.
+    let found = |text: &str| {
+        config
+            .find(&text.parse::<DialRef>().unwrap())
+            .map(|dial| dial.name.to_string())
+    };
+    assert_eq!(found("gpu").as_deref(), Some("gpu"));
+    assert_eq!(found("aaaa*").as_deref(), Some("gpu"));
+    assert_eq!(found("aaaaaaaaaaaaaaaaaaaa0001").as_deref(), Some("cpu"));
+    assert_eq!(
+        found("aaaaaaaaaaaaaaaaaaaa0002"),
+        None,
+        "a UID a pattern matches"
+    );
+    assert_eq!(found("disk"), None);
+    assert_eq!(
+        config.binding(cpu).map(|b| &b.uid),
+        Some(&DialMatch::Uid(cpu))
+    );
     // The exact entry wins; the pattern takes the one dial left it matches.
     let all = config.resolve(&BTreeSet::from([
         cpu,
@@ -1332,7 +1818,7 @@ fn patterns_and_aliases_pick_the_dials_entries_drive() {
     assert!(all.problems.is_empty() && all.unmatched.is_empty());
 
     // A pattern matching two dials drives neither, and they are not
-    // unconfigured either; the alias of an absent pattern is unmatched.
+    // unconfigured either; a pattern matching none is unmatched.
     let twin = uid("aaaaaaaaaaaaaaaaaaaa0004");
     let ambiguous = config.resolve(&BTreeSet::from([
         cpu,
@@ -1351,7 +1837,8 @@ fn patterns_and_aliases_pick_the_dials_entries_drive() {
     assert!(ambiguous.claims(twin) && ambiguous.entry(twin).is_none());
     assert_eq!(ambiguous.problems.len(), 1);
     assert!(
-        ambiguous.problems[0].contains("aaaa* matches several online dials"),
+        ambiguous.problems[0]
+            .contains("gpu (aaaa*) matches several online dials"),
         "{:?}",
         ambiguous.problems
     );
@@ -1366,48 +1853,40 @@ fn patterns_and_aliases_pick_the_dials_entries_drive() {
 
     // A dial two patterns match is left alone.
     let overlap = Config::parse(
-        "version = 1\n[[dial]]\nuid = \"*1\"\nvalue = 10\n\n[[dial]]\nuid = \"aaaa*\"\nvalue = 20\n",
+        "version = 1\n[[dial]]\nname = \"ones\"\nuid = \"*1\"\nvalue = 10\n\n[[dial]]\nname = \"as\"\nuid = \"aaaa*\"\nvalue = 20\n",
     )
     .unwrap()
     .resolve(&BTreeSet::from([cpu]));
     assert!(overlap.dials.is_empty());
-    assert!(overlap.problems[0].contains("matches both *1 and aaaa*"));
+    assert!(
+        overlap.problems[0].contains("matches both ones (*1) and as (aaaa*)"),
+        "{:?}",
+        overlap.problems
+    );
 }
 
 #[test]
-fn aliases_and_patterns_are_checked() {
+fn names_and_patterns_are_checked() {
     let error = |text: &str| Config::parse(text).unwrap_err().message;
-    let dial = |uid: &str| format!("[[dial]]\nuid = \"{uid}\"\nvalue = 10\n");
+    let dial = |name: &str, uid: &str| {
+        format!("[[dial]]\nname = \"{name}\"\nuid = \"{uid}\"\nvalue = 10\n")
+    };
     let cases = [
         (
-            format!("version = 1\n{}", dial("a:cpu")),
-            "dial a:cpu: no alias cpu in [aliases]",
+            format!("version = 1\n{}{}", dial("a", "0*"), dial("b", "0*")),
+            "dial b and dial a both name 0*",
         ),
+        (
+            format!("version = 1\n{}{}", dial("a", UID), dial("a", "0*")),
+            "dial a is configured more than once",
+        ),
+        (format!("version = 1\n{}", dial("a", "0g*")), "0g*"),
+        (format!("version = 1\n{}", dial("a:cpu", UID)), "a:cpu"),
         (
             format!(
-                "version = 1\n[aliases]\ncpu = \"a:gpu\"\ngpu = \"{UID}\"\n"
+                "version = 1\n{}[[dial.source]]\nfile = \"/x\"\nsum_interfaces = false\n",
+                dial("a", UID).replace("value = 10\n", "")
             ),
-            "alias cpu names another alias",
-        ),
-        (
-            format!(
-                "version = 1\n[aliases]\ncpu = \"{UID}\"\n{}{}",
-                dial("a:cpu"),
-                dial(UID)
-            ),
-            "both name",
-        ),
-        (
-            format!("version = 1\n{}{}", dial("0*"), dial("0*")),
-            "more than once",
-        ),
-        (format!("version = 1\n{}", dial("0g*")), "0g*"),
-        (
-            format!("version = 1\n[aliases]\n1cpu = \"{UID}\"\n"),
-            "1cpu",
-        ),
-        (
-            format!("version = 1\n{}sum_interfaces = false\n", dial(UID)),
             "sum_interfaces needs interface",
         ),
     ];
@@ -1415,15 +1894,28 @@ fn aliases_and_patterns_are_checked() {
         let message = error(&text);
         assert!(message.contains(expected), "{text}: {message}");
     }
+    assert_eq!(
+        EntryName::of_uid(uid(UID)).to_string(),
+        format!("dial_{UID}"),
+        "the name of an entry created for a UID"
+    );
+    assert!(
+        Config::parse(&format!(
+            "version = 1\n{}",
+            dial(&format!("dial_{UID}"), UID)
+        ))
+        .is_ok(),
+        "that name is valid in the file"
+    );
 }
 
 #[test]
 fn the_daemon_table_is_checked_and_kept_by_rewrites() {
     let text = format!(
-        "version = 1\n\n[daemon]\nserial_port = \"/dev/ttyUSB0\"\nauto_serial = true\n\n[[dial]]\nuid = \"{UID}\"\nvalue = 10\n"
+        "version = 1\n\n[daemon]\nserial_port = \"/dev/ttyUSB0\"\nauto_serial = true\n\n[[dial]]\nname = \"cpu\"\nuid = \"{UID}\"\nvalue = 10\n"
     );
     let mut config = Config::parse(&text).unwrap();
-    config.remove(&uid(UID).into());
+    config.remove(&name("cpu"));
     let rewritten = config.to_toml().unwrap();
     assert!(
         rewritten.contains(
@@ -1444,12 +1936,11 @@ fn the_daemon_table_is_checked_and_kept_by_rewrites() {
 fn interface_patterns_write_sum_interfaces_only_when_off() {
     let parse = |extra: &str| {
         Config::parse(&format!(
-            "version = 1\n[[dial]]\nuid = \"{UID}\"\npreset = \"net-in\"\ninterface = \"enp*\"\n{extra}"
+            "version = 1\n[[dial]]\nname = \"net\"\nuid = \"{UID}\"\n[[dial.source]]\npreset = \"net-in\"\ninterface = \"enp*\"\n{extra}"
         ))
         .unwrap()
     };
-    let sum = |config: &Config| match &config.dials[0].input.as_ref().unwrap().0
-    {
+    let sum = |config: &Config| match &config.dials[0].sources[0].input {
         Input::Network(network) => network.sum,
         other => panic!("{other:?}"),
     };
@@ -1462,6 +1953,205 @@ fn interface_patterns_write_sum_interfaces_only_when_off() {
     let text = single.to_toml().unwrap();
     assert!(text.contains("sum_interfaces = false"), "{text}");
     assert_eq!(Config::parse(&text).unwrap(), single);
+}
+
+#[test]
+fn a_dials_own_input_keys_are_its_first_source_and_drive_the_needle() {
+    let head =
+        format!("version = 1\n[[dial]]\nname = \"gas\"\nuid = \"{UID}\"\n");
+    let input = "command = [\"/opt/bin/credits.sh\"]\nfilter = \".usage\"\nmin = 0.0\nmax = 100.0\n";
+    let short =
+        Config::parse(&format!("{head}poll_interval_ms = 3000\n{input}"))
+            .unwrap();
+    let long = Config::parse(&format!(
+        "{head}poll_interval_ms = 3000\n[[dial.source]]\n{input}"
+    ))
+    .unwrap();
+    assert_eq!(short, long);
+    let dial = &short.dials[0];
+    assert_eq!(dial.sources.len(), 1);
+    assert_eq!(dial.sources[0].sink, Sink::Needle);
+    // The dial's settings stay the dial's: its own source inherits them.
+    assert!(dial.sources[0].settings.is_empty());
+    assert_eq!(
+        dial.settings.poll_interval,
+        Some(PollInterval::try_make(Duration::from_millis(3000)).unwrap())
+    );
+    // Both forms are written the short way, and read back the same.
+    for config in [
+        &short,
+        &long,
+    ] {
+        let text = config.to_toml().unwrap();
+        assert!(!text.contains("[[dial.source]]"), "{text}");
+        assert_eq!(&Config::parse(&text).unwrap(), config);
+    }
+
+    // The dial's own source comes first; the tables follow it.
+    let mixed = Config::parse(&format!(
+        "{head}{input}[[dial.source]]\nfile = \"/run/n\"\nsink = {{ kind = \"number\", x = 1, y = 1 }}\n"
+    ))
+    .unwrap();
+    let sources = &mixed.dials[0].sources;
+    assert_eq!(sources.len(), 2);
+    assert_eq!(sources[0].sink, Sink::Needle);
+    assert!(sources[1].sink.is_display());
+    assert_eq!(Config::parse(&mixed.to_toml().unwrap()).unwrap(), mixed);
+    // ...and errors in the tables count on from it.
+    let error = Config::parse(&format!(
+        "{head}{input}[[dial.source]]\nfile = \"/run/n\"\nfilter = \".x\"\nmin = 1\n"
+    ))
+    .unwrap_err()
+    .message;
+    assert!(error.contains("dial gas: source 2: min and max"), "{error}");
+
+    // A first source with settings or a sink of its own keeps its table.
+    for own in [
+        "delta = 2.0\n",
+        "sink = { kind = \"bar\" }\n",
+    ] {
+        let config =
+            Config::parse(&format!("{head}[[dial.source]]\n{input}{own}"))
+                .unwrap();
+        let text = config.to_toml().unwrap();
+        assert!(text.contains("[[dial.source]]"), "{text}");
+        assert_eq!(Config::parse(&text).unwrap(), config);
+    }
+}
+
+#[test]
+fn changes_name_what_differs_by_dial_source_and_key() {
+    let parse =
+        |text: &str| Config::parse(&format!("version = 1\n{text}")).unwrap();
+    let gas = format!(
+        "[[dial]]\nname = \"gas\"\nuid = \"{UID}\"\ncommand = [\"/c\"]\nmin = 0\nmax = 100\nface = {{ title = \"GAS\" }}\n"
+    );
+    let goto = "[[dial]]\nname = \"goto\"\nuid = \"0102*\"\nvalue = 10\n";
+    let before = parse(&format!("{gas}{goto}"));
+
+    // Comments, layout and how a dial's own source is written change nothing.
+    let same = parse(&format!(
+        "# a comment\n\n[[dial]]\nname = \"gas\"\nuid = \"{UID}\"\nface = {{ title = \"GAS\" }}\n[[dial.source]]\ncommand = [\"/c\"]\nmax = 100\nmin = 0\n{goto}"
+    ));
+    assert_eq!(same.changes_from(&before).unwrap(), Vec::<String>::new());
+
+    let after = parse(&format!(
+        "interval_ms = 250\n[[dial]]\nname = \"gas\"\nuid = \"{UID}\"\ncommand = [\"/c\"]\nmin = 0\nmax = 100\nface = {{ title = \"FUEL\" }}\n[[dial.source]]\ncommand = [\"/c\"]\nmin = 0\nmax = 100\ndelta = \"5%\"\nsink = {{ kind = \"arc_below\" }}\n[[dial]]\nname = \"walk\"\nuid = \"0203*\"\nvalue = 20\n"
+    ));
+    let changes = after.changes_from(&before).unwrap();
+    assert_eq!(
+        changes,
+        [
+            "interval_ms: 500 → 250",
+            "dial gas: face.title: \"GAS\" → \"FUEL\"",
+            "dial gas: source 2 added: { command = [\"/c\"], min = 0.0, max = 100.0, delta = \"5%\", sink = { kind = \"arc_below\" } }",
+            "dial walk: added",
+            "dial goto: removed",
+        ],
+        "{changes:#?}"
+    );
+    let back = before.changes_from(&after).unwrap();
+    assert!(
+        back.contains(&"dial gas: source 2 removed".to_owned()),
+        "{back:#?}"
+    );
+
+    // A setting moved onto the dial's own source shows on that source.
+    let own = parse(&format!(
+        "[[dial]]\nname = \"gas\"\nuid = \"{UID}\"\nface = {{ title = \"GAS\" }}\n[[dial.source]]\ncommand = [\"/c\"]\nmin = 0\nmax = 100\ndelta = 2\n{goto}"
+    ));
+    assert_eq!(
+        own.changes_from(&before).unwrap(),
+        ["dial gas: source 1 delta: (unset) → 2.0"]
+    );
+}
+
+#[test]
+fn uids_map_names_to_dials_without_two_names_for_one_uid() {
+    let other = "0102030405060708090a0b0c";
+    let parse = |text: &str| Config::parse(&format!("version = 1\n{text}"));
+    let entry = |name: &str, own: &str| {
+        format!("[[dial]]\nname = \"{name}\"\n{own}value = 10\n")
+    };
+
+    // An entry without a uid takes its name's from [uids]; names without an
+    // entry may stand there too.
+    let mapped = parse(&format!(
+        "[uids]\ngas = \"{UID}\"\nspare = \"{other}\"\n{}",
+        entry("gas", "")
+    ))
+    .unwrap();
+    assert_eq!(mapped.dials[0].uid, DialMatch::Uid(uid(UID)));
+    assert_eq!(mapped.binding(uid(UID)).unwrap().name, name("gas"));
+    assert_eq!(
+        mapped.mapped(&DialMatch::Uid(uid(other))),
+        Some(&name("spare"))
+    );
+    let written = mapped.to_toml().unwrap();
+    assert!(
+        written.contains(&format!("[uids]\ngas = \"{UID}\"")),
+        "{written}"
+    );
+    assert!(!written.contains(&format!("uid = \"{UID}\"")), "{written}");
+    assert_eq!(Config::parse(&written).unwrap(), mapped);
+
+    // Both may give it, as long as they agree; the file then keeps [uids].
+    let both = parse(&format!(
+        "[uids]\ngas = \"{UID}\"\n{}",
+        entry("gas", &format!("uid = \"{UID}\"\n"))
+    ))
+    .unwrap();
+    let mut expected = mapped.clone();
+    expected.uids.remove(&name("spare"));
+    assert_eq!(both, expected);
+    assert!(
+        !both
+            .to_toml()
+            .unwrap()
+            .contains(&format!("uid = \"{UID}\""))
+    );
+    // An entry's own uid is still written where [uids] does not give it.
+    let own = parse(&entry("gas", &format!("uid = \"{UID}\"\n"))).unwrap();
+    assert!(own.to_toml().unwrap().contains(&format!("uid = \"{UID}\"")));
+
+    for (text, expected) in [
+        (
+            format!(
+                "[uids]\ngas = \"{UID}\"\n{}",
+                entry("gas", &format!("uid = \"{other}\"\n"))
+            ),
+            format!(
+                "dial gas: uid {other} differs from {UID}, which [uids] gives it"
+            ),
+        ),
+        (entry("gas", ""), "dial gas: no uid".to_owned()),
+        (
+            format!("[uids]\ngas = \"{UID}\"\nfuel = \"{UID}\"\n"),
+            format!("[uids] gives both fuel and gas the uid {UID}"),
+        ),
+        (
+            format!(
+                "[uids]\nfuel = \"{UID}\"\n{}",
+                entry("gas", &format!("uid = \"{UID}\"\n"))
+            ),
+            format!("dial gas and dial fuel both name {UID}"),
+        ),
+        (
+            format!(
+                "[uids]\ngas = \"{UID}\"\n{}{}",
+                entry("gas", ""),
+                entry("fuel", &format!("uid = \"{UID}\"\n"))
+            ),
+            format!("dial fuel and dial gas both name {UID}"),
+        ),
+        (
+            "[uids]\nGas = \"00*\"\n".to_owned(),
+            "is not a dial name".to_owned(),
+        ),
+    ] {
+        let message = parse(&text).unwrap_err().message;
+        assert!(message.contains(&expected), "{text}: {message}");
+    }
 }
 
 /// `install` keeps an existing vu1.toml, so a copy of the example must start

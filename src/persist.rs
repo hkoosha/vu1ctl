@@ -8,6 +8,10 @@ use crate::sensors::binding::{
 };
 use crate::sensors::config::Config;
 use crate::sensors::config_store;
+use crate::sensors::matching::{
+    DialMatch,
+    EntryName,
+};
 use crate::serial::backlight::Rgb;
 use crate::serial::device::DialUid;
 use crate::serial::needle::Percent;
@@ -30,9 +34,9 @@ impl Change {
     }
 }
 
-/// Applies `changes` to dial `uid`'s entry, keeping its input, face and
-/// auto-range, or without a UID to the defaults, and saves. Nothing is saved
-/// when a change does not apply.
+/// Applies `changes` to dial `uid`'s entry, keeping its sources and face, or
+/// without a UID to the defaults, and saves. Nothing is saved when a change
+/// does not apply.
 pub fn persist(
     path: &Path,
     uid: Option<DialUid>,
@@ -51,32 +55,41 @@ pub fn persist(
     config_store::save(path, &config).map(|_| ())
 }
 
-/// Changes one setting of `uid`'s entry (by its UID or an alias of it),
-/// creating one if needed; an entry left with nothing of its own is removed.
+/// Changes one setting of the entry naming `uid` by its UID, creating one if
+/// needed, named as `[uids]` names the UID, else after it; an entry left with
+/// nothing of its own is removed.
 fn apply(
     config: &mut Config,
     uid: DialUid,
     change: Change,
 ) -> Result<(), RpcError> {
-    let key = config.key_for(uid);
-    let mut binding = match config.entry(&key) {
+    let mut binding = match config.binding(uid) {
         Some(binding) => binding.clone(),
-        None => DialBinding::new(key.clone(), None, Backlight::Inherit)?,
+        None => {
+            let target = DialMatch::Uid(uid);
+            let name = config
+                .mapped(&target)
+                .cloned()
+                .unwrap_or_else(|| EntryName::of_uid(uid));
+            DialBinding::new(name, target)
+        }
     };
     match change {
         Change::Backlight(color) => {
             binding.backlight =
                 color.map_or(Backlight::Inherit, Backlight::Fixed);
         }
-        Change::Value(value) => binding = binding.with_value(value)?,
+        Change::Value(value) => binding.value = value,
     }
-    if binding.input.is_none()
+    let binding = binding.checked()?;
+    if binding.sources.is_empty()
+        && binding.face.is_none()
         && binding.backlight == Backlight::Inherit
         && binding.value.is_none()
         && binding.critical.is_empty()
-        && !binding.debug
+        && binding.settings.is_empty()
     {
-        config.remove(&key);
+        config.remove(&binding.name);
     }
     else {
         config.set_binding(binding);

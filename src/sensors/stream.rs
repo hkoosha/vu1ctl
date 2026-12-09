@@ -1,16 +1,19 @@
-//! The streaming loop: read every bound input once per tick, compute each dial's
-//! range, needle, backlight and face, and deliver only what changed. A dial whose
-//! input has no usable reading shows ERROR, its needle left at the last reading
-//! that had one. What a dial does not set itself
-//! comes from the defaults. Entries naming a UID pattern drive the one online
-//! dial it matches (see `Config::resolve`); online dials no entry drives go
-//! dark (see `Config::unconfigured_binding`).
+//! The streaming loop: read every source's input once per tick, work out each
+//! source's range and what its sink shows, and deliver to each dial only what
+//! changed: the needle from its needle sources, the backlight from the needle,
+//! and the display from the face and the display sinks' marks. A sink takes a
+//! new reading only once it moved by the source's delta, and a display sink no
+//! sooner than its redraw interval after the last one it took. A dial none of
+//! whose sources has a usable reading shows ERROR, its needle left where it
+//! was. What a dial does not set itself comes from the defaults. Entries
+//! naming a UID pattern drive the one online dial it matches (see
+//! `Config::resolve`); online dials no entry drives go dark (see
+//! `Config::unconfigured`).
 use std::collections::{
     BTreeMap,
     BTreeSet,
 };
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{
     AtomicBool,
     Ordering,
@@ -30,14 +33,13 @@ use serde_json::{
     json,
 };
 
-use super::Source;
 use super::binding::{
-    CriticalRange,
     DialBinding,
     PollInterval,
     Scale,
     ScaleSetting,
     SensorValue,
+    SourceBinding,
 };
 use super::config::{
     Config,
@@ -47,13 +49,19 @@ use super::config::{
 use super::face::{
     self,
     Face,
+    Mark,
+    Picture,
 };
 use super::input::Input;
+use super::matching::{
+    DialMatch,
+    EntryName,
+};
 use super::output::Output;
-use super::preset::Preset;
-use super::range::{
-    AutoRange,
-    Tracker,
+use super::range::Tracker;
+use super::{
+    DEBUG_LOG,
+    Source,
 };
 use crate::serial::backlight::Rgb;
 use crate::serial::controller::DeliveryGeneration;
@@ -69,18 +77,20 @@ const RECONNECT_MAX: Duration = Duration::from_secs(30);
 /// What a dial's display shows, when vu1ctl draws it.
 #[derive(Clone, PartialEq)]
 enum Screen {
-    /// The generated face labelled for a scale.
-    Face(Face, Scale, Arc<[CriticalRange]>),
+    /// The face, if any, labelled for the needle's scale, under the display
+    /// sinks' marks.
+    Picture(Picture),
     /// The generated face marked ERROR.
     StallFace(Face),
-    /// A blank display marked ERROR, for a dial without a generated face. It stays
-    /// after the input recovers: there is no image of the dial's own to go back to.
+    /// A blank display marked ERROR, for a dial without a generated face. It
+    /// stays after a source recovers unless the dial has display sinks: there is
+    /// no picture of the dial's own to go back to.
     Stall,
 }
 impl Screen {
     fn render(&self) -> Result<Vec<u8>, RpcError> {
         match self {
-            Self::Face(face, scale, critical) => face.render(*scale, critical),
+            Self::Picture(picture) => picture.render(),
             Self::StallFace(face) => face.render_stall(),
             Self::Stall => face::stall_screen(),
         }
@@ -95,7 +105,10 @@ struct Sent {
     screen: Option<Screen>,
 }
 
-/// A dial's last reading, shown until its `poll_interval` lets its input be
+/// A dial and the index of one of its entry's sources.
+type SourceKey = (DialUid, usize);
+
+/// A source's last reading, shown until its `poll_interval` lets its input be
 /// read again.
 struct Held {
     input: Input,
@@ -104,6 +117,30 @@ struct Held {
     until: Instant,
     reading: Result<SensorValue, String>,
 }
+
+/// The reading a source's sink shows, and when the sink took it.
+#[derive(Clone, Copy)]
+struct Taken {
+    value: SensorValue,
+    at: Instant,
+}
+
+/// What a debugged source last logged: its reading, its scale and the reading
+/// its sink shows.
+type SourceLogged = (
+    Result<SensorValue, String>,
+    Option<Scale>,
+    Option<SensorValue>,
+);
+/// What a debugged dial last logged: its needle, the scale labelling it, the
+/// marks, whether it is online and why it stalls.
+type DialLogged = (
+    Option<Percent>,
+    Option<Scale>,
+    Vec<Mark>,
+    bool,
+    Option<String>,
+);
 
 /// Logs a problem once per change of its message, and its recovery once.
 #[derive(Default)]
@@ -140,20 +177,6 @@ fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
     })
 }
 
-/// The dial's auto-range settings with its preset's start margin and ceiling
-/// and the configured default aim filled in where it sets none.
-fn auto_range(
-    binding: &DialBinding,
-    config: &Config,
-) -> Option<AutoRange> {
-    binding.auto_range.map(|settings| {
-        settings
-            .start_around_or(binding.preset.map(Preset::start_around))
-            .ceiling_or(binding.preset.and_then(Preset::ceiling))
-            .aim_or(config.default_aim)
-    })
-}
-
 /// Outcome of one dial in one tick.
 enum Status {
     Unchanged,
@@ -165,14 +188,37 @@ enum Status {
     Failed(RpcError),
 }
 
+/// One source's reading in one tick, and what its sink shows.
+struct SourceOutcome {
+    input: Input,
+    reading: Result<SensorValue, String>,
+    /// The reading its sink shows.
+    shown: Option<SensorValue>,
+    scale: Option<Scale>,
+}
+
 /// One dial's computed values and delivery outcome in one tick.
 struct Outcome {
     uid: DialUid,
-    value: Option<SensorValue>,
-    scale: Option<Scale>,
+    /// The entry driving it; None for a dial without one.
+    name: Option<EntryName>,
     percent: Option<Percent>,
+    /// The needle's scale.
+    scale: Option<Scale>,
     color: Option<Rgb>,
+    sources: Vec<SourceOutcome>,
     status: Status,
+}
+
+/// What one dial should show this tick.
+struct Wanted {
+    screen: Option<Screen>,
+    percent: Option<Percent>,
+    scale: Option<Scale>,
+    color: Option<Rgb>,
+    sources: Vec<SourceOutcome>,
+    /// Why no source has a usable reading.
+    stale: Option<String>,
 }
 
 struct Stream<'a> {
@@ -186,12 +232,20 @@ struct Stream<'a> {
     output: Output,
     sent: BTreeMap<DialUid, Sent>,
     online: BTreeSet<DialUid>,
-    /// Automatic ranges, kept while a dial is offline and restarted on config reload.
-    trackers: BTreeMap<DialUid, Tracker>,
-    /// Current-range scales: the first reading ±10 %, kept while its sensor is unchanged.
-    anchors: BTreeMap<DialUid, Scale>,
-    /// Readings of dials with a `poll_interval`, by dial.
-    held: BTreeMap<DialUid, Held>,
+    /// Automatic ranges, kept while a dial is offline and restarted on config
+    /// reload.
+    trackers: BTreeMap<SourceKey, Tracker>,
+    /// Current-range scales: the first reading ±10 %, kept while the source's
+    /// input is unchanged.
+    anchors: BTreeMap<SourceKey, Scale>,
+    /// Readings of sources with a `poll_interval`.
+    held: BTreeMap<SourceKey, Held>,
+    /// What each source's sink shows.
+    taken: BTreeMap<SourceKey, Taken>,
+    /// Debugged sources' and dials' last logged state, so they log again only
+    /// on change.
+    logged_sources: BTreeMap<SourceKey, SourceLogged>,
+    logged_dials: BTreeMap<DialUid, DialLogged>,
     report: Reporter,
 }
 
@@ -202,6 +256,16 @@ fn driven<'a>(
     uid: DialUid,
 ) -> Option<&'a DialBinding> {
     resolution.entry(uid).map(|index| &config.dials[index])
+}
+
+/// Source `key` of the entry of `config` that drives its dial, with the entry.
+fn source_of<'a>(
+    config: &'a Config,
+    resolution: &Resolution,
+    (uid, index): SourceKey,
+) -> Option<(&'a DialBinding, &'a SourceBinding)> {
+    let dial = driven(config, resolution, uid)?;
+    Some((dial, dial.sources.get(index)?))
 }
 
 impl Stream<'_> {
@@ -232,8 +296,9 @@ impl Stream<'_> {
     }
     /// Applies an edited config; an invalid edit keeps the previous one active.
     /// Nothing is reset: each dial gets only what now differs from what it last
-    /// received, and automatic ranges carry on where the sensor, its range and the
-    /// auto-range settings are unchanged.
+    /// received, sinks keep what they show while their source's input is
+    /// unchanged, and automatic ranges carry on where the input, its range and
+    /// the auto-range settings are unchanged.
     fn reload(&mut self) {
         let current = stamp(self.path);
         if current == self.stamp {
@@ -246,38 +311,51 @@ impl Stream<'_> {
                 let before = self.resolution.clone();
                 self.resolve();
                 let (config, after) = (&self.config, &self.resolution);
-                self.trackers.retain(|uid, _| {
+                let kept = |key: SourceKey,
+                            same: &dyn Fn(
+                    &SourceBinding,
+                    &SourceBinding,
+                ) -> bool| {
                     match (
-                        driven(&previous, &before, *uid),
-                        driven(config, after, *uid),
+                        source_of(&previous, &before, key),
+                        source_of(config, after, key),
                     ) {
-                        (Some(old), Some(new)) => {
-                            old.input == new.input
-                                && auto_range(old, &previous)
-                                    == auto_range(new, config)
+                        (Some((_, old)), Some((_, new))) => {
+                            old.input == new.input && same(old, new)
                         }
                         _ => false,
                     }
+                };
+                self.trackers.retain(|key, _| {
+                    kept(*key, &|old, new| {
+                        old.scale == new.scale
+                            && old.auto_range_with(previous.default_aim)
+                                == new.auto_range_with(config.default_aim)
+                    })
                 });
-                self.anchors.retain(|uid, _| {
-                    match (
-                        driven(&previous, &before, *uid),
-                        driven(config, after, *uid),
-                    ) {
-                        (Some(old), Some(new)) => {
-                            old.input == new.input
-                                && matches!(
-                                    new.input,
-                                    Some((_, ScaleSetting::Current))
-                                )
-                        }
-                        _ => false,
-                    }
+                self.anchors.retain(|key, _| {
+                    kept(*key, &|_, new| new.scale == ScaleSetting::Current)
                 });
-                self.source =
-                    Source::from_config(&self.config, self.source_kind());
+                self.taken.retain(|key, _| kept(*key, &|_, _| true));
+                self.logged_sources.clear();
+                self.logged_dials.clear();
+                let kind = self.source_kind();
+                self.source.reload(&self.config, kind);
                 self.report.clear("config");
                 tracing::info!(path = %self.path.display(), "configuration reloaded");
+                match self.config.changes_from(&previous) {
+                    Ok(changes) if changes.is_empty() => {
+                        tracing::info!("no setting changed");
+                    }
+                    Ok(changes) => {
+                        for change in changes {
+                            tracing::info!("{change}");
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!("cannot tell what changed: {error}");
+                    }
+                }
             }
             Err(error) => self.report.problem(
                 "config",
@@ -295,259 +373,134 @@ impl Stream<'_> {
         self.resolve();
         Ok(())
     }
-    /// Reads every bound input, except those only dials in `held` read.
+    /// Reads every source's input, except those of sources in `held`.
     fn sample(
         &mut self,
-        held: &BTreeMap<DialUid, Result<SensorValue, String>>,
+        held: &BTreeMap<SourceKey, Result<SensorValue, String>>,
     ) -> BTreeMap<Input, Result<SensorValue, String>> {
         let config = &self.config;
-        let inputs = self
-            .resolution
-            .dials
-            .iter()
-            .filter(|(uid, _)| !held.contains_key(uid))
-            .filter_map(|&(_, index)| {
-                let dial = &config.dials[index];
-                dial.input.as_ref().map(|(input, _)| {
-                    (input, dial.debug, config.input_timeout(dial))
+        let inputs = self.resolution.dials.iter().flat_map(|&(uid, index)| {
+            let dial = &config.dials[index];
+            dial.sources
+                .iter()
+                .enumerate()
+                .filter(move |(source, _)| !held.contains_key(&(uid, *source)))
+                .map(move |(_, source)| {
+                    let settings = dial.settings_of(source);
+                    (&source.input, settings.debug(), config.timeout(settings))
                 })
-            });
+        });
         super::sample(&mut self.source, inputs)
     }
-    /// The readings of dials whose `poll_interval` has not passed since their
+    /// The readings of sources whose `poll_interval` has not passed since their
     /// input was last read; a changed input or interval reads it again.
     fn held(
         &mut self,
         now: Instant,
-    ) -> BTreeMap<DialUid, Result<SensorValue, String>> {
+    ) -> BTreeMap<SourceKey, Result<SensorValue, String>> {
         let (config, resolution) = (&self.config, &self.resolution);
-        self.held.retain(|uid, _| {
-            driven(config, resolution, *uid)
-                .is_some_and(|binding| binding.poll_interval.is_some())
-        });
-        resolution
-            .dials
-            .iter()
-            .filter_map(|&(uid, index)| {
-                let binding = &config.dials[index];
-                let (input, _) = binding.input.as_ref()?;
-                let held = self.held.get(&uid)?;
-                (held.input == *input
-                    && Some(held.poll_interval) == binding.poll_interval
-                    && now < held.until)
-                    .then(|| (uid, held.reading.clone()))
+        let current = |key: SourceKey, held: &Held| {
+            source_of(config, resolution, key).is_some_and(|(dial, source)| {
+                source.input == held.input
+                    && dial.settings_of(source).poll_interval
+                        == Some(held.poll_interval)
             })
+        };
+        self.held.retain(|key, held| current(*key, held));
+        self.held
+            .iter()
+            .filter(|(_, held)| now < held.until)
+            .map(|(key, held)| (*key, held.reading.clone()))
             .collect()
     }
-    /// Computes and admits every binding, and what online dials without one
-    /// get (see `Config::unconfigured_binding`).
+    /// Computes and admits every entry driving a dial, and what online dials
+    /// without one get (see `Config::unconfigured`).
     fn tick(&mut self) -> Vec<Outcome> {
         let started = Instant::now();
         let held = self.held(started);
         let samples = self.sample(&held);
         let now = Instant::now();
-        let unconfigured: Vec<DialBinding> = self
-            .online
-            .iter()
-            .filter(|uid| !self.resolution.claims(**uid))
-            .filter_map(|uid| self.config.unconfigured_binding(*uid))
-            .collect();
-        let mut outcomes = Vec::with_capacity(
-            self.resolution.dials.len() + unconfigured.len(),
-        );
-        let driven: Vec<(DialUid, &DialBinding)> = self
-            .resolution
-            .dials
-            .iter()
-            .map(|&(uid, index)| (uid, &self.config.dials[index]))
-            .chain(unconfigured.iter().map(|binding| {
-                let uid =
-                    binding.uid.uid().expect("an unconfigured dial has a UID");
-                (uid, binding)
-            }))
-            .collect();
-        for (uid, binding) in driven {
-            let reading = binding.input.as_ref().map(|(input, _)| {
-                if let Some(reading) = held.get(&uid) {
-                    return reading.clone();
-                }
-                let reading = samples
-                    .get(input)
-                    .cloned()
-                    .unwrap_or_else(|| Err(format!("{input} was not read")));
-                if let Some(poll_interval) = binding.poll_interval {
-                    self.held.insert(
-                        uid,
-                        Held {
-                            input: input.clone(),
-                            poll_interval,
-                            until: started + poll_interval.get(),
-                            reading: reading.clone(),
-                        },
-                    );
-                }
-                reading
-            });
-            let value = reading.clone().and_then(Result::ok);
-            let mut scale =
-                match binding.input.as_ref().map(|(_, setting)| setting) {
-                    Some(ScaleSetting::Current) => {
-                        if !self.anchors.contains_key(&uid)
-                            && let Some(anchor) = value.and_then(Scale::around)
-                        {
-                            self.anchors.insert(uid, anchor);
-                        }
-                        self.anchors.get(&uid).copied()
-                    }
-                    _ => binding.scale_for(value),
-                };
-            if let (Some(settings), Some(initial)) =
-                (auto_range(binding, &self.config), scale)
-            {
-                let tracker = self
-                    .trackers
-                    .entry(uid)
-                    .or_insert_with(|| Tracker::new(settings, initial, now));
-                if let Some(changed) =
-                    value.and_then(|value| tracker.observe(value, now))
-                {
-                    tracing::debug!(dial = %uid, min = %changed.min(), max = %changed.max(), "range adjusted");
-                }
-                scale = Some(tracker.scale());
-            }
-            let (mut percent, color) =
-                binding.evaluate_with(scale, value, self.config.defaults);
-            let stale = match (reading, scale) {
-                (Some(Err(message)), _) => Some(message),
-                (Some(Ok(value)), None) => {
-                    let (input, _) =
-                        binding.input.as_ref().expect("a reading has an input");
-                    Some(format!(
-                        "{input} reads {value}, which gives no ±10 % range"
-                    ))
-                }
-                _ => None,
-            };
-            let screen = match (&stale, &binding.face, scale) {
-                (Some(_), Some(face), _) => {
-                    Some(Screen::StallFace(face.clone()))
-                }
-                (Some(_), None, _) => Some(Screen::Stall),
-                (None, Some(face), Some(scale)) => Some(Screen::Face(
-                    face.clone(),
-                    scale,
-                    binding.critical.clone(),
-                )),
-                (None, _, _) => None,
-            };
-            // A stalled needle stays at the last reading that had one.
-            if stale.is_some() {
-                percent = None;
-            }
-            if binding.debug {
-                tracing::info!(target: super::DEBUG_LOG, dial = %uid,
-                    reading = ?value.map(|value| value.raw()),
-                    min = ?scale.map(|scale| scale.min().raw()),
-                    max = ?scale.map(|scale| scale.max().raw()),
-                    percent = ?percent.map(|percent| percent.raw()),
-                    cached = held.contains_key(&uid),
-                    online = self.online.contains(&uid),
-                    error = ?stale,
-                    "dial evaluated");
-            }
-            let key = format!("dial {uid}");
+        let mut outcomes = Vec::with_capacity(self.resolution.dials.len());
+        for (uid, index) in self.resolution.dials.clone() {
+            let name = self.config.dials[index].name.clone();
+            let debug = self.config.dials[index].debug();
+            let wanted =
+                self.evaluate(uid, index, &held, &samples, started, now);
+            let key = format!("dial {name}");
             if !self.online.contains(&uid) {
                 self.report.problem(&key, "dial is not online".into());
                 outcomes.push(Outcome {
                     uid,
-                    value,
-                    scale,
-                    percent,
-                    color,
+                    name: Some(name),
+                    percent: wanted.percent,
+                    scale: wanted.scale,
+                    color: wanted.color,
+                    sources: wanted.sources,
                     status: Status::Offline,
                 });
                 continue;
             }
-            let sent = self.sent.entry(uid).or_default();
-            let mut generations = Vec::new();
-            let mut failure = None;
-            // The screen first: a new range relabels the scale before the needle moves on it.
-            if let Some(screen) =
-                screen.filter(|screen| sent.screen.as_ref() != Some(screen))
-            {
-                match screen
-                    .render()
-                    .and_then(|png| self.output.set_image(uid, &png))
-                {
-                    Ok(generation) => {
-                        sent.screen = Some(screen);
-                        generations.extend(generation);
-                    }
-                    Err(error) => failure = Some(error),
-                }
-            }
-            if failure.is_none()
-                && let Some(percent) =
-                    percent.filter(|percent| sent.value != Some(*percent))
-            {
-                match self.output.set_value(uid, percent) {
-                    Ok(generation) => {
-                        sent.value = Some(percent);
-                        generations.push(generation);
-                        if binding.debug {
-                            tracing::info!(target: super::DEBUG_LOG, dial = %uid, percent = percent.raw(), generation = %generation, "needle update admitted");
-                        }
-                    }
-                    Err(error) => {
-                        if binding.debug {
-                            tracing::info!(target: super::DEBUG_LOG, dial = %uid, percent = percent.raw(), error = %error, "needle update failed");
-                        }
-                        failure = Some(error);
-                    }
-                }
-            }
-            if failure.is_none()
-                && let Some(color) =
-                    color.filter(|color| sent.color != Some(*color))
-            {
-                match self.output.set_backlight(uid, color) {
-                    Ok(generation) => {
-                        sent.color = Some(color);
-                        generations.push(generation);
-                    }
-                    Err(error) => failure = Some(error),
-                }
-            }
-            let status = match (failure, stale) {
-                (Some(error), _) => {
-                    self.report
-                        .problem(&key, format!("update failed: {error}"));
-                    Status::Failed(error)
-                }
-                (None, Some(message)) => {
-                    self.report.problem(&key, format!("ERROR: {message}"));
-                    Status::Stale(message, generations)
-                }
-                (None, None) => {
-                    self.report.clear(&key);
-                    if generations.is_empty() {
-                        if binding.debug {
-                            tracing::debug!(target: super::DEBUG_LOG, dial = %uid, "dial unchanged; no update sent");
-                        }
-                        Status::Unchanged
-                    }
-                    else {
-                        Status::Admitted(generations)
-                    }
-                }
-            };
+            let (generations, failure) = self.deliver(
+                uid,
+                name.as_str(),
+                wanted.screen,
+                wanted.percent,
+                wanted.color,
+                debug,
+            );
+            let status = self.status(&key, generations, failure, wanted.stale);
             let lost = !self.output.connected();
             outcomes.push(Outcome {
                 uid,
-                value,
-                scale,
-                percent,
-                color,
+                name: Some(name),
+                percent: wanted.percent,
+                scale: wanted.scale,
+                color: wanted.color,
+                sources: wanted.sources,
+                status,
+            });
+            if lost {
+                return outcomes;
+            }
+        }
+        let unconfigured: Vec<(DialUid, Percent, Rgb)> = self
+            .online
+            .iter()
+            .filter(|uid| !self.resolution.claims(**uid))
+            .filter_map(|&uid| {
+                self.config
+                    .unconfigured(uid)
+                    .map(|(percent, color)| (uid, percent, color))
+            })
+            .collect();
+        for (uid, percent, color) in unconfigured {
+            // Named as [uids] names it, even without an entry.
+            let label = self
+                .config
+                .mapped(&DialMatch::Uid(uid))
+                .map_or_else(|| uid.to_string(), ToString::to_string);
+            let (generations, failure) = self.deliver(
+                uid,
+                &label,
+                None,
+                Some(percent),
+                Some(color),
+                false,
+            );
+            let status = self.status(
+                &format!("dial {label}"),
+                generations,
+                failure,
+                None,
+            );
+            let lost = !self.output.connected();
+            outcomes.push(Outcome {
+                uid,
+                name: None,
+                percent: Some(percent),
+                scale: None,
+                color: Some(color),
+                sources: Vec::new(),
                 status,
             });
             if lost {
@@ -555,6 +508,308 @@ impl Stream<'_> {
             }
         }
         outcomes
+    }
+    /// What entry `index`, driving `uid`, should show: each source's reading
+    /// (held, else from `samples`) on its range, taken by its sink when it
+    /// moved enough, and from those the needle, backlight and picture.
+    fn evaluate(
+        &mut self,
+        uid: DialUid,
+        index: usize,
+        held: &BTreeMap<SourceKey, Result<SensorValue, String>>,
+        samples: &BTreeMap<Input, Result<SensorValue, String>>,
+        started: Instant,
+        now: Instant,
+    ) -> Wanted {
+        let Self {
+            config,
+            online,
+            trackers,
+            anchors,
+            held: holding,
+            taken,
+            logged_sources,
+            logged_dials,
+            report,
+            ..
+        } = self;
+        let binding = &config.dials[index];
+        let name = &binding.name;
+        let mut values = Vec::with_capacity(binding.sources.len());
+        let mut sources = Vec::with_capacity(binding.sources.len());
+        let mut errors = Vec::new();
+        for (number, source) in (1..).zip(&binding.sources) {
+            let key = (uid, number - 1);
+            let settings = binding.settings_of(source);
+            let reading = match held.get(&key) {
+                Some(reading) => reading.clone(),
+                None => {
+                    let reading =
+                        samples.get(&source.input).cloned().unwrap_or_else(
+                            || Err(format!("{} was not read", source.input)),
+                        );
+                    if let Some(poll_interval) = settings.poll_interval {
+                        holding.insert(
+                            key,
+                            Held {
+                                input: source.input.clone(),
+                                poll_interval,
+                                until: started + poll_interval.get(),
+                                reading: reading.clone(),
+                            },
+                        );
+                    }
+                    reading
+                }
+            };
+            let value = reading.as_ref().ok().copied();
+            let mut scale = match source.scale {
+                ScaleSetting::Fixed(scale) => Some(scale),
+                ScaleSetting::Current => {
+                    if !anchors.contains_key(&key)
+                        && let Some(anchor) = value.and_then(Scale::around)
+                    {
+                        anchors.insert(key, anchor);
+                    }
+                    anchors.get(&key).copied()
+                }
+            };
+            if let (Some(settings), Some(initial)) =
+                (source.auto_range_with(config.default_aim), scale)
+            {
+                let tracker = trackers
+                    .entry(key)
+                    .or_insert_with(|| Tracker::new(settings, initial, now));
+                if let Some(changed) =
+                    value.and_then(|value| tracker.observe(value, now))
+                {
+                    tracing::debug!(dial = %name, source = number, min = %changed.min(), max = %changed.max(), "range adjusted");
+                }
+                scale = Some(tracker.scale());
+            }
+            if let Some(value) = value {
+                let take = taken.get(&key).is_none_or(|last| {
+                    let moved = (value - last.value).abs();
+                    moved > 0.0
+                        && moved >= settings.threshold(scale)
+                        && !(source.sink.is_display()
+                            && now < last.at + settings.redraw_interval())
+                });
+                if take {
+                    taken.insert(key, Taken { value, at: now });
+                }
+            }
+            let usable = match (&reading, scale) {
+                (Err(message), _) => {
+                    errors.push((number, message.clone()));
+                    false
+                }
+                (Ok(value), None) => {
+                    errors.push((
+                        number,
+                        format!(
+                            "{} reads {value}, which gives no ±10 % range",
+                            source.input
+                        ),
+                    ));
+                    false
+                }
+                (Ok(_), Some(_)) => true,
+            };
+            // A mark keeps what its sink took; the needle follows only a source
+            // with a usable reading, so an earlier one takes over while it fails.
+            let shown = taken
+                .get(&key)
+                .filter(|_| usable || source.sink.is_display())
+                .map(|taken| taken.value);
+            if settings.debug() {
+                let logged = (reading.clone(), scale, shown);
+                if logged_sources.get(&key) != Some(&logged) {
+                    tracing::info!(target: DEBUG_LOG, dial = %name, source = number,
+                        sink = source.sink.kind(),
+                        reading = ?value.map(SensorValue::raw),
+                        min = ?scale.map(|scale| scale.min().raw()),
+                        max = ?scale.map(|scale| scale.max().raw()),
+                        shown = ?shown.map(SensorValue::raw),
+                        error = ?reading.as_ref().err(),
+                        "source evaluated");
+                    logged_sources.insert(key, logged);
+                }
+            }
+            values.push((shown, scale));
+            sources.push(SourceOutcome {
+                input: source.input.clone(),
+                reading,
+                shown,
+                scale,
+            });
+        }
+        let stale = (!binding.sources.is_empty()
+            && errors.len() == binding.sources.len())
+        .then(|| {
+            errors
+                .iter()
+                .map(|(_, message)| message.as_str())
+                .collect::<Vec<_>>()
+                .join("; ")
+        });
+        // A stalled dial reports its sources' errors as its own.
+        for number in 1..=binding.sources.len() {
+            let key = format!("dial {name} source {number}");
+            match errors.iter().find(|(failed, _)| *failed == number) {
+                Some((_, message)) if stale.is_none() => {
+                    report.problem(&key, message.clone());
+                }
+                _ => report.clear(&key),
+            }
+        }
+        let shown = binding.shown(&values);
+        let (mut percent, color) =
+            binding.evaluate(shown.needle, config.defaults);
+        // A stalled needle stays at the last reading that had one.
+        if stale.is_some() {
+            percent = None;
+        }
+        let screen = match (&stale, &binding.face) {
+            (Some(_), Some(face)) => Some(Screen::StallFace(face.clone())),
+            (Some(_), None) => Some(Screen::Stall),
+            (None, face)
+                if face.is_some()
+                    || binding
+                        .sources
+                        .iter()
+                        .any(|source| source.sink.is_display()) =>
+            {
+                Some(Screen::Picture(Picture {
+                    face: face.clone(),
+                    layout: face
+                        .as_ref()
+                        .map_or(config.base_layout(), Face::layout),
+                    scale: shown.scale,
+                    critical: binding.critical.clone(),
+                    marks: shown.marks.clone(),
+                }))
+            }
+            (None, _) => None,
+        };
+        if binding.debug() {
+            let logged = (
+                percent,
+                shown.scale,
+                shown.marks,
+                online.contains(&uid),
+                stale.clone(),
+            );
+            if logged_dials.get(&uid) != Some(&logged) {
+                tracing::info!(target: DEBUG_LOG, dial = %name,
+                    percent = ?logged.0.map(|percent| percent.raw()),
+                    min = ?logged.1.map(|scale| scale.min().raw()),
+                    max = ?logged.1.map(|scale| scale.max().raw()),
+                    marks = ?logged.2,
+                    online = logged.3,
+                    error = ?logged.4,
+                    "dial evaluated");
+                logged_dials.insert(uid, logged);
+            }
+        }
+        Wanted {
+            screen,
+            percent,
+            scale: shown.scale,
+            color,
+            sources,
+            stale,
+        }
+    }
+    /// Admits to `uid` what differs from what it last received: the picture
+    /// first, so a new range relabels the scale before the needle moves on it,
+    /// then the needle and the backlight. Stops at the first failure.
+    fn deliver(
+        &mut self,
+        uid: DialUid,
+        label: &str,
+        screen: Option<Screen>,
+        percent: Option<Percent>,
+        color: Option<Rgb>,
+        debug: bool,
+    ) -> (Vec<DeliveryGeneration>, Option<RpcError>) {
+        let sent = self.sent.entry(uid).or_default();
+        let mut generations = Vec::new();
+        if let Some(screen) =
+            screen.filter(|screen| sent.screen.as_ref() != Some(screen))
+        {
+            match screen
+                .render()
+                .and_then(|png| self.output.set_image(uid, &png))
+            {
+                Ok(generation) => {
+                    sent.screen = Some(screen);
+                    generations.extend(generation);
+                    if debug {
+                        tracing::info!(target: DEBUG_LOG, dial = %label, "picture update admitted");
+                    }
+                }
+                Err(error) => return (generations, Some(error)),
+            }
+        }
+        if let Some(percent) =
+            percent.filter(|percent| sent.value != Some(*percent))
+        {
+            match self.output.set_value(uid, percent) {
+                Ok(generation) => {
+                    sent.value = Some(percent);
+                    generations.push(generation);
+                    if debug {
+                        tracing::info!(target: DEBUG_LOG, dial = %label, percent = percent.raw(), generation = %generation, "needle update admitted");
+                    }
+                }
+                Err(error) => {
+                    if debug {
+                        tracing::info!(target: DEBUG_LOG, dial = %label, percent = percent.raw(), error = %error, "needle update failed");
+                    }
+                    return (generations, Some(error));
+                }
+            }
+        }
+        if let Some(color) = color.filter(|color| sent.color != Some(*color)) {
+            match self.output.set_backlight(uid, color) {
+                Ok(generation) => {
+                    sent.color = Some(color);
+                    generations.push(generation);
+                }
+                Err(error) => return (generations, Some(error)),
+            }
+        }
+        (generations, None)
+    }
+    /// The dial's status from its delivery and why it stalls, reported under
+    /// `key`.
+    fn status(
+        &mut self,
+        key: &str,
+        generations: Vec<DeliveryGeneration>,
+        failure: Option<RpcError>,
+        stale: Option<String>,
+    ) -> Status {
+        match (failure, stale) {
+            (Some(error), _) => {
+                self.report.problem(key, format!("update failed: {error}"));
+                Status::Failed(error)
+            }
+            (None, Some(message)) => {
+                self.report.problem(key, format!("ERROR: {message}"));
+                Status::Stale(message, generations)
+            }
+            (None, None) => {
+                self.report.clear(key);
+                if generations.is_empty() {
+                    Status::Unchanged
+                }
+                else {
+                    Status::Admitted(generations)
+                }
+            }
+        }
     }
 }
 
@@ -641,6 +896,9 @@ pub fn run(
         trackers: BTreeMap::new(),
         anchors: BTreeMap::new(),
         held: BTreeMap::new(),
+        taken: BTreeMap::new(),
+        logged_sources: BTreeMap::new(),
+        logged_dials: BTreeMap::new(),
         report: Reporter::default(),
     };
     let result = if once {
@@ -692,10 +950,11 @@ fn run_once(
     let mut failed = 0;
     for Outcome {
         uid,
-        value,
-        scale,
+        name,
         percent,
+        scale,
         color,
+        sources,
         status,
     } in outcomes
     {
@@ -727,15 +986,16 @@ fn run_once(
         if !matches!(status, "unchanged" | "delivered") {
             failed += 1;
         }
-        let input = driven(&stream.config, &stream.resolution, uid).and_then(
-            |binding| {
-                binding
-                    .input
-                    .as_ref()
-                    .map(|(input, _)| stream.source.describe(input))
-            },
-        );
-        bindings.push(json!({"uid": uid, "input": input, "value": value, "min": scale.map(|scale| scale.min()), "max": scale.map(|scale| scale.max()), "percent": percent, "color": color, "status": status, "error": error}));
+        let sources: Vec<Value> = (1..)
+            .zip(sources)
+            .map(|(number, source)| {
+                json!({"index": number, "input": stream.source.describe(&source.input),
+                    "value": source.reading.as_ref().ok(), "error": source.reading.as_ref().err(),
+                    "shown": source.shown, "min": source.scale.map(|scale| scale.min()),
+                    "max": source.scale.map(|scale| scale.max())})
+            })
+            .collect();
+        bindings.push(json!({"name": name, "uid": uid, "percent": percent, "min": scale.map(|scale| scale.min()), "max": scale.map(|scale| scale.max()), "color": color, "status": status, "error": error, "sources": sources}));
     }
     let result = json!({"source": stream.source.kind(), "bindings": bindings});
     if failed > 0 {

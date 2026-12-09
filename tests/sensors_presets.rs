@@ -18,13 +18,13 @@ use vu1ctl::sensors::binding::{
     Backlight,
     ScaleSetting,
     SensorValue,
+    Sink,
 };
 use vu1ctl::sensors::config::Config;
 use vu1ctl::sensors::cpu::{
     CpuTimes,
     Load,
 };
-use vu1ctl::sensors::face::Template;
 use vu1ctl::sensors::input::Input;
 use vu1ctl::sensors::network::{
     Counters,
@@ -137,9 +137,12 @@ fn reading(
 fn sensor(id: &str) -> Input {
     Input::Sensor(id.parse().unwrap())
 }
-fn dial(body: &str) -> Config {
-    Config::parse(&format!("version = 1\n[[dial]]\nuid = \"{UID}\"\n{body}"))
-        .unwrap()
+/// A dial named cpu with one source of `body`.
+fn preset_dial(body: &str) -> Config {
+    Config::parse(&format!(
+        "version = 1\n[[dial]]\nname = \"cpu\"\nuid = \"{UID}\"\n[[dial.source]]\n{body}"
+    ))
+    .unwrap()
 }
 
 #[test]
@@ -417,84 +420,68 @@ fn cpu_load_is_the_busy_share_of_cpu_time_between_reads() {
 }
 
 #[test]
-fn a_preset_dial_takes_the_preset_settings_and_writes_only_its_own() {
-    let config = dial("preset = \"cpu-temp\"\n");
+fn a_preset_source_takes_the_preset_settings_and_writes_only_its_own() {
+    let config = preset_dial("preset = \"cpu-temp\"\n");
     let binding = &config.dials[0];
-    assert_eq!(binding.preset, Some(Preset::CpuTemp));
+    let source = &binding.sources[0];
+    assert_eq!(source.preset, Some(Preset::CpuTemp));
     assert_eq!(
-        binding.input,
-        Some((
-            Input::Detected(Preset::CpuTemp),
+        (&source.input, source.scale),
+        (
+            &Input::Detected(Preset::CpuTemp),
             ScaleSetting::Fixed(Preset::CpuTemp.scale())
-        ))
+        )
     );
+    assert_eq!(source.auto_range, Preset::CpuTemp.auto_range());
+    assert_eq!(source.sink, Sink::Needle);
     assert_eq!(
-        binding.backlight,
-        Backlight::Inherit,
-        "presets set no backlight"
-    );
-    let face = binding.face.as_ref().unwrap();
-    assert_eq!(
-        (face.template(), &**face.title(), &**face.unit()),
-        (Template::Blank, "CPU TEMP", "°C")
+        (&binding.backlight, &binding.face),
+        (&Backlight::Inherit, &None),
+        "a preset source sets neither the backlight nor the face"
     );
     let text = config.to_toml().unwrap();
     assert!(
         text.ends_with(&format!(
-            "[[dial]]\nuid = \"{UID}\"\npreset = \"cpu-temp\"\n"
+            "[[dial]]\nname = \"cpu\"\nuid = \"{UID}\"\npreset = \"cpu-temp\"\n"
         )),
         "{text}"
     );
 
     // Overrides replace single values and are all that is written.
-    let config = dial(
-        "preset = \"cpu-temp\"\nsensor = \"zenpower-pci-00c3/temp1_input\"\nmax = 100.0\nbacklight = \"none\"\nface = { title = \"RYZEN\" }\n",
+    let config = preset_dial(
+        "preset = \"cpu-temp\"\nsensor = \"zenpower-pci-00c3/temp1_input\"\nmax = 100.0\nauto_range = \"none\"\nsink = { kind = \"bar\" }\n",
     );
-    let binding = &config.dials[0];
-    let (input, setting) = binding.input.clone().unwrap();
-    assert_eq!(input, sensor("zenpower-pci-00c3/temp1_input"));
-    let ScaleSetting::Fixed(scale) = setting
+    let source = &config.dials[0].sources[0];
+    assert_eq!(source.input, sensor("zenpower-pci-00c3/temp1_input"));
+    let ScaleSetting::Fixed(scale) = source.scale
     else {
-        panic!("a preset dial has a fixed range")
+        panic!("a preset source has a fixed range")
     };
     assert_eq!((scale.min().raw(), scale.max().raw()), (30.0, 100.0));
-    assert_eq!(binding.backlight, Backlight::None);
-    let face = binding.face.as_ref().unwrap();
-    assert_eq!(
-        (face.template(), &**face.title()),
-        (Template::Blank, "RYZEN")
-    );
+    assert_eq!(source.auto_range, None);
+    assert!(source.sink.is_display());
     let text = config.to_toml().unwrap();
     for line in [
         "sensor = \"zenpower-pci-00c3/temp1_input\"",
         "max = 100.0",
-        "backlight = \"none\"",
-        "title = \"RYZEN\"",
+        "auto_range = \"none\"",
+        "kind = \"bar\"",
     ] {
         assert!(text.contains(line), "{line} missing from {text}");
     }
-    assert!(
-        !text.contains("min =") && !text.contains("template"),
-        "{text}"
-    );
+    assert!(!text.contains("min ="), "{text}");
+    assert_eq!(Config::parse(&text).unwrap(), config);
 
-    let bare =
-        dial("preset = \"net-out\"\ninterface = \"wlan0\"\nface = \"none\"\n");
+    let net = preset_dial("preset = \"net-out\"\ninterface = \"wlan0\"\n");
     assert_eq!(
-        bare.dials[0].input.as_ref().unwrap().0,
+        net.dials[0].sources[0].input,
         Input::Network(Network {
             interface: Interface::try_from_str("wlan0").unwrap(),
             direction: Direction::Transmit,
             sum: true,
         })
     );
-    assert_eq!(bare.dials[0].face, None);
-    let text = bare.to_toml().unwrap();
-    assert!(
-        text.contains("interface = \"wlan0\"")
-            && text.contains("face = \"none\""),
-        "{text}"
-    );
+    assert!(net.to_toml().unwrap().contains("interface = \"wlan0\""));
 }
 
 #[test]
@@ -507,45 +494,50 @@ fn every_preset_builds_and_round_trips() {
             ),
             _ => format!("preset = \"{}\"\n", preset.name()),
         };
-        let config = dial(&body);
+        let config = preset_dial(&body);
         assert_eq!(Config::parse(&config.to_toml().unwrap()).unwrap(), config);
     }
 }
 
 #[test]
-fn preset_dials_reject_what_does_not_fit() {
-    let error = |body: &str| {
+fn preset_sources_reject_what_does_not_fit() {
+    let error = |dial: &str, source: &str| {
         Config::parse(&format!(
-            "version = 1\n[[dial]]\nuid = \"{UID}\"\n{body}"
+            "version = 1\n[[dial]]\nname = \"cpu\"\nuid = \"{UID}\"\n{dial}[[dial.source]]\n{source}"
         ))
         .unwrap_err()
         .message
     };
     assert!(
-        error("preset = \"fan-speed\"\n")
+        error("", "preset = \"fan-speed\"\n")
             .contains("cannot tell which fan speed sensor"),
     );
     assert!(
-        error("preset = \"cpu-temp\"\ninterface = \"eth0\"\n")
+        error("", "preset = \"cpu-temp\"\ninterface = \"eth0\"\n")
             .contains("interface needs preset net-in or net-out")
     );
     assert!(
-        error("interface = \"eth0\"\n")
+        error("", "interface = \"eth0\"\n")
             .contains("interface needs preset net-in or net-out")
     );
     assert!(
-        error("preset = \"net-in\"\ninterface = \"eth0\"\nsensor = \"k10temp-pci-00c3/temp1_input\"\n")
+        error("", "preset = \"net-in\"\ninterface = \"eth0\"\nsensor = \"k10temp-pci-00c3/temp1_input\"\n")
             .contains("interface cannot be combined")
     );
     assert!(
-        error("preset = \"cpu-temp\"\nvalue = 5\n")
-            .contains("value cannot be combined with a preset")
+        error("value = 5\n", "preset = \"cpu-temp\"\n")
+            .contains("value is for a dial without a needle source")
     );
     assert!(
-        error("preset = \"net-in\"\ninterface = \"a\\tb\"\n")
+        error("", "preset = \"net-in\"\ninterface = \"a\\tb\"\n")
             .contains("interface"),
         "no host takes a control character in an interface name"
     );
-    assert!(error("preset = \"cpu-temp\"\nmin = 90.0\n").contains("differ"));
-    assert!(error("preset = \"cpu-temp\"\nface = \"off\"\n").contains("none"));
+    assert!(
+        error("", "preset = \"cpu-temp\"\nmin = 90.0\n").contains("differ")
+    );
+    assert!(
+        error("", "preset = \"cpu-temp\"\nauto_range = \"off\"\n")
+            .contains("none")
+    );
 }

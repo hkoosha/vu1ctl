@@ -23,22 +23,40 @@ use serde::{
 };
 
 use super::binding::{
+    ARC_GAP,
+    ARC_THICKNESS,
+    BAR_THICKNESS,
     Backlight,
     CommandTimeout,
+    CriticalRange,
     Defaults,
+    Delta,
     DialBinding,
+    NUMBER_DECIMALS,
+    NUMBER_SIZE,
     PollInterval,
+    RedrawInterval,
     Rule,
     Scale,
     ScaleSetting,
     SensorValue,
+    Settings,
+    Sink,
+    SourceBinding,
 };
 use super::face::{
+    Column,
+    Decimals,
     Face,
     FaceText,
+    Gap,
     Layout,
     LayoutPatch,
+    Row,
+    Side,
     Template,
+    TextSize,
+    Thickness,
 };
 use super::input::{
     External,
@@ -46,8 +64,9 @@ use super::input::{
     Origin,
 };
 use super::matching::{
-    AliasName,
     DialMatch,
+    DialRef,
+    EntryName,
 };
 use super::network::{
     Interface,
@@ -238,9 +257,11 @@ pub struct Config {
     pub sensors_timeout: Duration,
     pub sysfs_root: PathBuf,
     pub lhm_url: LhmUrl,
-    /// Names `[[dial]]` entries may use as `uid = "a:NAME"`: each a UID or a
-    /// UID pattern.
-    pub aliases: BTreeMap<AliasName, DialMatch>,
+    /// `[uids]`: dial names and the UID or UID pattern each stands for. An
+    /// entry without a `uid` of its own takes its name's; one with both gives
+    /// the same. No UID or pattern stands for two names, here or in entries.
+    pub uids: BTreeMap<EntryName, DialMatch>,
+    /// In file order; names and `uid`s are unique.
     pub dials: Vec<DialBinding>,
     /// What dials without settings of their own use.
     pub defaults: Defaults,
@@ -269,7 +290,7 @@ impl Default for Config {
             sensors_timeout: DEFAULT_TIMEOUT,
             sysfs_root: default_sysfs_root(),
             lhm_url: LhmUrl::default(),
-            aliases: BTreeMap::new(),
+            uids: BTreeMap::new(),
             dials: Vec::new(),
             defaults: Defaults::default(),
             unconfigured: Unconfigured::Off,
@@ -327,6 +348,59 @@ impl Config {
         crate::server::config::Config::parse(text)?;
         file.validate()
     }
+    /// What differs from `previous` as the file holds it, one line per
+    /// changed key: `interval_ms: 500 → 250`, `dial gas: face.title: "GAS" →
+    /// "FUEL"`, `dial gas: source 2 delta: (unset) → "5%"`, and dials and
+    /// sources added or removed. Dials are matched by name and sources by
+    /// position; comments, layout and values the file leaves out (defaults, a
+    /// preset's) are not compared.
+    pub fn changes_from(
+        &self,
+        previous: &Self,
+    ) -> Result<Vec<String>, RpcError> {
+        let (old, old_dials) = comparable(previous)?;
+        let (new, new_dials) = comparable(self)?;
+        let mut changes = Vec::new();
+        difference("", "", Some(&old), Some(&new), &mut changes);
+        for (name, dial, sources) in &new_dials {
+            let Some((_, old_dial, old_sources)) =
+                old_dials.iter().find(|(old, ..)| old == name)
+            else {
+                changes.push(format!("dial {name}: added"));
+                continue;
+            };
+            let prefix = format!("dial {name}: ");
+            difference(&prefix, "", Some(old_dial), Some(dial), &mut changes);
+            for index in 0..sources.len().max(old_sources.len()) {
+                let number = index + 1;
+                match (old_sources.get(index), sources.get(index)) {
+                    (Some(old), Some(new)) => difference(
+                        &format!("{prefix}source {number} "),
+                        "",
+                        Some(old),
+                        Some(new),
+                        &mut changes,
+                    ),
+                    (None, Some(new)) => {
+                        changes.push(format!(
+                            "{prefix}source {number} added: {new}"
+                        ));
+                    }
+                    (Some(_), None) => {
+                        changes
+                            .push(format!("{prefix}source {number} removed"));
+                    }
+                    (None, None) => {}
+                }
+            }
+        }
+        for (name, ..) in &old_dials {
+            if !new_dials.iter().any(|(new, ..)| new == name) {
+                changes.push(format!("dial {name}: removed"));
+            }
+        }
+        Ok(changes)
+    }
     /// Serialize; fails if the configuration would not load back.
     pub fn to_toml(&self) -> Result<String, RpcError> {
         let file = File::from_config(self)?;
@@ -341,55 +415,42 @@ impl Config {
         }
         Ok(text)
     }
-    /// The entry whose `uid` is `key`, as written.
-    pub fn entry(
+    /// The entry named `name`.
+    pub fn named(
         &self,
-        key: &DialMatch,
+        name: &EntryName,
     ) -> Option<&DialBinding> {
-        self.dials.iter().find(|d| d.uid == *key)
+        self.dials.iter().find(|d| d.name == *name)
     }
-    /// What `key` names: its alias's UID or pattern, or itself; None for an
-    /// alias without an entry in `aliases`.
-    pub fn target(
+    /// The entry `dial` names: by its name, or by the UID or pattern its
+    /// `uid` holds.
+    pub fn find(
         &self,
-        key: &DialMatch,
-    ) -> Option<DialMatch> {
-        match key {
-            DialMatch::Alias(name) => self.aliases.get(name).cloned(),
-            _ => Some(key.clone()),
+        dial: &DialRef,
+    ) -> Option<&DialBinding> {
+        match dial {
+            DialRef::Name(name) => self.named(name),
+            DialRef::Match(target) => {
+                self.dials.iter().find(|d| d.uid == *target)
+            }
         }
     }
-    /// The key of the entry naming exactly `uid`, its UID or an alias of it;
-    /// `uid` itself when none does, for a new entry.
-    pub fn key_for(
+    /// The name `[uids]` gives `target`, a UID or a UID pattern.
+    pub fn mapped(
         &self,
-        uid: DialUid,
-    ) -> DialMatch {
-        let exact = DialMatch::Uid(uid);
-        self.dials
+        target: &DialMatch,
+    ) -> Option<&EntryName> {
+        self.uids
             .iter()
-            .map(|d| &d.uid)
-            .find(|key| self.target(key).as_ref() == Some(&exact))
-            .cloned()
-            .unwrap_or(exact)
+            .find(|(_, uid)| *uid == target)
+            .map(|(name, _)| name)
     }
-    /// `given` as the entries name it: a UID with an alias entry is that
-    /// alias, so an edit changes the entry rather than adding another.
-    pub fn key(
-        &self,
-        given: DialMatch,
-    ) -> DialMatch {
-        match given {
-            DialMatch::Uid(uid) => self.key_for(uid),
-            other => other,
-        }
-    }
-    /// The entry of dial `uid` named exactly, by its UID or an alias of it.
+    /// The entry naming dial `uid` by its UID.
     pub fn binding(
         &self,
         uid: DialUid,
     ) -> Option<&DialBinding> {
-        self.entry(&self.key_for(uid))
+        self.find(&DialRef::Match(DialMatch::Uid(uid)))
     }
     /// Which dial each entry drives among the `online` ones: an entry naming a
     /// UID drives that dial, online or not; one naming a pattern drives the
@@ -403,16 +464,14 @@ impl Config {
         let mut resolution = Resolution::default();
         let mut patterns = Vec::new();
         for (index, entry) in self.dials.iter().enumerate() {
-            match self.target(&entry.uid) {
-                Some(DialMatch::Uid(uid)) => {
-                    resolution.dials.push((uid, index));
-                    if !online.contains(&uid) {
+            match &entry.uid {
+                DialMatch::Uid(uid) => {
+                    resolution.dials.push((*uid, index));
+                    if !online.contains(uid) {
                         resolution.unmatched.push(index);
                     }
                 }
-                Some(DialMatch::Glob(glob)) => patterns.push((index, glob)),
-                // Validation rejects unknown aliases and aliases of aliases.
-                Some(DialMatch::Alias(_)) | None => {}
+                DialMatch::Glob(glob) => patterns.push((index, glob)),
             }
         }
         let named: BTreeSet<DialUid> =
@@ -457,75 +516,81 @@ impl Config {
         resolution.dials.sort_by_key(|&(_, index)| index);
         resolution
     }
-    /// Entry `index`'s `uid` for messages, with its alias's target.
+    /// Entry `index` for messages: its name and `uid`.
     fn shown(
         &self,
         index: usize,
     ) -> String {
-        let key = &self.dials[index].uid;
-        match (key, self.target(key)) {
-            (DialMatch::Alias(_), Some(target)) => format!("{key} ({target})"),
-            _ => key.to_string(),
-        }
+        let entry = &self.dials[index];
+        format!("{} ({})", entry.name, entry.uid)
     }
-    /// What `sensors run` gives online dial `uid` when no entry drives it:
-    /// needle at 0 % and backlight off, or with `unconfigured = "defaults"`
-    /// the needle at `default_value` and the backlight at
-    /// `default_backlight` (each else 0 % or off). None with
-    /// `unconfigured = "leave"`, or when an entry names it exactly.
-    pub fn unconfigured_binding(
+    /// What `sensors run` gives online dial `uid` when no entry drives it, as
+    /// needle and backlight: 0 % and off, or with `unconfigured = "defaults"`
+    /// `default_value` and `default_backlight` (each else 0 % or off). None
+    /// with `unconfigured = "leave"`, or when an entry names it by its UID.
+    pub fn unconfigured(
         &self,
         uid: DialUid,
-    ) -> Option<DialBinding> {
+    ) -> Option<(Percent, Rgb)> {
         if self.binding(uid).is_some() {
             return None;
         }
-        let (color, value) = match self.unconfigured {
-            Unconfigured::Leave => return None,
-            Unconfigured::Off => (Rgb::default(), percent!(0)),
-            Unconfigured::Defaults => (
-                self.defaults.backlight.unwrap_or_default(),
+        match self.unconfigured {
+            Unconfigured::Leave => None,
+            Unconfigured::Off => Some((percent!(0), Rgb::default())),
+            Unconfigured::Defaults => Some((
                 self.defaults.value.unwrap_or(percent!(0)),
-            ),
-        };
-        Some(
-            DialBinding::new(uid, None, Backlight::Fixed(color))
-                .and_then(|binding| binding.with_value(Some(value)))
-                .expect("a dial without an input takes a colour and a value"),
-        )
+                self.defaults.backlight.unwrap_or_default(),
+            )),
+        }
     }
     /// How long the `sensors` program and each input command may run: the
     /// configured timeout, shortened to the tick when the tick is shorter.
     pub fn command_timeout(&self) -> Duration {
         self.sensors_timeout.min(self.interval)
     }
-    /// How long `binding`'s input command may run: its own timeout, else
-    /// `command_timeout`.
-    pub fn input_timeout(
+    /// How long a source's command may run with `settings` (its own over its
+    /// dial's): their timeout, else `command_timeout`.
+    pub fn timeout(
         &self,
-        binding: &DialBinding,
+        settings: Settings,
     ) -> Duration {
-        binding
+        settings
             .timeout
             .map_or_else(|| self.command_timeout(), CommandTimeout::get)
     }
-    /// Replace the entry with the binding's `uid` in place, or append it.
+    /// Replaces the entry named like `binding` in place, or appends it.
     pub fn set_binding(
         &mut self,
         binding: DialBinding,
     ) {
-        match self.dials.iter_mut().find(|d| d.uid == binding.uid) {
+        match self.dials.iter_mut().find(|d| d.name == binding.name) {
             Some(slot) => *slot = binding,
             None => self.dials.push(binding),
         }
     }
-    /// Removes the entry whose `uid` is `key`; whether there was one.
+    /// Replaces the entry named `name` in place by `binding`, which may be
+    /// named otherwise; whether there was one.
+    pub fn replace(
+        &mut self,
+        name: &EntryName,
+        binding: DialBinding,
+    ) -> bool {
+        match self.dials.iter_mut().find(|d| d.name == *name) {
+            Some(slot) => {
+                *slot = binding;
+                true
+            }
+            None => false,
+        }
+    }
+    /// Removes the entry named `name`; whether there was one.
     pub fn remove(
         &mut self,
-        key: &DialMatch,
+        name: &EntryName,
     ) -> bool {
         let before = self.dials.len();
-        self.dials.retain(|d| d.uid != *key);
+        self.dials.retain(|d| d.name != *name);
         self.dials.len() != before
     }
     /// Layout values every face inherits unless it sets its own.
@@ -558,7 +623,7 @@ impl Config {
                     .map_err(|error| {
                         RpcError::validation(format!(
                             "dial {}: {}",
-                            dial.uid, error.message
+                            dial.name, error.message
                         ))
                     })
             })
@@ -614,6 +679,87 @@ impl Resolution {
     }
 }
 
+/// A dial as `Config::changes_from` compares it: its name, its keys and its
+/// sources, its own source first.
+type ComparableDial = (String, toml::Value, Vec<toml::Value>);
+
+/// `config` as written to the file, split into the global keys and the dials.
+fn comparable(
+    config: &Config
+) -> Result<(toml::Value, Vec<ComparableDial>), RpcError> {
+    let mut file = File::from_config(config)?;
+    let dials = std::mem::take(&mut file.dials)
+        .into_iter()
+        .map(|mut dial| {
+            let mut sources = std::mem::take(&mut dial.sources);
+            if let Some(own) = dial.take_inline() {
+                sources.insert(0, own);
+            }
+            Ok((
+                dial.name.to_string(),
+                comparable_value(&dial)?,
+                sources
+                    .iter()
+                    .map(comparable_value)
+                    .collect::<Result<_, RpcError>>()?,
+            ))
+        })
+        .collect::<Result<_, RpcError>>()?;
+    Ok((comparable_value(&file)?, dials))
+}
+fn comparable_value(item: &impl Serialize) -> Result<toml::Value, RpcError> {
+    toml::Value::try_from(item)
+        .map_err(|e| invalid(format!("cannot compare configurations: {e}")))
+}
+
+/// Appends `PREFIX PATH: OLD → NEW` to `changes` for each value under `path`
+/// that differs, descending into tables both sides hold.
+fn difference(
+    prefix: &str,
+    path: &str,
+    old: Option<&toml::Value>,
+    new: Option<&toml::Value>,
+    changes: &mut Vec<String>,
+) {
+    let key = |key: &str| {
+        if path.is_empty() {
+            key.to_owned()
+        }
+        else {
+            format!("{path}.{key}")
+        }
+    };
+    match (old, new) {
+        (Some(toml::Value::Table(old)), Some(toml::Value::Table(new))) => {
+            for (name, value) in new {
+                difference(
+                    prefix,
+                    &key(name),
+                    old.get(name),
+                    Some(value),
+                    changes,
+                );
+            }
+            for (name, value) in old {
+                if !new.contains_key(name) {
+                    difference(prefix, &key(name), Some(value), None, changes);
+                }
+            }
+        }
+        (old, new) if old == new => {}
+        (old, new) => {
+            let shown = |value: Option<&toml::Value>| {
+                value.map_or_else(|| "(unset)".to_owned(), ToString::to_string)
+            };
+            changes.push(format!(
+                "{prefix}{path}: {} → {}",
+                shown(old),
+                shown(new)
+            ));
+        }
+    }
+}
+
 /// `patch` over the built-in default, validated.
 fn resolve_base(patch: LayoutPatch) -> Result<Layout, RpcError> {
     patch
@@ -662,9 +808,9 @@ struct File {
     /// Settings of `vu1ctl daemon`, and the CLI's `auto_serial`.
     #[serde(default, skip_serializing_if = "toml::Table::is_empty")]
     daemon: toml::Table,
-    /// Names for dial UIDs and UID patterns, used as `uid = "a:NAME"`.
+    /// Dial names and the UID or UID pattern each stands for.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    aliases: BTreeMap<AliasName, DialMatch>,
+    uids: BTreeMap<EntryName, DialMatch>,
     #[serde(default, rename = "dial", skip_serializing_if = "Vec::is_empty")]
     dials: Vec<DialFile>,
 }
@@ -694,12 +840,68 @@ enum Mode {
     Rules,
 }
 
+/// A `[[dial]]` entry. Its own input keys, when it has any, make the source
+/// that comes first, before its `[[dial.source]]` tables, and that drives the
+/// needle: the short form of a dial with one source.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DialFile {
-    uid: DialMatch,
-    #[serde(default, skip_serializing_if = "is_false")]
-    debug: bool,
+    name: EntryName,
+    /// Unset, the UID `[uids]` gives the name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    uid: Option<DialMatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preset: Option<Preset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sensor: Option<SensorId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    command: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    filter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    interface: Option<Interface>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sum_interfaces: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    min: Option<SensorValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max: Option<SensorValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    debug: Option<bool>,
+    /// Least milliseconds between two reads of an input; unset, every tick.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    poll_interval_ms: Option<PollInterval>,
+    /// Milliseconds an input's command may run; unset, `sensors_timeout_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timeout_ms: Option<CommandTimeout>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    redraw_interval_ms: Option<RedrawInterval>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delta: Option<Delta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backlight: Option<Mode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fixed: Option<Rgb>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rules: Option<Vec<RuleFile>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    critical: Vec<CriticalRange>,
+    /// Needle percentage of a dial without a needle source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    value: Option<Percent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_range: Option<Entry<AutoRangeFile>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    face: Option<FaceFile>,
+    #[serde(default, rename = "source", skip_serializing_if = "Vec::is_empty")]
+    sources: Vec<SourceFile>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SourceFile {
     /// Settings to start from; the keys below override them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     preset: Option<Preset>,
@@ -717,39 +919,161 @@ struct DialFile {
     /// Network interface of a net-in or net-out preset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     interface: Option<Interface>,
+    /// With an `interface` pattern, whether the interfaces it matches are
+    /// added up (the default) rather than more than one refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sum_interfaces: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     min: Option<SensorValue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     max: Option<SensorValue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    backlight: Option<Mode>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    fixed: Option<Rgb>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    rules: Option<Vec<RuleFile>>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    critical: Vec<super::binding::CriticalRange>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    face: Option<Entry<FaceFile>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    auto_range: Option<Entry<AutoRangeFile>>,
-    /// Least milliseconds between two reads of the input; unset, every tick.
+    debug: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     poll_interval_ms: Option<PollInterval>,
-    /// Milliseconds the input's command may run; unset, `sensors_timeout_ms`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     timeout_ms: Option<CommandTimeout>,
-    /// Needle percentage of a dial without an input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    value: Option<Percent>,
-    /// With an `interface` pattern, whether the interfaces it matches are
-    /// added up (the default) rather than more than one refused.
+    redraw_interval_ms: Option<RedrawInterval>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    sum_interfaces: Option<bool>,
+    delta: Option<Delta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_range: Option<Entry<AutoRangeFile>>,
+    /// Absent, the needle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sink: Option<SinkFile>,
 }
 
-/// A dial's `face` or `auto_range`: a table, or `"none"` to drop what its
-/// preset gives, which only a preset dial needs to say.
+/// A source's `sink`; absent keys take the defaults in `binding`.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum SinkFile {
+    Needle {},
+    Bar {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thickness: Option<Thickness>,
+    },
+    ArcBelow {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thickness: Option<Thickness>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gap: Option<Gap>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<FaceText>,
+    },
+    ArcAbove {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thickness: Option<Thickness>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gap: Option<Gap>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<FaceText>,
+    },
+    Number {
+        x: Column,
+        y: Row,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<TextSize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decimals: Option<Decimals>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        suffix: Option<FaceText>,
+    },
+}
+impl SinkFile {
+    fn from_sink(sink: &Sink) -> Self {
+        let arc = |thickness: Thickness, gap: Gap, label: &FaceText| {
+            (
+                Some(thickness).filter(|own| *own != ARC_THICKNESS),
+                Some(gap).filter(|own| *own != ARC_GAP),
+                Some(label.clone()).filter(|own| !own.is_empty()),
+            )
+        };
+        match sink {
+            Sink::Needle => Self::Needle {},
+            Sink::Bar { thickness } => Self::Bar {
+                thickness: Some(*thickness).filter(|own| *own != BAR_THICKNESS),
+            },
+            Sink::Arc {
+                side,
+                thickness,
+                gap,
+                label,
+            } => {
+                let (thickness, gap, label) = arc(*thickness, *gap, label);
+                match side {
+                    Side::Inside => Self::ArcBelow {
+                        thickness,
+                        gap,
+                        label,
+                    },
+                    Side::Outside => Self::ArcAbove {
+                        thickness,
+                        gap,
+                        label,
+                    },
+                }
+            }
+            Sink::Number {
+                x,
+                y,
+                size,
+                decimals,
+                suffix,
+            } => Self::Number {
+                x: *x,
+                y: *y,
+                size: Some(*size).filter(|own| *own != NUMBER_SIZE),
+                decimals: Some(*decimals).filter(|own| *own != NUMBER_DECIMALS),
+                suffix: Some(suffix.clone()).filter(|own| !own.is_empty()),
+            },
+        }
+    }
+    fn into_sink(self) -> Sink {
+        match self {
+            Self::Needle {} => Sink::Needle,
+            Self::Bar { thickness } => Sink::Bar {
+                thickness: thickness.unwrap_or(BAR_THICKNESS),
+            },
+            Self::ArcBelow {
+                thickness,
+                gap,
+                label,
+            } => Sink::Arc {
+                side: Side::Inside,
+                thickness: thickness.unwrap_or(ARC_THICKNESS),
+                gap: gap.unwrap_or(ARC_GAP),
+                label: label.unwrap_or_default(),
+            },
+            Self::ArcAbove {
+                thickness,
+                gap,
+                label,
+            } => Sink::Arc {
+                side: Side::Outside,
+                thickness: thickness.unwrap_or(ARC_THICKNESS),
+                gap: gap.unwrap_or(ARC_GAP),
+                label: label.unwrap_or_default(),
+            },
+            Self::Number {
+                x,
+                y,
+                size,
+                decimals,
+                suffix,
+            } => Sink::Number {
+                x,
+                y,
+                size: size.unwrap_or(NUMBER_SIZE),
+                decimals: decimals.unwrap_or(NUMBER_DECIMALS),
+                suffix: suffix.unwrap_or_default(),
+            },
+        }
+    }
+}
+
+/// A source's `auto_range`: a table, or `"none"` to drop what its preset
+/// gives, which only a preset source needs to say.
 enum Entry<T> {
     None,
     Table(T),
@@ -804,8 +1128,7 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Entry<T> {
     }
 }
 
-/// Absent keys take the preset's value, or without a preset a blank face with
-/// no text.
+/// Absent keys draw a blank face with no text.
 #[derive(Serialize, Deserialize, Default, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct FaceFile {
@@ -872,176 +1195,7 @@ impl File {
         let dials = config
             .dials
             .iter()
-            .map(|d| {
-                let preset = d.preset;
-                let uid = d.uid.clone();
-                let unwritable = |what: String| {
-                    invalid(format!(
-                        "dial {uid}: {what} cannot be written to the file"
-                    ))
-                };
-                let (input, setting) = match &d.input {
-                    Some((input, setting)) => (Some(input), Some(setting)),
-                    None => (None, None),
-                };
-                // What equals the preset's is left out, so it follows the preset.
-                let own_input = input.filter(|input| {
-                    preset.and_then(Preset::input).as_ref() != Some(*input)
-                });
-                let (sensor, command, file, filter, interface) = match own_input
-                {
-                    None => (None, None, None, None, None),
-                    Some(Input::Sensor(id)) => {
-                        (Some(id.clone()), None, None, None, None)
-                    }
-                    Some(Input::External(external)) => {
-                        let filter = external.filter().map(str::to_owned);
-                        match external.origin() {
-                            Origin::Command(argv) => {
-                                (None, Some(argv.clone()), None, filter, None)
-                            }
-                            Origin::File(path) => {
-                                (None, None, Some(path.clone()), filter, None)
-                            }
-                        }
-                    }
-                    Some(Input::Network(network))
-                        if preset.and_then(Preset::direction)
-                            == Some(network.direction) =>
-                    {
-                        (None, None, None, None, Some(network))
-                    }
-                    Some(input) => {
-                        return Err(unwritable(format!(
-                            "{input} without its preset"
-                        )));
-                    }
-                };
-                let (min, max) = match (setting, preset) {
-                    (Some(ScaleSetting::Fixed(scale)), Some(preset)) => {
-                        let default = preset.scale();
-                        (
-                            (scale.min() != default.min())
-                                .then_some(scale.min()),
-                            (scale.max() != default.max())
-                                .then_some(scale.max()),
-                        )
-                    }
-                    (Some(ScaleSetting::Fixed(scale)), None) => {
-                        (Some(scale.min()), Some(scale.max()))
-                    }
-                    (Some(ScaleSetting::Current), Some(preset)) => {
-                        return Err(unwritable(format!(
-                            "a range from the first reading with preset {}",
-                            preset.name()
-                        )));
-                    }
-                    (Some(ScaleSetting::Current), None) | (None, _) => {
-                        (None, None)
-                    }
-                };
-                let (backlight, fixed, rules) = match &d.backlight {
-                    Backlight::Inherit => (None, None, None),
-                    Backlight::None => (Some(Mode::None), None, None),
-                    Backlight::Fixed(color) => {
-                        (Some(Mode::Fixed), Some(*color), None)
-                    }
-                    Backlight::Rules { rules, fallback } => (
-                        Some(Mode::Rules),
-                        *fallback,
-                        Some(
-                            rules
-                                .iter()
-                                .map(|r| RuleFile {
-                                    up_to: r.up_to,
-                                    red: r.color.red,
-                                    green: r.color.green,
-                                    blue: r.color.blue,
-                                })
-                                .collect(),
-                        ),
-                    ),
-                };
-                let face = match (&d.face, preset) {
-                    (None, None) => None,
-                    (None, Some(_)) => Some(Entry::None),
-                    (Some(face), None) => Some(Entry::Table(FaceFile {
-                        template: Some(face.template()),
-                        title: Some(face.title().clone())
-                            .filter(|title| !title.is_empty()),
-                        unit: Some(face.unit().clone())
-                            .filter(|unit| !unit.is_empty()),
-                        danger_zone: face.danger_zone(),
-                        layout: face.overrides(),
-                    })),
-                    (Some(face), Some(preset)) => {
-                        let (template, title, unit) = preset.face();
-                        let own = FaceFile {
-                            template: Some(face.template())
-                                .filter(|own| *own != template),
-                            title: Some(face.title().clone())
-                                .filter(|own| *own != title),
-                            unit: Some(face.unit().clone())
-                                .filter(|own| *own != unit),
-                            danger_zone: face.danger_zone(),
-                            layout: face.overrides(),
-                        };
-                        (own != FaceFile::default())
-                            .then_some(Entry::Table(own))
-                    }
-                };
-                // Only what differs from the preset's auto-range is written.
-                let given = preset.and_then(Preset::auto_range);
-                let auto_range = match (d.auto_range, given) {
-                    (None, None) => None,
-                    (None, Some(_)) => Some(Entry::None),
-                    (Some(auto), given) => {
-                        let own = AutoRangeFile {
-                            window_ms: Some(auto.window()).filter(|own| {
-                                given.is_none_or(|given| given.window() != *own)
-                            }),
-                            settle_ms: Some(auto.settle()).filter(|own| {
-                                given.is_none_or(|given| given.settle() != *own)
-                            }),
-                            min_zoom: Some(auto.min_zoom()).filter(|own| {
-                                given.is_none_or(|given| {
-                                    given.min_zoom() != *own
-                                })
-                            }),
-                            start_around: auto.start_around(),
-                            aim: auto.aim(),
-                            ceiling: auto.ceiling(),
-                        };
-                        (own != AutoRangeFile::default())
-                            .then_some(Entry::Table(own))
-                    }
-                };
-                Ok(DialFile {
-                    uid,
-                    debug: d.debug,
-                    preset,
-                    sensor,
-                    command,
-                    file,
-                    filter,
-                    interface: interface
-                        .map(|network| network.interface.clone()),
-                    sum_interfaces: interface
-                        .filter(|network| !network.sum)
-                        .map(|_| false),
-                    min,
-                    max,
-                    backlight,
-                    fixed,
-                    rules,
-                    critical: d.critical.to_vec(),
-                    face,
-                    auto_range,
-                    poll_interval_ms: d.poll_interval,
-                    timeout_ms: d.timeout,
-                    value: d.value,
-                })
-            })
+            .map(|dial| DialFile::from_binding(dial, &config.uids))
             .collect::<Result<_, RpcError>>()?;
         Ok(Self {
             version: ConfigVersion::CURRENT,
@@ -1069,7 +1223,7 @@ impl File {
             provision: config.provision,
             face_layout: config.face_layout,
             daemon: config.daemon.clone(),
-            aliases: config.aliases.clone(),
+            uids: config.uids.clone(),
             dials,
         })
     }
@@ -1101,270 +1255,58 @@ impl File {
         }
         let lhm_url = self.lhm_url.unwrap_or_default();
         let base = resolve_base(self.face_layout)?;
-        for (name, target) in &self.aliases {
-            if let DialMatch::Alias(_) = target {
+        let mut dials: Vec<DialBinding> = Vec::with_capacity(self.dials.len());
+        // Which name each UID or pattern stands for, in [uids] and entries.
+        let mut named: BTreeMap<&DialMatch, &EntryName> = BTreeMap::new();
+        for (name, uid) in &self.uids {
+            if let Some(earlier) = named.insert(uid, name) {
                 return Err(invalid(format!(
-                    "alias {name} names another alias; give a UID or UID pattern"
+                    "[uids] gives both {earlier} and {name} the uid {uid}; keep one"
                 )));
             }
         }
-        let mut dials: Vec<DialBinding> = Vec::with_capacity(self.dials.len());
-        let mut targets = BTreeMap::new();
         for dial in self.dials {
-            let uid = dial.uid;
-            let target = match &uid {
-                DialMatch::Alias(name) => {
-                    self.aliases.get(name).cloned().ok_or_else(|| {
-                        invalid(format!(
-                            "dial {uid}: no alias {name} in [aliases]"
-                        ))
-                    })?
-                }
-                other => other.clone(),
-            };
-            if let Some(earlier) = targets.insert(target.clone(), uid.clone()) {
-                return Err(invalid(if earlier == uid {
-                    format!("dial {uid} is configured more than once")
-                }
-                else {
-                    format!(
-                        "dial {uid} and dial {earlier} both name {target}; keep one entry"
-                    )
-                }));
-            }
-            let dial_error = |e: RpcError| {
-                invalid(format!(
-                    "dial {uid}: {}",
-                    e.message
-                        .strip_prefix(&format!("dial {uid}: "))
-                        .unwrap_or(&e.message)
-                ))
-            };
-            if dial.value.is_some() && dial.preset.is_some() {
+            if dials.iter().any(|earlier| earlier.name == dial.name) {
                 return Err(invalid(format!(
-                    "dial {uid}: value cannot be combined with a preset"
+                    "dial {} is configured more than once",
+                    dial.name
                 )));
             }
-            let network = match (
-                dial.interface,
-                dial.preset.and_then(Preset::direction),
-            ) {
-                (None, _) => {
-                    if dial.sum_interfaces.is_some() {
-                        return Err(invalid(format!(
-                            "dial {uid}: sum_interfaces needs interface"
-                        )));
-                    }
-                    None
-                }
-                (Some(interface), Some(direction)) => {
-                    Some(Input::Network(Network {
-                        interface,
-                        direction,
-                        sum: dial.sum_interfaces.unwrap_or(true),
-                    }))
-                }
-                (Some(_), None) => {
+            let uid = match (&dial.uid, self.uids.get(&dial.name)) {
+                (Some(own), Some(mapped)) if own != mapped => {
                     return Err(invalid(format!(
-                        "dial {uid}: interface needs preset net-in or net-out"
+                        "dial {}: uid {own} differs from {mapped}, which [uids] gives it",
+                        dial.name
+                    )));
+                }
+                (Some(own), _) => own.clone(),
+                (None, Some(mapped)) => mapped.clone(),
+                (None, None) => {
+                    return Err(invalid(format!(
+                        "dial {}: no uid; give it in the entry or in [uids]",
+                        dial.name
                     )));
                 }
             };
-            let input = match (
-                dial.sensor,
-                dial.command,
-                dial.file,
-                dial.filter,
-            ) {
-                (None, None, None, None) => None,
-                (Some(id), None, None, None) => Some(Input::Sensor(id)),
-                (None, Some(argv), None, filter) => Some(Input::External(
-                    External::command(argv, filter).map_err(dial_error)?,
-                )),
-                (None, None, Some(path), filter) => Some(Input::External(
-                    External::file(path, filter).map_err(dial_error)?,
-                )),
-                (_, None, None, Some(_)) => {
-                    return Err(invalid(format!(
-                        "dial {uid}: filter needs a command or file"
-                    )));
-                }
-                _ => {
-                    return Err(invalid(format!(
-                        "dial {uid}: give only one of sensor, command and file"
-                    )));
-                }
-            };
-            let input = match (input, network, dial.preset) {
-                (Some(_), Some(_), _) => {
-                    return Err(invalid(format!(
-                        "dial {uid}: interface cannot be combined with sensor, command or file"
-                    )));
-                }
-                (None, Some(network), _) => Some(network),
-                (None, None, Some(preset)) => {
-                    Some(preset.input().ok_or_else(|| {
-                        invalid(format!("dial {uid}: {}", preset.missing()))
-                    })?)
-                }
-                (input, None, _) => input,
-            };
-            let input = match (input, dial.min, dial.max, dial.preset) {
-                // Either bound of a preset dial can be given alone.
-                (Some(input), min, max, Some(preset)) => {
-                    let given = preset.scale();
-                    let scale = Scale::new(
-                        min.unwrap_or(given.min()),
-                        max.unwrap_or(given.max()),
-                    )
-                    .map_err(dial_error)?;
-                    Some((input, ScaleSetting::Fixed(scale)))
-                }
-                (Some(input), Some(min), Some(max), None) => {
-                    let scale = Scale::new(min, max).map_err(dial_error)?;
-                    Some((input, ScaleSetting::Fixed(scale)))
-                }
-                (Some(input), None, None, None) => {
-                    Some((input, ScaleSetting::Current))
-                }
-                (Some(_), _, _, None) => {
-                    return Err(invalid(format!(
-                        "dial {uid}: min and max must be given together"
-                    )));
-                }
-                (None, None, None, _) => None,
-                _ => {
-                    return Err(invalid(format!(
-                        "dial {uid}: min and max need a sensor, command or file"
-                    )));
-                }
-            };
-            if dial.value.is_some() && input.is_some() {
-                return Err(invalid(format!(
-                    "dial {uid}: value cannot be combined with sensor, command or file"
-                )));
-            }
-            let backlight = match (dial.backlight, dial.fixed, dial.rules) {
-                (None, None, None) | (Some(Mode::Inherit), None, None) => {
-                    Backlight::Inherit
-                }
-                (Some(Mode::Inherit), _, _) => {
-                    return Err(invalid(format!(
-                        "dial {uid}: backlight \"inherit\" takes no fixed colour or rules"
-                    )));
-                }
-                (None, _, _) => {
-                    return Err(invalid(format!(
-                        "dial {uid}: a fixed colour or rules need backlight = \"fixed\" or \"rules\""
-                    )));
-                }
-                (Some(Mode::None), None, None) => Backlight::None,
-                (Some(Mode::None), _, _) => {
-                    return Err(invalid(format!(
-                        "dial {uid}: backlight \"none\" takes no fixed colour or rules"
-                    )));
-                }
-                (Some(Mode::Fixed), Some(color), None) => {
-                    Backlight::Fixed(color)
-                }
-                (Some(Mode::Fixed), None, _) => {
-                    return Err(invalid(format!(
-                        "dial {uid}: backlight \"fixed\" needs a fixed colour"
-                    )));
-                }
-                (Some(Mode::Fixed), Some(_), Some(_)) => {
-                    return Err(invalid(format!(
-                        "dial {uid}: backlight \"fixed\" takes no rules"
-                    )));
-                }
-                (Some(Mode::Rules), fallback, Some(rules)) => Backlight::rules(
-                    rules
-                        .into_iter()
-                        .map(|r| Rule {
-                            up_to: r.up_to,
-                            color: Rgb {
-                                red: r.red,
-                                green: r.green,
-                                blue: r.blue,
-                            },
+            if let Some(other) = dials
+                .iter()
+                .find(|earlier| earlier.uid == uid)
+                .map(|earlier| &earlier.name)
+                .or_else(|| {
+                    self.uids
+                        .iter()
+                        .find(|(name, mapped)| {
+                            **mapped == uid && **name != dial.name
                         })
-                        .collect(),
-                    fallback,
-                )
-                .map_err(dial_error)?,
-                (Some(Mode::Rules), _, None) => {
-                    return Err(invalid(format!(
-                        "dial {uid}: backlight \"rules\" needs rules"
-                    )));
-                }
-            };
-            let face = match (dial.face, dial.preset) {
-                (Some(Entry::None), _) | (None, None) => None,
-                (Some(Entry::Table(face)), _) => Some(face),
-                (None, Some(_)) => Some(FaceFile::default()),
-            }
-            .map(|face| {
-                let (template, title, unit) = dial.preset.map_or_else(
-                    || {
-                        (
-                            Template::Blank,
-                            FaceText::default(),
-                            FaceText::default(),
-                        )
-                    },
-                    Preset::face,
-                );
-                Face::new(
-                    face.template.unwrap_or(template),
-                    face.title.unwrap_or(title),
-                    face.unit.unwrap_or(unit),
-                )
-                .and_then(|built| {
-                    built
-                        .with_danger_zone(face.danger_zone)
-                        .with_layout(base, face.layout)
+                        .map(|(name, _)| name)
                 })
-            })
-            .transpose()
-            .map_err(dial_error)?;
-            let given = dial.preset.and_then(Preset::auto_range);
-            let auto_range = match (dial.auto_range, given) {
-                (Some(Entry::None), _) | (None, None) => None,
-                (None, Some(given)) => Some(given),
-                (Some(Entry::Table(auto)), given) => {
-                    let (Some(window), Some(settle), Some(min_zoom)) = (
-                        auto.window_ms.or(given.map(|given| given.window())),
-                        auto.settle_ms.or(given.map(|given| given.settle())),
-                        auto.min_zoom.or(given.map(|given| given.min_zoom())),
-                    )
-                    else {
-                        return Err(invalid(format!(
-                            "dial {uid}: auto_range needs window_ms, settle_ms and min_zoom"
-                        )));
-                    };
-                    Some(
-                        AutoRange::new(window, settle, min_zoom)
-                            .map_err(dial_error)?
-                            .with_start_around(auto.start_around)
-                            .with_aim(auto.aim)
-                            .with_ceiling(auto.ceiling),
-                    )
-                }
-            };
-            dials.push(
-                DialBinding::new(uid.clone(), input, backlight)
-                    .map(|binding| binding.with_debug(dial.debug))
-                    .map(|binding| binding.with_critical(dial.critical.into()))
-                    .and_then(|binding| binding.with_preset(dial.preset))
-                    .and_then(|binding| binding.with_face(face))
-                    .and_then(|binding| binding.with_auto_range(auto_range))
-                    .and_then(|binding| {
-                        binding.with_poll_interval(dial.poll_interval_ms)
-                    })
-                    .and_then(|binding| binding.with_timeout(dial.timeout_ms))
-                    .and_then(|binding| binding.with_value(dial.value))
-                    .map_err(dial_error)?,
-            );
+            {
+                return Err(invalid(format!(
+                    "dial {} and dial {other} both name {uid}; keep one",
+                    dial.name
+                )));
+            }
+            dials.push(dial.into_binding(base, uid)?);
         }
         Ok(Config {
             interval: self.interval,
@@ -1373,7 +1315,7 @@ impl File {
             sensors_timeout: self.sensors_timeout,
             sysfs_root,
             lhm_url,
-            aliases: self.aliases,
+            uids: self.uids,
             dials,
             defaults: Defaults {
                 backlight: self.default_backlight,
@@ -1385,6 +1327,491 @@ impl File {
             daemon: self.daemon,
             face_layout: self.face_layout,
             base_layout: base,
+        })
+    }
+}
+
+impl DialFile {
+    /// The entry for `d`, its `uid` left out where `uids` gives it.
+    fn from_binding(
+        d: &DialBinding,
+        uids: &BTreeMap<EntryName, DialMatch>,
+    ) -> Result<Self, RpcError> {
+        let (backlight, fixed, rules) = match &d.backlight {
+            Backlight::Inherit => (None, None, None),
+            Backlight::None => (Some(Mode::None), None, None),
+            Backlight::Fixed(color) => (Some(Mode::Fixed), Some(*color), None),
+            Backlight::Rules { rules, fallback } => (
+                Some(Mode::Rules),
+                *fallback,
+                Some(
+                    rules
+                        .iter()
+                        .map(|r| RuleFile {
+                            up_to: r.up_to,
+                            red: r.color.red,
+                            green: r.color.green,
+                            blue: r.color.blue,
+                        })
+                        .collect(),
+                ),
+            ),
+        };
+        let face = d.face.as_ref().map(|face| FaceFile {
+            template: Some(face.template())
+                .filter(|template| *template != Template::Blank),
+            title: Some(face.title().clone()).filter(|title| !title.is_empty()),
+            unit: Some(face.unit().clone()).filter(|unit| !unit.is_empty()),
+            danger_zone: face.danger_zone(),
+            layout: face.overrides(),
+        });
+        let mut sources = d
+            .sources
+            .iter()
+            .enumerate()
+            .map(|(index, source)| {
+                SourceFile::from_binding(source).map_err(|what| {
+                    invalid(format!(
+                        "dial {} source {}: {what} cannot be written to the file",
+                        d.name,
+                        index + 1
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        // A first source driving the needle with no settings of its own is
+        // written with the dial's own keys.
+        let inline = sources
+            .first()
+            .is_some_and(SourceFile::fits_inline)
+            .then(|| sources.remove(0));
+        let Settings {
+            debug,
+            poll_interval,
+            timeout,
+            redraw_interval,
+            delta,
+        } = d.settings;
+        let mut file = Self {
+            name: d.name.clone(),
+            uid: Some(d.uid.clone())
+                .filter(|uid| uids.get(&d.name) != Some(uid)),
+            preset: None,
+            sensor: None,
+            command: None,
+            file: None,
+            filter: None,
+            interface: None,
+            sum_interfaces: None,
+            min: None,
+            max: None,
+            debug,
+            poll_interval_ms: poll_interval,
+            timeout_ms: timeout,
+            redraw_interval_ms: redraw_interval,
+            delta,
+            backlight,
+            fixed,
+            rules,
+            critical: d.critical.to_vec(),
+            value: d.value,
+            auto_range: None,
+            face,
+            sources,
+        };
+        if let Some(source) = inline {
+            file.set_inline(source);
+        }
+        Ok(file)
+    }
+    /// Writes `source`'s input keys as the dial's own.
+    fn set_inline(
+        &mut self,
+        source: SourceFile,
+    ) {
+        self.preset = source.preset;
+        self.sensor = source.sensor;
+        self.command = source.command;
+        self.file = source.file;
+        self.filter = source.filter;
+        self.interface = source.interface;
+        self.sum_interfaces = source.sum_interfaces;
+        self.min = source.min;
+        self.max = source.max;
+        self.auto_range = source.auto_range;
+    }
+    /// The source the dial's own input keys make, if it has any: it drives
+    /// the needle with the dial's settings.
+    fn take_inline(&mut self) -> Option<SourceFile> {
+        let source = SourceFile {
+            preset: self.preset.take(),
+            sensor: self.sensor.take(),
+            command: self.command.take(),
+            file: self.file.take(),
+            filter: self.filter.take(),
+            interface: self.interface.take(),
+            sum_interfaces: self.sum_interfaces.take(),
+            min: self.min.take(),
+            max: self.max.take(),
+            debug: None,
+            poll_interval_ms: None,
+            timeout_ms: None,
+            redraw_interval_ms: None,
+            delta: None,
+            auto_range: self.auto_range.take(),
+            sink: None,
+        };
+        source.has_input_keys().then_some(source)
+    }
+    /// The entry as a binding of `uid`: its own, else the one `[uids]` gives.
+    fn into_binding(
+        mut self,
+        base: Layout,
+        uid: DialMatch,
+    ) -> Result<DialBinding, RpcError> {
+        let inline = self.take_inline();
+        let name = self.name;
+        let fail = |message: String| invalid(format!("dial {name}: {message}"));
+        let backlight = match (self.backlight, self.fixed, self.rules) {
+            (None, None, None) | (Some(Mode::Inherit), None, None) => {
+                Backlight::Inherit
+            }
+            (Some(Mode::Inherit), _, _) => {
+                return Err(fail(
+                    "backlight \"inherit\" takes no fixed colour or rules"
+                        .into(),
+                ));
+            }
+            (None, _, _) => {
+                return Err(fail(
+                    "a fixed colour or rules need backlight = \"fixed\" or \"rules\""
+                        .into(),
+                ));
+            }
+            (Some(Mode::None), None, None) => Backlight::None,
+            (Some(Mode::None), _, _) => {
+                return Err(fail(
+                    "backlight \"none\" takes no fixed colour or rules".into(),
+                ));
+            }
+            (Some(Mode::Fixed), Some(color), None) => Backlight::Fixed(color),
+            (Some(Mode::Fixed), None, _) => {
+                return Err(fail(
+                    "backlight \"fixed\" needs a fixed colour".into(),
+                ));
+            }
+            (Some(Mode::Fixed), Some(_), Some(_)) => {
+                return Err(fail("backlight \"fixed\" takes no rules".into()));
+            }
+            (Some(Mode::Rules), fallback, Some(rules)) => Backlight::rules(
+                rules
+                    .into_iter()
+                    .map(|r| Rule {
+                        up_to: r.up_to,
+                        color: Rgb {
+                            red: r.red,
+                            green: r.green,
+                            blue: r.blue,
+                        },
+                    })
+                    .collect(),
+                fallback,
+            )
+            .map_err(|error| fail(error.message))?,
+            (Some(Mode::Rules), _, None) => {
+                return Err(fail("backlight \"rules\" needs rules".into()));
+            }
+        };
+        let face = self
+            .face
+            .map(|face| {
+                Face::new(
+                    face.template.unwrap_or(Template::Blank),
+                    face.title.unwrap_or_default(),
+                    face.unit.unwrap_or_default(),
+                )
+                .and_then(|built| {
+                    built
+                        .with_danger_zone(face.danger_zone)
+                        .with_layout(base, face.layout)
+                })
+            })
+            .transpose()
+            .map_err(|error| fail(error.message))?;
+        // The dial's own source is source 1; the tables count on from it.
+        let first = 1 + usize::from(inline.is_some());
+        let inline = inline
+            .map(|source| source.into_binding().map_err(fail))
+            .transpose()?;
+        let sources = inline
+            .into_iter()
+            .map(Ok)
+            .chain(self.sources.into_iter().zip(first..).map(
+                |(source, number)| {
+                    source.into_binding().map_err(|message| {
+                        fail(format!("source {number}: {message}"))
+                    })
+                },
+            ))
+            .collect::<Result<_, _>>()?;
+        DialBinding {
+            settings: Settings {
+                debug: self.debug,
+                poll_interval: self.poll_interval_ms,
+                timeout: self.timeout_ms,
+                redraw_interval: self.redraw_interval_ms,
+                delta: self.delta,
+            },
+            sources,
+            backlight,
+            face,
+            critical: self.critical.into(),
+            value: self.value,
+            ..DialBinding::new(name.clone(), uid)
+        }
+        .checked()
+        .map_err(|error| invalid(error.message))
+    }
+}
+
+impl SourceFile {
+    /// Whether it can be written with its dial's own keys: it drives the
+    /// needle and sets nothing of its own.
+    fn fits_inline(&self) -> bool {
+        self.sink.is_none()
+            && self.debug.is_none()
+            && self.poll_interval_ms.is_none()
+            && self.timeout_ms.is_none()
+            && self.redraw_interval_ms.is_none()
+            && self.delta.is_none()
+    }
+    /// Whether any key saying what it reads or on what range is set.
+    fn has_input_keys(&self) -> bool {
+        self.preset.is_some()
+            || self.sensor.is_some()
+            || self.command.is_some()
+            || self.file.is_some()
+            || self.filter.is_some()
+            || self.interface.is_some()
+            || self.sum_interfaces.is_some()
+            || self.min.is_some()
+            || self.max.is_some()
+            || self.auto_range.is_some()
+    }
+    /// The keys of `source`, leaving out what equals its preset's; fails
+    /// naming what the file cannot hold.
+    fn from_binding(source: &SourceBinding) -> Result<Self, String> {
+        let preset = source.preset;
+        let own_input = Some(&source.input).filter(|input| {
+            preset.and_then(Preset::input).as_ref() != Some(*input)
+        });
+        let (sensor, command, file, filter, interface) = match own_input {
+            None => (None, None, None, None, None),
+            Some(Input::Sensor(id)) => {
+                (Some(id.clone()), None, None, None, None)
+            }
+            Some(Input::External(external)) => {
+                let filter = external.filter().map(str::to_owned);
+                match external.origin() {
+                    Origin::Command(argv) => {
+                        (None, Some(argv.clone()), None, filter, None)
+                    }
+                    Origin::File(path) => {
+                        (None, None, Some(path.clone()), filter, None)
+                    }
+                }
+            }
+            Some(Input::Network(network))
+                if preset.and_then(Preset::direction)
+                    == Some(network.direction) =>
+            {
+                (None, None, None, None, Some(network))
+            }
+            Some(input) => return Err(format!("{input} without its preset")),
+        };
+        let (min, max) = match (source.scale, preset) {
+            (ScaleSetting::Fixed(scale), Some(preset)) => {
+                let given = preset.scale();
+                (
+                    (scale.min() != given.min()).then_some(scale.min()),
+                    (scale.max() != given.max()).then_some(scale.max()),
+                )
+            }
+            (ScaleSetting::Fixed(scale), None) => {
+                (Some(scale.min()), Some(scale.max()))
+            }
+            (ScaleSetting::Current, Some(preset)) => {
+                return Err(format!(
+                    "a range from the first reading with preset {}",
+                    preset.name()
+                ));
+            }
+            (ScaleSetting::Current, None) => (None, None),
+        };
+        // Only what differs from the preset's auto-range is written.
+        let given = preset.and_then(Preset::auto_range);
+        let auto_range = match (source.auto_range, given) {
+            (None, None) => None,
+            (None, Some(_)) => Some(Entry::None),
+            (Some(auto), given) => {
+                let own = AutoRangeFile {
+                    window_ms: Some(auto.window()).filter(|own| {
+                        given.is_none_or(|given| given.window() != *own)
+                    }),
+                    settle_ms: Some(auto.settle()).filter(|own| {
+                        given.is_none_or(|given| given.settle() != *own)
+                    }),
+                    min_zoom: Some(auto.min_zoom()).filter(|own| {
+                        given.is_none_or(|given| given.min_zoom() != *own)
+                    }),
+                    start_around: auto.start_around(),
+                    aim: auto.aim(),
+                    ceiling: auto.ceiling(),
+                };
+                (own != AutoRangeFile::default()).then_some(Entry::Table(own))
+            }
+        };
+        let Settings {
+            debug,
+            poll_interval,
+            timeout,
+            redraw_interval,
+            delta,
+        } = source.settings;
+        Ok(Self {
+            preset,
+            sensor,
+            command,
+            file,
+            filter,
+            interface: interface.map(|network| network.interface.clone()),
+            sum_interfaces: interface
+                .filter(|network| !network.sum)
+                .map(|_| false),
+            min,
+            max,
+            debug,
+            poll_interval_ms: poll_interval,
+            timeout_ms: timeout,
+            redraw_interval_ms: redraw_interval,
+            delta,
+            auto_range,
+            sink: Some(&source.sink)
+                .filter(|sink| **sink != Sink::Needle)
+                .map(SinkFile::from_sink),
+        })
+    }
+    fn into_binding(self) -> Result<SourceBinding, String> {
+        let network =
+            match (self.interface, self.preset.and_then(Preset::direction)) {
+                (None, _) => {
+                    if self.sum_interfaces.is_some() {
+                        return Err("sum_interfaces needs interface".into());
+                    }
+                    None
+                }
+                (Some(interface), Some(direction)) => {
+                    Some(Input::Network(Network {
+                        interface,
+                        direction,
+                        sum: self.sum_interfaces.unwrap_or(true),
+                    }))
+                }
+                (Some(_), None) => {
+                    return Err(
+                        "interface needs preset net-in or net-out".into()
+                    );
+                }
+            };
+        let input = match (self.sensor, self.command, self.file, self.filter) {
+            (None, None, None, None) => None,
+            (Some(id), None, None, None) => Some(Input::Sensor(id)),
+            (None, Some(argv), None, filter) => Some(Input::External(
+                External::command(argv, filter).map_err(|e| e.message)?,
+            )),
+            (None, None, Some(path), filter) => Some(Input::External(
+                External::file(path, filter).map_err(|e| e.message)?,
+            )),
+            (_, None, None, Some(_)) => {
+                return Err("filter needs a command or file".into());
+            }
+            _ => {
+                return Err("give only one of sensor, command and file".into());
+            }
+        };
+        let input = match (input, network, self.preset) {
+            (Some(_), Some(_), _) => {
+                return Err(
+                    "interface cannot be combined with sensor, command or file"
+                        .into(),
+                );
+            }
+            (None, Some(network), _) => network,
+            (Some(input), None, _) => input,
+            (None, None, Some(preset)) => {
+                preset.input().ok_or_else(|| preset.missing())?
+            }
+            (None, None, None) => {
+                return Err(
+                    "give a sensor, command, file or preset to read".into()
+                );
+            }
+        };
+        let scale = match (self.min, self.max, self.preset) {
+            // Either bound of a preset source can be given alone.
+            (min, max, Some(preset)) => {
+                let given = preset.scale();
+                ScaleSetting::Fixed(
+                    Scale::new(
+                        min.unwrap_or(given.min()),
+                        max.unwrap_or(given.max()),
+                    )
+                    .map_err(|e| e.message)?,
+                )
+            }
+            (Some(min), Some(max), None) => ScaleSetting::Fixed(
+                Scale::new(min, max).map_err(|e| e.message)?,
+            ),
+            (None, None, None) => ScaleSetting::Current,
+            _ => return Err("min and max must be given together".into()),
+        };
+        let given = self.preset.and_then(Preset::auto_range);
+        let auto_range = match (self.auto_range, given) {
+            (Some(Entry::None), _) | (None, None) => None,
+            (None, Some(given)) => Some(given),
+            (Some(Entry::Table(auto)), given) => {
+                let (Some(window), Some(settle), Some(min_zoom)) = (
+                    auto.window_ms.or(given.map(|given| given.window())),
+                    auto.settle_ms.or(given.map(|given| given.settle())),
+                    auto.min_zoom.or(given.map(|given| given.min_zoom())),
+                )
+                else {
+                    return Err(
+                        "auto_range needs window_ms, settle_ms and min_zoom"
+                            .into(),
+                    );
+                };
+                Some(
+                    AutoRange::new(window, settle, min_zoom)
+                        .map_err(|e| e.message)?
+                        .with_start_around(auto.start_around)
+                        .with_aim(auto.aim)
+                        .with_ceiling(auto.ceiling),
+                )
+            }
+        };
+        Ok(SourceBinding {
+            preset: self.preset,
+            auto_range,
+            settings: Settings {
+                debug: self.debug,
+                poll_interval: self.poll_interval_ms,
+                timeout: self.timeout_ms,
+                redraw_interval: self.redraw_interval_ms,
+                delta: self.delta,
+            },
+            sink: self.sink.map_or(Sink::Needle, SinkFile::into_sink),
+            ..SourceBinding::new(input, scale)
         })
     }
 }

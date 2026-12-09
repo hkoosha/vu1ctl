@@ -7,6 +7,7 @@ use std::collections::{
     BTreeSet,
 };
 use std::f64::consts::TAU;
+use std::sync::Arc;
 use std::sync::atomic::{
     AtomicBool,
     Ordering,
@@ -30,6 +31,7 @@ use crate::sensors::binding::{
 use crate::sensors::face::{
     Face,
     FaceText,
+    Picture,
     Template,
 };
 use crate::sensors::output::Output;
@@ -370,7 +372,14 @@ fn deliver(
     // The face first, so the needle moves on the scale it belongs to.
     if !matches!(&sent.face, Some((face, scale)) if *face == scene.face && *scale == scene.scale)
     {
-        output.set_image(uid, &scene.face.render(scene.scale, &[])?)?;
+        let picture = Picture {
+            face: Some(scene.face.clone()),
+            layout: scene.face.layout(),
+            scale: Some(scene.scale),
+            critical: Arc::from([]),
+            marks: Vec::new(),
+        };
+        output.set_image(uid, &picture.render()?)?;
         sent.face = Some((scene.face.clone(), scene.scale));
     }
     let Some(percent) = SensorValue::try_make(scene.value)
@@ -605,7 +614,16 @@ mod tests {
     fn every_gauge_builds_its_face_and_range() {
         for gauge in GAUGES {
             let scale = Scale::new(gauge.low, gauge.high).unwrap();
-            gauge.face().unwrap().render(scale, &[]).unwrap();
+            let face = gauge.face().unwrap();
+            Picture {
+                layout: face.layout(),
+                face: Some(face),
+                scale: Some(scale),
+                critical: Arc::from([]),
+                marks: Vec::new(),
+            }
+            .render()
+            .unwrap();
             assert!(
                 (gauge.low.raw()..=gauge.high.raw()).contains(&gauge.rest),
                 "{}",

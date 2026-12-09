@@ -154,7 +154,7 @@ fn config_is_explicit_bounded_and_has_no_auth_fields() {
     fs::write(
         &path,
         format!(
-            "version = 1\ninterval_ms = 500\n\n[daemon]\nserial_port = '{}'\n\n[[dial]]\nuid = \"000102030405060708090a0b\"\nvalue = 5\n",
+            "version = 1\ninterval_ms = 500\n\n[daemon]\nserial_port = '{}'\n\n[[dial]]\nname = \"lamp\"\nuid = \"000102030405060708090a0b\"\nvalue = 5\n",
             port()
         ),
     )

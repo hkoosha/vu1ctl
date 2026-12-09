@@ -86,3 +86,9 @@ os-boundary:
     printf 'OS-specific code outside src/os/:\n%s\n' "$bad" >&2
     exit 1
   fi
+
+_quick:
+  sudo cp ./arena/vu1.toml /etc/vu1/vu1.toml
+quick: install _quick restart follow
+alias q := quick
+alias _q := _quick

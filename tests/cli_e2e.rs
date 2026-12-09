@@ -926,6 +926,79 @@ fn rejected_cli_values_name_what_was_expected() {
             ],
             "row 200 is outside 0–143",
         ),
+        (
+            vec![
+                "sensors",
+                "settings",
+                UID,
+                "--source",
+                "0",
+                "--debug",
+                "true",
+            ],
+            "`0` is not a source: give its number, counting from 1",
+        ),
+        (
+            vec![
+                "sensors",
+                "settings",
+                UID,
+                "--poll-interval",
+                "500ms",
+            ],
+            "`500ms` is not a poll interval from 1s to 24h",
+        ),
+        (
+            vec![
+                "sensors",
+                "settings",
+                UID,
+                "--delta",
+                "150%",
+            ],
+            "delta 150% must be within 0–100 %",
+        ),
+        (
+            vec![
+                "sensors",
+                "settings",
+                UID,
+                "--debug",
+                "yes",
+            ],
+            "`yes` is not true, false or inherit",
+        ),
+        (
+            vec![
+                "sensors",
+                "source",
+                "sink",
+                UID,
+                "1",
+                "--sink",
+                "bar",
+                "--thickness",
+                "41",
+            ],
+            "`41` is not a thickness: give a whole number 1–40",
+        ),
+        (
+            vec![
+                "sensors",
+                "name",
+                UID,
+                "Cpu",
+            ],
+            "\"Cpu\" is not a dial name",
+        ),
+        (
+            vec![
+                "sensors",
+                "face",
+                "Cpu",
+            ],
+            "`Cpu` is not a dial: give its name",
+        ),
     ] {
         let output = cli("127.0.0.1:1", &arguments, None);
         assert_eq!(output.status.code(), Some(2), "{arguments:?}");
@@ -942,7 +1015,9 @@ fn completion_config(
 ) {
     let mut text = String::from("version = 1\n");
     for uid in uids {
-        text.push_str(&format!("[[dial]]\nuid = \"{uid}\"\n"));
+        text.push_str(&format!(
+            "[[dial]]\nname = \"dial_{uid}\"\nuid = \"{uid}\"\n"
+        ));
     }
     std::fs::write(path, text).unwrap();
 }
@@ -1103,7 +1178,26 @@ fn completion_covers_uid_positions_and_all_shell_protocols() {
         ],
         vec![
             "sensors",
-            "poll-interval",
+            "settings",
+        ],
+        vec![
+            "sensors",
+            "name",
+        ],
+        vec![
+            "sensors",
+            "source",
+            "add",
+        ],
+        vec![
+            "sensors",
+            "source",
+            "remove",
+        ],
+        vec![
+            "sensors",
+            "source",
+            "sink",
         ],
         vec![
             "sensors",
@@ -1117,6 +1211,25 @@ fn completion_covers_uid_positions_and_all_shell_protocols() {
         let mut arguments = position;
         arguments.push("0001");
         assert_eq!(completion("bash", &temp.0, &arguments), [UID]);
+    }
+    // Entry names complete where a configured dial is named.
+    for position in [
+        "bind",
+        "settings",
+        "unbind",
+    ] {
+        assert_eq!(
+            completion(
+                "bash",
+                &temp.0,
+                &[
+                    "sensors",
+                    position,
+                    "dial_"
+                ]
+            ),
+            [format!("dial_{UID}")]
+        );
     }
     for shell in [
         "bash",
@@ -1500,7 +1613,7 @@ COMP_CWORD=3
 COMP_TYPE=9
 _clap_complete_vu1ctl vu1ctl 0001 show
 printf '%s\n' "${COMPREPLY[@]}"
-printf '[[dial]]\nuid = "111122223333444455556666"\n' >> "$XDG_CONFIG_HOME/vu1/vu1.toml"
+printf '[[dial]]\nname = "late"\nuid = "111122223333444455556666"\n' >> "$XDG_CONFIG_HOME/vu1/vu1.toml"
 COMP_WORDS=(vu1ctl sensors layout 1111)
 _clap_complete_vu1ctl vu1ctl 1111 layout
 printf '%s\n' "${COMPREPLY[@]}"
@@ -1564,31 +1677,39 @@ fn hub_compare_lists_both_sides_and_each_mismatch() {
 
     std::fs::write(
         &path,
-        format!("version = 1\n[[dial]]\nuid = \"{OFFLINE}\"\n[[dial]]\nuid = \"{UID}\"\n"),
+        format!("version = 1\n[[dial]]\nname = \"offline\"\nuid = \"{OFFLINE}\"\n[[dial]]\nname = \"online\"\nuid = \"{UID}\"\n"),
     )
     .unwrap();
     let both = result(compare());
     assert_eq!(
         both["configured"],
         serde_json::json!([
-            OFFLINE,
-            UID
+            {"name": "offline", "uid": OFFLINE},
+            {"name": "online", "uid": UID}
         ])
     );
     assert_eq!(both["found"].as_array().unwrap().len(), 1, "{both}");
     assert_eq!(both["found"][0]["uid"], UID);
     assert!(both["found"][0]["index"].is_u64(), "{both}");
-    assert_eq!(both["missing"], serde_json::json!([OFFLINE]));
+    assert_eq!(
+        both["missing"],
+        serde_json::json!([{"name": "offline", "uid": OFFLINE}])
+    );
     assert_eq!(both["unconfigured"], serde_json::json!([]));
     assert_eq!(both["config"], path.to_str().unwrap());
 
     std::fs::write(
         &path,
-        format!("version = 1\n[[dial]]\nuid = \"{OFFLINE}\"\n"),
+        format!(
+            "version = 1\n[[dial]]\nname = \"offline\"\nuid = \"{OFFLINE}\"\n"
+        ),
     )
     .unwrap();
     let neither = result(compare());
-    assert_eq!(neither["missing"], serde_json::json!([OFFLINE]));
+    assert_eq!(
+        neither["missing"],
+        serde_json::json!([{"name": "offline", "uid": OFFLINE}])
+    );
     assert_eq!(neither["unconfigured"], serde_json::json!([UID]));
 
     std::fs::remove_file(&path).unwrap();
@@ -1742,4 +1863,773 @@ fn service_edit_checks_the_command_line_before_touching_the_service() {
         ],
     );
     assert_eq!(targeted.status.code(), Some(2), "{targeted:?}");
+}
+
+/// `vu1ctl --json sensors --config CONFIG ARGS`, which needs no target.
+fn sensors(
+    config: &std::path::Path,
+    arguments: &[&str],
+) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_vu1ctl"))
+        .args([
+            "--json",
+            "sensors",
+            "--config",
+            config.to_str().unwrap(),
+        ])
+        .args(arguments)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+fn sensors_ok(
+    config: &std::path::Path,
+    arguments: &[&str],
+) -> serde_json::Value {
+    let output = sensors(config, arguments);
+    assert!(
+        output.status.success(),
+        "{arguments:?}: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+/// The error message of a sensors command that must fail.
+fn sensors_error(
+    config: &std::path::Path,
+    arguments: &[&str],
+) -> String {
+    let output = sensors(config, arguments);
+    assert!(!output.status.success(), "{arguments:?} succeeded");
+    let response: serde_json::Value =
+        serde_json::from_slice(&output.stdout).unwrap();
+    response["error"]["message"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn sensors_entries_take_their_uid_from_the_uids_table() {
+    let temp = TempDir::new();
+    let config = temp.0.join("vu1.toml");
+    let reading = temp.0.join("reading");
+    std::fs::write(&reading, "42").unwrap();
+    let file = reading.to_str().unwrap();
+    std::fs::write(&config, format!("version = 1\n[uids]\ngas = \"{UID}\"\n"))
+        .unwrap();
+
+    // A mapped name creates its entry, which the file writes without a uid.
+    let created = sensors_ok(
+        &config,
+        &[
+            "bind",
+            "gas",
+            "--file",
+            file,
+        ],
+    );
+    assert_eq!(created["binding"]["name"], "gas", "{created}");
+    assert_eq!(created["binding"]["uid"], UID);
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains("[[dial]]\nname = \"gas\"\nfile = "), "{text}");
+    // The UID finds the same entry rather than creating another.
+    sensors_ok(
+        &config,
+        &[
+            "backlight",
+            UID,
+            "--none",
+        ],
+    );
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert_eq!(text.matches("[[dial]]").count(), 1, "{text}");
+
+    // A rename takes the mapped name along.
+    sensors_ok(
+        &config,
+        &[
+            "name",
+            "gas",
+            "fuel",
+        ],
+    );
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(
+        text.contains(&format!("[uids]\nfuel = \"{UID}\""))
+            && !text.contains("gas"),
+        "{text}"
+    );
+    assert_eq!(
+        sensors_ok(&config, &["show"])["bindings"][0]["name"],
+        "fuel"
+    );
+    let message = sensors_error(
+        &config,
+        &[
+            "bind",
+            "nope",
+            "--file",
+            file,
+        ],
+    );
+    assert!(message.contains("[uids]"), "{message}");
+}
+
+#[test]
+fn sensors_entries_are_named_and_found_by_name_uid_or_pattern() {
+    let temp = TempDir::new();
+    let config = temp.0.join("vu1.toml");
+    let reading = temp.0.join("reading");
+    std::fs::write(&reading, "42").unwrap();
+    let file = reading.to_str().unwrap();
+    let default_name = format!("dial_{UID}");
+
+    let created = sensors_ok(
+        &config,
+        &[
+            "bind",
+            UID,
+            "--file",
+            file,
+        ],
+    );
+    assert_eq!(
+        created["binding"]["name"],
+        default_name.as_str(),
+        "{created}"
+    );
+    assert_eq!(created["binding"]["uid"], UID);
+    assert_eq!(created["binding"]["sources"][0]["sink"]["kind"], "needle");
+
+    let message = sensors_error(
+        &config,
+        &[
+            "bind",
+            "3031*",
+            "--file",
+            file,
+        ],
+    );
+    assert!(message.contains("--name"), "{message}");
+    let named = sensors_ok(
+        &config,
+        &[
+            "bind",
+            "3031*",
+            "--file",
+            file,
+            "--name",
+            "load",
+        ],
+    );
+    assert_eq!(
+        (&named["binding"]["name"], &named["binding"]["uid"]),
+        (&"load".into(), &"3031*".into())
+    );
+    let message = sensors_error(
+        &config,
+        &[
+            "bind",
+            "gpu",
+            "--file",
+            file,
+        ],
+    );
+    assert!(
+        message.contains("no dial is named gpu")
+            && message.contains("give the dial's UID"),
+        "{message}"
+    );
+    let message = sensors_error(
+        &config,
+        &[
+            "bind",
+            UID,
+            "--file",
+            file,
+            "--name",
+            "other",
+        ],
+    );
+    assert!(message.contains("vu1ctl sensors name"), "{message}");
+    let message = sensors_error(
+        &config,
+        &[
+            "bind",
+            "aaaaaaaaaaaaaaaaaaaaaaaa",
+            "--file",
+            file,
+            "--name",
+            "load",
+        ],
+    );
+    assert!(message.contains("taken"), "{message}");
+
+    let renamed = sensors_ok(
+        &config,
+        &[
+            "name",
+            &default_name,
+            "cpu",
+        ],
+    );
+    assert_eq!(
+        (&renamed["renamed"], &renamed["binding"]["name"]),
+        (&default_name.as_str().into(), &"cpu".into())
+    );
+    let message = sensors_error(
+        &config,
+        &[
+            "name",
+            "cpu",
+            "load",
+        ],
+    );
+    assert!(message.contains("taken"), "{message}");
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(
+        text.contains(&format!("name = \"cpu\"\nuid = \"{UID}\""))
+            && !text.contains("dial_"),
+        "{text}"
+    );
+
+    // Name, UID and pattern all reach the same entries.
+    for (dial, name) in [
+        ("cpu", "cpu"),
+        (UID, "cpu"),
+        ("load", "load"),
+        ("3031*", "load"),
+    ] {
+        let set = sensors_ok(
+            &config,
+            &[
+                "settings",
+                dial,
+                "--debug",
+                "true",
+            ],
+        );
+        assert_eq!(set["binding"]["name"], name, "{dial}");
+    }
+    let message = sensors_error(
+        &config,
+        &[
+            "settings",
+            "aaaa*",
+            "--debug",
+            "true",
+        ],
+    );
+    assert!(message.contains("aaaa* has no entry"), "{message}");
+
+    // Removing an entry by name leaves the others.
+    let removed = sensors_ok(
+        &config,
+        &[
+            "unbind",
+            "load",
+        ],
+    );
+    assert_eq!(removed["removed"], "load");
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(!text.contains("3031*") && text.contains(UID), "{text}");
+}
+
+#[test]
+fn sensors_sources_are_added_redirected_and_removed() {
+    let temp = TempDir::new();
+    let config = temp.0.join("vu1.toml");
+    let reading = temp.0.join("reading");
+    std::fs::write(&reading, "42").unwrap();
+    let file = reading.to_str().unwrap();
+    std::fs::write(
+        &config,
+        format!("version = 1\n[[dial]]\nname = \"cpu\"\nuid = \"{UID}\"\nvalue = 50\n"),
+    )
+    .unwrap();
+    let source = |extra: &[&'static str]| {
+        let mut arguments: Vec<&str> = vec![
+            "source",
+            "add",
+            "cpu",
+            "--min",
+            "0",
+            "--max",
+            "100",
+        ];
+        arguments.extend_from_slice(extra);
+        arguments.extend_from_slice(&[
+            "--file",
+            file,
+        ]);
+        arguments
+    };
+    let sinks = |binding: &serde_json::Value| {
+        binding["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|source| source["sink"]["kind"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+
+    // A mark keeps the dial's own value; rules need a needle source.
+    let barred = sensors_ok(
+        &config,
+        &source(&[
+            "--sink",
+            "bar",
+        ]),
+    )["binding"]
+        .clone();
+    assert_eq!(
+        (barred["value"].as_u64(), sinks(&barred)),
+        (Some(50), vec!["bar".to_owned()])
+    );
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(
+        text.contains("kind = \"bar\"") && !text.contains("thickness"),
+        "the default thickness is left out: {text}"
+    );
+    let message = sensors_error(
+        &config,
+        &[
+            "backlight",
+            "cpu",
+            "--rule",
+            "60=green",
+        ],
+    );
+    assert!(
+        message.contains("backlight rules need a needle source"),
+        "{message}"
+    );
+
+    // A needle source replaces the dial's value.
+    let needled = sensors_ok(&config, &source(&[]))["binding"].clone();
+    assert!(needled["value"].is_null(), "{needled}");
+    assert_eq!(
+        sinks(&needled),
+        [
+            "bar",
+            "needle"
+        ]
+    );
+    sensors_ok(
+        &config,
+        &[
+            "backlight",
+            "cpu",
+            "--rule",
+            "60=green",
+        ],
+    );
+
+    for (extra, expected) in [
+        (
+            vec![
+                "--sink",
+                "number",
+                "--x",
+                "10",
+            ],
+            "a number sink needs --x and --y",
+        ),
+        (
+            vec![
+                "--sink",
+                "bar",
+                "--gap",
+                "2",
+            ],
+            "--gap does not apply to a bar sink",
+        ),
+        (
+            vec![
+                "--suffix",
+                "C",
+            ],
+            "--suffix does not apply to a needle sink",
+        ),
+    ] {
+        let message = sensors_error(&config, &source(&extra));
+        assert!(message.contains(expected), "{extra:?}: {message}");
+    }
+    let numbered = sensors_ok(
+        &config,
+        &source(&[
+            "--sink",
+            "number",
+            "--x",
+            "10",
+            "--y",
+            "100",
+            "--decimals",
+            "1",
+            "--suffix",
+            "C",
+        ]),
+    )["binding"]
+        .clone();
+    assert_eq!(
+        numbered["sources"][2]["sink"],
+        serde_json::json!({"kind": "number", "x": 10, "y": 100, "size": "10x14", "decimals": 1, "suffix": "C"})
+    );
+
+    // Another sink keeps the source's input; options it leaves out take the defaults.
+    let arced = sensors_ok(
+        &config,
+        &[
+            "source",
+            "sink",
+            "cpu",
+            "1",
+            "--sink",
+            "arc-above",
+            "--gap",
+            "0",
+        ],
+    )["binding"]
+        .clone();
+    assert_eq!(
+        arced["sources"][0]["sink"],
+        serde_json::json!({"kind": "arc_above", "thickness": 4, "gap": 0, "label": ""})
+    );
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(
+        text.contains("kind = \"arc_above\"") && text.contains("gap = 0"),
+        "{text}"
+    );
+    let message = sensors_error(
+        &config,
+        &[
+            "source",
+            "sink",
+            "cpu",
+            "2",
+            "--sink",
+            "bar",
+        ],
+    );
+    assert!(
+        message.contains("backlight rules need a needle source"),
+        "the needle the rules follow stays: {message}"
+    );
+
+    // Rebinding a source keeps where it shows.
+    let rebound = sensors_ok(
+        &config,
+        &[
+            "bind",
+            "cpu",
+            "--file",
+            file,
+            "--source",
+            "1",
+            "--min",
+            "0",
+            "--max",
+            "200",
+        ],
+    )["binding"]
+        .clone();
+    assert_eq!(
+        (
+            &rebound["sources"][0]["sink"]["kind"],
+            &rebound["sources"][0]["max"]
+        ),
+        (&"arc_above".into(), &200.0.into())
+    );
+    let message = sensors_error(
+        &config,
+        &[
+            "bind",
+            "cpu",
+            "--file",
+            file,
+            "--source",
+            "5",
+        ],
+    );
+    assert!(
+        message.contains("give 1 to 3, or 4 to add one"),
+        "{message}"
+    );
+
+    // A preset keeps the source's sink and gives the dial its face.
+    let preset = sensors_ok(
+        &config,
+        &[
+            "preset",
+            "cpu",
+            "net-in",
+            "--interface",
+            "eth9",
+            "--source",
+            "3",
+        ],
+    )["binding"]
+        .clone();
+    assert_eq!(
+        (
+            &preset["sources"][2]["preset"],
+            &preset["sources"][2]["sink"]["kind"],
+            &preset["face"]["title"]
+        ),
+        (&"net-in".into(), &"number".into(), &"NET IN".into()),
+        "{preset}"
+    );
+
+    let removed = sensors_ok(
+        &config,
+        &[
+            "source",
+            "remove",
+            "cpu",
+            "1",
+        ],
+    )["binding"]
+        .clone();
+    assert_eq!(
+        sinks(&removed),
+        [
+            "needle",
+            "number"
+        ],
+        "later sources move up"
+    );
+    let message = sensors_error(
+        &config,
+        &[
+            "source",
+            "remove",
+            "cpu",
+            "3",
+        ],
+    );
+    assert!(message.contains("give 1 to 2"), "{message}");
+    let unbound = sensors_ok(
+        &config,
+        &[
+            "unbind",
+            "cpu",
+            "--source",
+            "2",
+        ],
+    )["binding"]
+        .clone();
+    assert_eq!(sinks(&unbound), ["needle"]);
+}
+
+#[test]
+fn sensors_settings_are_inherited_until_a_source_sets_its_own() {
+    let temp = TempDir::new();
+    let config = temp.0.join("vu1.toml");
+    let reading = temp.0.join("reading");
+    std::fs::write(&reading, "42").unwrap();
+    let file = reading.to_str().unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "version = 1\n[[dial]]\nname = \"cpu\"\nuid = \"{UID}\"\n\
+             [[dial.source]]\nfile = {file:?}\nmin = 0\nmax = 100\n\
+             [[dial.source]]\nfile = {file:?}\nmin = 0\nmax = 100\nsink = {{ kind = \"bar\" }}\n"
+        ),
+    )
+    .unwrap();
+    let dial = sensors_ok(
+        &config,
+        &[
+            "settings",
+            "cpu",
+            "--poll-interval",
+            "2m",
+            "--delta",
+            "5%",
+            "--redraw-interval",
+            "0",
+        ],
+    )["binding"]
+        .clone();
+    assert_eq!(
+        dial["settings"],
+        serde_json::json!({"poll_interval_ms": 120000, "redraw_interval_ms": 0, "delta": "5%"})
+    );
+    let own = sensors_ok(
+        &config,
+        &[
+            "settings",
+            "cpu",
+            "--source",
+            "2",
+            "--delta",
+            "2.5",
+            "--debug",
+            "false",
+        ],
+    )["binding"]
+        .clone();
+    assert_eq!(
+        (
+            &own["settings"]["delta"],
+            &own["sources"][0]["settings"],
+            &own["sources"][1]["settings"]
+        ),
+        (
+            &"5%".into(),
+            &serde_json::json!({}),
+            &serde_json::json!({"debug": false, "delta": 2.5})
+        )
+    );
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(
+        text.contains("poll_interval_ms = 120000")
+            && text.contains("delta = \"5%\"")
+            && text.contains("delta = 2.5")
+            && text.contains("redraw_interval_ms = 0"),
+        "{text}"
+    );
+
+    let unset = sensors_ok(
+        &config,
+        &[
+            "settings",
+            "cpu",
+            "--delta",
+            "inherit",
+            "--poll-interval",
+            "inherit",
+        ],
+    )["binding"]
+        .clone();
+    assert_eq!(
+        (
+            &unset["settings"],
+            &unset["sources"][1]["settings"]["delta"]
+        ),
+        (&serde_json::json!({"redraw_interval_ms": 0}), &2.5.into()),
+        "inherit unsets the dial's value only"
+    );
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(
+        !text.contains("\"5%\"") && !text.contains("poll_interval"),
+        "{text}"
+    );
+
+    let message = sensors_error(
+        &config,
+        &[
+            "settings",
+            "cpu",
+            "--source",
+            "3",
+            "--debug",
+            "true",
+        ],
+    );
+    assert!(message.contains("give 1 to 2"), "{message}");
+    let message = sensors_error(
+        &config,
+        &[
+            "settings",
+            "cpu",
+            "--timeout",
+            "5s",
+        ],
+    );
+    assert!(message.contains("runs a command"), "{message}");
+    let message = sensors_error(
+        &config,
+        &[
+            "settings",
+            "cpu",
+        ],
+    );
+    assert!(
+        message.contains("--debug"),
+        "a setting is needed: {message}"
+    );
+}
+
+#[test]
+fn sensors_show_and_preview_report_each_source() {
+    let temp = TempDir::new();
+    let config = temp.0.join("vu1.toml");
+    let file = |name: &str, content: &str| {
+        let path = temp.0.join(name);
+        std::fs::write(&path, content).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let (thirty, broken, seventy_five) =
+        (file("a", "30"), file("b", "oops"), file("c", "75"));
+    std::fs::write(
+        &config,
+        format!(
+            "version = 1\n[[dial]]\nname = \"mix\"\nuid = \"{UID}\"\n\
+             [[dial.source]]\nfile = {thirty:?}\nmin = 0\nmax = 60\n\
+             [[dial.source]]\nfile = {seventy_five:?}\nmin = 0\nmax = 100\nsink = {{ kind = \"bar\" }}\n\
+             [[dial.source]]\nfile = {broken:?}\nmin = 0\nmax = 10\n\
+             [[dial]]\nname = \"plain\"\nuid = \"ffffffffffffffffffffffff\"\nvalue = 20\n"
+        ),
+    )
+    .unwrap();
+    let shown = sensors_ok(&config, &["show"]);
+    let mix = &shown["bindings"][0];
+    assert_eq!(
+        (&mix["name"], &mix["percent"]),
+        (&"mix".into(), &50.into()),
+        "the last needle source with a reading drives the needle: {shown}"
+    );
+    let sources = mix["sources"].as_array().unwrap();
+    let summary: Vec<_> = sources
+        .iter()
+        .map(|source| {
+            (
+                source["index"].as_u64().unwrap(),
+                source["value"].as_f64(),
+                source["percent"].as_u64(),
+                source["error"].is_string(),
+                source["sink"]["kind"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            (1, Some(30.0), Some(50), false, "needle".to_owned()),
+            (2, Some(75.0), Some(75), false, "bar".to_owned()),
+            (3, None, None, true, "needle".to_owned()),
+        ]
+    );
+    assert!(sources[0]["input"].as_str().unwrap().contains(&thirty));
+    assert_eq!(shown["bindings"][1]["percent"], 20);
+
+    let output = temp.0.join("mix.png");
+    let previewed = sensors_ok(
+        &config,
+        &[
+            "preview",
+            "mix",
+            "--output",
+            output.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        (
+            &previewed["min"],
+            &previewed["max"],
+            &previewed["errors"][0]["source"]
+        ),
+        (&0.0.into(), &60.0.into(), &3.into()),
+        "{previewed}"
+    );
+    assert!(std::fs::read(&output).unwrap().starts_with(b"\x89PNG"));
+    let message = sensors_error(
+        &config,
+        &[
+            "preview",
+            "plain",
+            "--output",
+            output.to_str().unwrap(),
+        ],
+    );
+    assert!(message.contains("draws nothing"), "{message}");
 }

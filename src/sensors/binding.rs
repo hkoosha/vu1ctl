@@ -1,4 +1,5 @@
-//! Per-dial binding maths: reading → needle percent, percent → backlight colour,
+//! Per-dial binding maths: each source's reading → its sink (the needle's
+//! percent or a mark on the display), the needle's percent → backlight colour,
 //! with the configuration's defaults for what a dial does not set itself.
 #![allow(
     clippy::manual_range_contains,
@@ -14,9 +15,26 @@ use serde::{
     Serialize,
 };
 
-use super::face::Face;
+use super::face::{
+    Column,
+    Decimals,
+    Face,
+    FaceText,
+    Gap,
+    Mark,
+    Row,
+    Side,
+    TextSize,
+    Thickness,
+    decimals,
+    gap,
+    thickness,
+};
 use super::input::Input;
-use super::matching::DialMatch;
+use super::matching::{
+    DialMatch,
+    EntryName,
+};
 use super::preset::Preset;
 use super::range::AutoRange;
 use crate::serial::backlight::Rgb;
@@ -116,6 +134,363 @@ pub struct PollInterval(Duration);
     with = [serde, display],
 )]
 pub struct CommandTimeout(Duration);
+
+/// Least time between two redraws a display sink causes: whole milliseconds,
+/// up to a day; 0 redraws as soon as the delta allows.
+#[typekin::duration(
+    unit = millis,
+    domain = 0..=86_400_000,
+    error = RedrawIntervalError,
+    with = [serde, display],
+)]
+pub struct RedrawInterval(Duration);
+
+/// Redraw interval of a display sink that sets none, nor its dial.
+pub const DEFAULT_REDRAW_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How far a reading must move from the one its sink shows before the sink
+/// takes it; smaller moves are ignored. Written as a number in the reading's
+/// unit, or as `"N%"` of the source's range.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Delta {
+    /// In the reading's unit: finite, not negative.
+    Absolute(f64),
+    /// Percent of the source's range, 0 to 100.
+    Percent(f64),
+}
+impl Delta {
+    pub fn absolute(value: f64) -> Result<Self, String> {
+        if value.is_finite() && value >= 0.0 {
+            Ok(Self::Absolute(value))
+        }
+        else {
+            Err(format!("delta {value} must be a finite number, at least 0"))
+        }
+    }
+    pub fn percent(value: f64) -> Result<Self, String> {
+        if (0.0..=100.0).contains(&value) {
+            Ok(Self::Percent(value))
+        }
+        else {
+            Err(format!("delta {value}% must be within 0–100 %"))
+        }
+    }
+    /// The least move that counts, in the reading's unit, on `scale`; a
+    /// percentage of no scale (a source without a range yet) is 0.
+    pub fn threshold(
+        self,
+        scale: Option<Scale>,
+    ) -> f64 {
+        match (self, scale) {
+            (Self::Absolute(value), _) => value,
+            (Self::Percent(percent), Some(scale)) => {
+                percent / 100.0 * (scale.max() - scale.min()).abs()
+            }
+            (Self::Percent(_), None) => 0.0,
+        }
+    }
+}
+impl FromStr for Delta {
+    type Err = String;
+    fn from_str(text: &str) -> Result<Self, String> {
+        let text = text.trim();
+        let number = |digits: &str| {
+            digits.trim().parse::<f64>().map_err(|_| {
+                format!(
+                    "`{text}` is not a delta: give a number in the reading's unit, e.g. 2.5, or a percentage of the range, e.g. 5%"
+                )
+            })
+        };
+        match text.strip_suffix('%') {
+            Some(digits) => Self::percent(number(digits)?),
+            None => Self::absolute(number(text)?),
+        }
+    }
+}
+impl fmt::Display for Delta {
+    fn fmt(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        match self {
+            Self::Absolute(value) => write!(f, "{value}"),
+            Self::Percent(percent) => write!(f, "{percent}%"),
+        }
+    }
+}
+impl Serialize for Delta {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Absolute(value) => serializer.serialize_f64(*value),
+            Self::Percent(_) => serializer.collect_str(self),
+        }
+    }
+}
+impl<'de> Deserialize<'de> for Delta {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D
+    ) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = Delta;
+            fn expecting(
+                &self,
+                f: &mut fmt::Formatter<'_>,
+            ) -> fmt::Result {
+                f.write_str("a number or a percentage such as \"5%\"")
+            }
+            fn visit_f64<E: serde::de::Error>(
+                self,
+                value: f64,
+            ) -> Result<Delta, E> {
+                Delta::absolute(value).map_err(E::custom)
+            }
+            fn visit_i64<E: serde::de::Error>(
+                self,
+                value: i64,
+            ) -> Result<Delta, E> {
+                self.visit_f64(value as f64)
+            }
+            fn visit_u64<E: serde::de::Error>(
+                self,
+                value: u64,
+            ) -> Result<Delta, E> {
+                self.visit_f64(value as f64)
+            }
+            fn visit_str<E: serde::de::Error>(
+                self,
+                text: &str,
+            ) -> Result<Delta, E> {
+                text.parse().map_err(E::custom)
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+/// Settings a dial's sources inherit from it unless they set their own.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Settings {
+    /// Log the input's output and the readings and sinks it drives.
+    pub debug: Option<bool>,
+    /// Read the input at most once per interval instead of every tick.
+    pub poll_interval: Option<PollInterval>,
+    /// Deadline of the input's command; unset, `Config::command_timeout`.
+    pub timeout: Option<CommandTimeout>,
+    /// Least time between two redraws a display sink causes; unset,
+    /// `DEFAULT_REDRAW_INTERVAL`.
+    pub redraw_interval: Option<RedrawInterval>,
+    /// Least move of the reading its sink takes; unset, any change.
+    pub delta: Option<Delta>,
+}
+impl Settings {
+    /// These settings, with `inherited` filling in what they leave unset.
+    pub fn or(
+        self,
+        inherited: Self,
+    ) -> Self {
+        Self {
+            debug: self.debug.or(inherited.debug),
+            poll_interval: self.poll_interval.or(inherited.poll_interval),
+            timeout: self.timeout.or(inherited.timeout),
+            redraw_interval: self.redraw_interval.or(inherited.redraw_interval),
+            delta: self.delta.or(inherited.delta),
+        }
+    }
+    pub fn debug(&self) -> bool {
+        self.debug.unwrap_or(false)
+    }
+    pub fn redraw_interval(&self) -> Duration {
+        self.redraw_interval
+            .map_or(DEFAULT_REDRAW_INTERVAL, RedrawInterval::get)
+    }
+    /// The least move that counts on `scale`; 0 lets any change through.
+    pub fn threshold(
+        &self,
+        scale: Option<Scale>,
+    ) -> f64 {
+        self.delta.map_or(0.0, |delta| delta.threshold(scale))
+    }
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Depth of a bar that sets none.
+pub const BAR_THICKNESS: Thickness = thickness!(8);
+/// Depth of an arc that sets none, and its distance from the scale.
+pub const ARC_THICKNESS: Thickness = thickness!(4);
+pub const ARC_GAP: Gap = gap!(3);
+/// Lettering of a number that sets none.
+pub const NUMBER_SIZE: TextSize = TextSize::Large;
+pub const NUMBER_DECIMALS: Decimals = decimals!(0);
+
+/// Where a source's reading shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Sink {
+    /// The dial's needle, at the reading's percentage of the source's range.
+    #[default]
+    Needle,
+    /// A black bar along the face's scale (see `Mark::Bar`).
+    Bar { thickness: Thickness },
+    /// A progress arc inside or outside the face's scale, with a `label`
+    /// following it when not empty (see `Mark::Arc`).
+    Arc {
+        side: Side,
+        thickness: Thickness,
+        gap: Gap,
+        label: FaceText,
+    },
+    /// The reading as text at a place on the display, rounded to `decimals`
+    /// decimals and followed by `suffix`.
+    Number {
+        x: Column,
+        y: Row,
+        size: TextSize,
+        decimals: Decimals,
+        suffix: FaceText,
+    },
+}
+impl Sink {
+    /// Whether it draws on the display, so a change redraws the picture.
+    pub fn is_display(&self) -> bool {
+        !matches!(self, Self::Needle)
+    }
+    /// The `sink` table's `kind`.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Needle => "needle",
+            Self::Bar { .. } => "bar",
+            Self::Arc {
+                side: Side::Inside, ..
+            } => "arc_below",
+            Self::Arc {
+                side: Side::Outside,
+                ..
+            } => "arc_above",
+            Self::Number { .. } => "number",
+        }
+    }
+    /// What a display sink draws for `value` on `scale`: None for the needle,
+    /// and for a bar or an arc without a range.
+    pub fn mark(
+        &self,
+        value: SensorValue,
+        scale: Option<Scale>,
+    ) -> Option<Mark> {
+        match self {
+            Self::Needle => None,
+            Self::Bar { thickness } => Some(Mark::Bar {
+                thickness: *thickness,
+                percent: scale?.percent(value)?,
+            }),
+            Self::Arc {
+                side,
+                thickness,
+                gap,
+                label,
+            } => Some(Mark::Arc {
+                side: *side,
+                thickness: *thickness,
+                gap: *gap,
+                percent: scale?.percent(value)?,
+                label: label.clone(),
+            }),
+            Self::Number {
+                x,
+                y,
+                size,
+                decimals,
+                suffix,
+            } => Some(Mark::Number {
+                x: *x,
+                y: *y,
+                size: *size,
+                text: format!("{}{suffix}", number(value.raw(), *decimals)),
+            }),
+        }
+    }
+}
+
+/// `value` with `decimals` decimals, rounded half away from zero; no `-` on a
+/// value that rounds to zero.
+fn number(
+    value: f64,
+    decimals: Decimals,
+) -> String {
+    let decimals = usize::from(decimals.raw());
+    let factor = 10f64.powi(decimals as i32);
+    let rounded = (value * factor).round() / factor;
+    // `+ 0.0` turns -0.0 into 0.0.
+    format!("{:.decimals$}", rounded + 0.0)
+}
+
+/// One of a dial's sources: an input on a scale, and where its reading shows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SourceBinding {
+    pub input: Input,
+    pub scale: ScaleSetting,
+    /// The preset the source's settings start from; what equals the preset's is
+    /// left out of `vu1.toml`.
+    pub preset: Option<Preset>,
+    /// Rescales the source to recent readings; it starts from `scale`.
+    pub auto_range: Option<AutoRange>,
+    /// Its own settings; what it leaves unset comes from its dial.
+    pub settings: Settings,
+    pub sink: Sink,
+}
+impl SourceBinding {
+    /// `input` on `scale` driving the needle, with no settings of its own.
+    pub fn new(
+        input: Input,
+        scale: ScaleSetting,
+    ) -> Self {
+        Self {
+            input,
+            scale,
+            preset: None,
+            auto_range: None,
+            settings: Settings::default(),
+            sink: Sink::Needle,
+        }
+    }
+    /// The scale for `value`: the fixed one, or ±10 % of `value` (`None`
+    /// without a reading).
+    pub fn scale_for(
+        &self,
+        value: Option<SensorValue>,
+    ) -> Option<Scale> {
+        match self.scale {
+            ScaleSetting::Fixed(scale) => Some(scale),
+            ScaleSetting::Current => value.and_then(Scale::around),
+        }
+    }
+    /// The auto-range settings with the preset's start margin and ceiling and
+    /// `default_aim` filled in where they set none.
+    pub fn auto_range_with(
+        &self,
+        default_aim: Option<Percent>,
+    ) -> Option<AutoRange> {
+        self.auto_range.map(|settings| {
+            settings
+                .start_around_or(self.preset.map(Preset::start_around))
+                .ceiling_or(self.preset.and_then(Preset::ceiling))
+                .aim_or(default_aim)
+        })
+    }
+    fn check(&self) -> Result<(), String> {
+        if self.settings.timeout.is_some() && !self.input.may_run_command() {
+            return Err(format!(
+                "{}: a timeout needs an input that runs a command",
+                self.input
+            ));
+        }
+        Ok(())
+    }
+}
 
 /// Linear map of a reading onto 0–100 %. `min > max` is an inverted scale.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -263,184 +638,154 @@ impl Backlight {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DialBinding {
-    /// The `[[dial]]` entry's `uid`: a dial's UID, a UID pattern or an alias.
+    /// The `[[dial]]` entry's `name`, which logs and the command line use.
+    pub name: EntryName,
+    /// The `[[dial]]` entry's `uid`: a dial's UID or a UID pattern.
     pub uid: DialMatch,
-    /// Prints input diagnostics and the computed needle percentage.
-    pub debug: bool,
-    /// What the needle shows, and on which scale.
-    pub input: Option<(Input, ScaleSetting)>,
+    /// What the sources inherit; `debug` also logs the dial's own evaluation.
+    pub settings: Settings,
+    /// In file order: the last needle source with a reading drives the needle,
+    /// and later marks draw over earlier ones.
+    pub sources: Vec<SourceBinding>,
+    /// Rules follow the needle's percentage.
     pub backlight: Backlight,
-    /// Generated background labelled with the active scale.
+    /// Generated background labelled with the needle's scale.
     pub face: Option<Face>,
     /// Sensor-value intervals whose arc sections use white ticks on black.
     pub critical: Arc<[CriticalRange]>,
-    /// Rescales the needle (and face) to recent readings; it starts from the dial's scale.
-    pub auto_range: Option<AutoRange>,
-    /// Reads the input at most once per interval instead of every tick.
-    pub poll_interval: Option<PollInterval>,
-    /// Deadline of the input's command; `None` takes `Config::command_timeout`.
-    pub timeout: Option<CommandTimeout>,
-    /// Needle percentage of a dial without an input; `None` takes the default.
+    /// Needle percentage of a dial without a needle source; `None` takes the
+    /// default.
     pub value: Option<Percent>,
-    /// The preset the dial's settings start from; what equals the preset's is
-    /// left out of `vu1.toml`.
-    pub preset: Option<Preset>,
 }
 impl DialBinding {
+    /// Dial `uid` named `name`, with no sources and the inherited backlight.
     pub fn new(
-        uid: impl Into<DialMatch>,
-        input: Option<(Input, ScaleSetting)>,
-        backlight: Backlight,
-    ) -> Result<Self, RpcError> {
-        let uid = uid.into();
-        if input.is_none() && matches!(backlight, Backlight::Rules { .. }) {
-            return Err(RpcError::validation(format!(
-                "dial {uid}: backlight rules need a bound input"
-            )));
-        }
-        Ok(Self {
+        name: EntryName,
+        uid: DialMatch,
+    ) -> Self {
+        Self {
+            name,
             uid,
-            debug: false,
-            input,
-            backlight,
+            settings: Settings::default(),
+            sources: Vec::new(),
+            backlight: Backlight::Inherit,
             face: None,
             critical: Arc::from([]),
-            auto_range: None,
-            poll_interval: None,
-            timeout: None,
             value: None,
-            preset: None,
-        })
-    }
-    pub fn with_debug(
-        mut self,
-        debug: bool,
-    ) -> Self {
-        self.debug = debug;
-        self
-    }
-    pub fn with_critical(
-        mut self,
-        critical: Arc<[CriticalRange]>,
-    ) -> Self {
-        self.critical = critical;
-        self
-    }
-    /// A preset dial always reads an input: the preset's or its own.
-    pub fn with_preset(
-        mut self,
-        preset: Option<Preset>,
-    ) -> Result<Self, RpcError> {
-        if let (Some(preset), None) = (preset, &self.input) {
-            return Err(RpcError::validation(format!(
-                "dial {}: preset {} needs an input",
-                self.uid,
-                preset.name()
-            )));
         }
-        self.preset = preset;
-        Ok(self)
     }
-    /// A face's labels come from the scale, so it needs a bound input.
-    pub fn with_face(
-        mut self,
-        face: Option<Face>,
-    ) -> Result<Self, RpcError> {
-        if face.is_some() && self.input.is_none() {
-            return Err(RpcError::validation(format!(
-                "dial {}: a generated face needs a bound input",
-                self.uid
-            )));
+    /// Fails when settings contradict each other; messages start with the
+    /// dial's name.
+    pub fn checked(self) -> Result<Self, RpcError> {
+        let invalid = |message: String| {
+            Err(RpcError::validation(format!(
+                "dial {}: {message}",
+                self.name
+            )))
+        };
+        for (index, source) in self.sources.iter().enumerate() {
+            if let Err(message) = source.check() {
+                return invalid(format!("source {}: {message}", index + 1));
+            }
         }
-        self.face = face;
-        Ok(self)
-    }
-    pub fn with_auto_range(
-        mut self,
-        auto_range: Option<AutoRange>,
-    ) -> Result<Self, RpcError> {
-        if auto_range.is_some() && self.input.is_none() {
-            return Err(RpcError::validation(format!(
-                "dial {}: auto-range needs a bound input",
-                self.uid
-            )));
+        let needle = self.has_needle();
+        if !needle && matches!(self.backlight, Backlight::Rules { .. }) {
+            return invalid("backlight rules need a needle source".into());
         }
-        self.auto_range = auto_range;
-        Ok(self)
-    }
-    pub fn with_poll_interval(
-        mut self,
-        poll_interval: Option<PollInterval>,
-    ) -> Result<Self, RpcError> {
-        if poll_interval.is_some() && self.input.is_none() {
-            return Err(RpcError::validation(format!(
-                "dial {}: a poll interval needs a bound input",
-                self.uid
-            )));
+        if needle && self.value.is_some() {
+            return invalid(
+                "value is for a dial without a needle source".into(),
+            );
         }
-        self.poll_interval = poll_interval;
-        Ok(self)
-    }
-    /// A timeout bounds a command, so it needs an input that may run one.
-    pub fn with_timeout(
-        mut self,
-        timeout: Option<CommandTimeout>,
-    ) -> Result<Self, RpcError> {
-        if timeout.is_some()
+        if self.sources.is_empty() {
+            let inherited = Settings {
+                debug: None,
+                ..self.settings
+            };
+            if !inherited.is_empty() {
+                return invalid(
+                    "poll_interval_ms, timeout_ms, redraw_interval_ms and delta need a source"
+                        .into(),
+                );
+            }
+        }
+        if self.settings.timeout.is_some()
             && !self
-                .input
-                .as_ref()
-                .is_some_and(|(input, _)| input.may_run_command())
+                .sources
+                .iter()
+                .any(|source| source.input.may_run_command())
         {
-            return Err(RpcError::validation(format!(
-                "dial {}: a timeout needs an input that runs a command",
-                self.uid
-            )));
+            return invalid(
+                "a timeout needs a source whose input runs a command".into(),
+            );
         }
-        self.timeout = timeout;
         Ok(self)
     }
-    /// A fixed needle percentage stands in for a reading, so it excludes an input.
-    pub fn with_value(
-        mut self,
-        value: Option<Percent>,
-    ) -> Result<Self, RpcError> {
-        if let (Some(_), Some((input, _))) = (value, &self.input) {
-            return Err(RpcError::validation(format!(
-                "dial {} is bound to {input}; unbind it first",
-                self.uid
-            )));
-        }
-        self.value = value;
-        Ok(self)
+    /// Whether some source drives the needle.
+    pub fn has_needle(&self) -> bool {
+        self.sources
+            .iter()
+            .any(|source| source.sink == Sink::Needle)
     }
-    /// The scale for `value`: the fixed one, or for a dial without fixed bounds
-    /// ±10 % of `value` (`None` without a reading).
-    pub fn scale_for(
+    /// What `source` uses: its own settings over the dial's.
+    pub fn settings_of(
         &self,
-        value: Option<SensorValue>,
-    ) -> Option<Scale> {
-        let (_, setting) = self.input.as_ref()?;
-        match setting {
-            ScaleSetting::Fixed(scale) => Some(*scale),
-            ScaleSetting::Current => value.and_then(Scale::around),
-        }
+        source: &SourceBinding,
+    ) -> Settings {
+        source.settings.or(self.settings)
     }
-    /// Needle percent and backlight colour: from `value` on `scale` for a dial with
-    /// an input (the automatic range passes its active scale here, otherwise
-    /// `scale_for`), else the dial's own value or the default one.
-    pub fn evaluate_with(
+    /// Whether the dial logs its own evaluation.
+    pub fn debug(&self) -> bool {
+        self.settings.debug()
+    }
+    /// What the dial shows from each source's value and scale, in the order
+    /// of `sources`: the needle's percent and the scale labelling the face
+    /// from the last needle source with a value, and the marks of the display
+    /// sources with one, in order.
+    pub fn shown(
         &self,
-        scale: Option<Scale>,
-        value: Option<SensorValue>,
+        values: &[(Option<SensorValue>, Option<Scale>)],
+    ) -> Shown {
+        let mut shown = Shown::default();
+        for (source, &(value, scale)) in self.sources.iter().zip(values) {
+            let Some(value) = value
+            else {
+                continue;
+            };
+            match &source.sink {
+                Sink::Needle => {
+                    shown.needle = scale.and_then(|scale| scale.percent(value));
+                    shown.scale = scale;
+                }
+                sink => shown.marks.extend(sink.mark(value, scale)),
+            }
+        }
+        shown
+    }
+    /// Needle percent and backlight colour: `needle` (from the needle source
+    /// driving it) on a dial with a needle source, else the dial's own value or
+    /// the default one.
+    pub fn evaluate(
+        &self,
+        needle: Option<Percent>,
         defaults: Defaults,
     ) -> (Option<Percent>, Option<Rgb>) {
-        let percent = match self.input {
-            Some(_) => scale
-                .zip(value)
-                .and_then(|(scale, value)| scale.percent(value)),
-            None => self.value.or(defaults.value),
+        let percent = if self.has_needle() {
+            needle
+        }
+        else {
+            self.value.or(defaults.value)
         };
         (percent, self.backlight.color(percent, defaults.backlight))
     }
+}
+
+/// What a dial shows (see `DialBinding::shown`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Shown {
+    /// The needle source's percent; None without one with a value.
+    pub needle: Option<Percent>,
+    /// The needle source's scale, which labels the face.
+    pub scale: Option<Scale>,
+    pub marks: Vec<Mark>,
 }
