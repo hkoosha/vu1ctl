@@ -8,17 +8,17 @@ use super::reading::{
     SubfeatureName,
     describe,
 };
-use crate::control::rpc::RpcError;
+use crate::control::error::CommandError;
 
-fn source_error(message: impl Into<String>) -> RpcError {
-    RpcError::new("sensor_source", message)
+fn source_error(message: impl Into<String>) -> CommandError {
+    CommandError::new("sensor_source", message)
 }
 
 /// Parse `sensors -j` output (lm-sensors `do_a_json_print`/`print_chip_json`):
 /// `{"CHIP":{"Adapter":"…","LABEL":{"SUBFEATURE":VALUE,…},…},…}` where labels are printed
 /// unescaped and may repeat, and values are printf `%f` numbers (`nan`, `-nan`, `inf`) or a bare `NaN`
 /// for unreadable subfeatures. Readings come out in source order; unknown subfeatures are skipped.
-pub fn parse(output: &[u8]) -> Result<Vec<Reading>, RpcError> {
+pub fn parse(output: &[u8]) -> Result<Vec<Reading>, CommandError> {
     let mut parser = Parser {
         input: output,
         at: 0,
@@ -104,7 +104,7 @@ impl<'a> Parser<'a> {
     fn error(
         &self,
         message: &str,
-    ) -> RpcError {
+    ) -> CommandError {
         source_error(format!(
             "unparseable sensors output at byte {}: {message}",
             self.at
@@ -122,7 +122,7 @@ impl<'a> Parser<'a> {
     fn expect(
         &mut self,
         byte: u8,
-    ) -> Result<(), RpcError> {
+    ) -> Result<(), CommandError> {
         self.whitespace();
         if self.input.get(self.at) != Some(&byte) {
             return Err(self.error(&format!("expected '{}'", byte as char)));
@@ -133,7 +133,7 @@ impl<'a> Parser<'a> {
     fn value(
         &mut self,
         depth: usize,
-    ) -> Result<Value<'a>, RpcError> {
+    ) -> Result<Value<'a>, CommandError> {
         self.whitespace();
         match self.input.get(self.at) {
             Some(b'{') if depth > MAX_DEPTH => {
@@ -148,7 +148,7 @@ impl<'a> Parser<'a> {
     fn object(
         &mut self,
         depth: usize,
-    ) -> Result<Value<'a>, RpcError> {
+    ) -> Result<Value<'a>, CommandError> {
         self.expect(b'{')?;
         let mut members = Vec::new();
         self.whitespace();
@@ -176,7 +176,7 @@ impl<'a> Parser<'a> {
         }
     }
     /// No escape processing: sensors prints labels verbatim, so a string ends at the next '"'.
-    fn string(&mut self) -> Result<&'a [u8], RpcError> {
+    fn string(&mut self) -> Result<&'a [u8], CommandError> {
         self.at += 1;
         let length = self.input[self.at..]
             .iter()
@@ -186,7 +186,7 @@ impl<'a> Parser<'a> {
         self.at += length + 1;
         Ok(text)
     }
-    fn number(&mut self) -> Result<f64, RpcError> {
+    fn number(&mut self) -> Result<f64, CommandError> {
         let start = self.at;
         let length = self.input[start..]
             .iter()

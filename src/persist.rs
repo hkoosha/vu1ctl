@@ -2,7 +2,7 @@
 //! removed from it) so `sensors run` keeps applying it.
 use std::path::Path;
 
-use crate::control::rpc::RpcError;
+use crate::control::error::CommandError;
 use crate::sensors::binding::{
     Backlight,
     DialBinding,
@@ -41,7 +41,7 @@ pub fn persist(
     path: &Path,
     uid: Option<DialUid>,
     changes: &[Change],
-) -> Result<(), RpcError> {
+) -> Result<(), CommandError> {
     let mut config = Config::load_or_default(path)?;
     for change in changes {
         match (uid, *change) {
@@ -62,7 +62,7 @@ fn apply(
     config: &mut Config,
     uid: DialUid,
     change: Change,
-) -> Result<(), RpcError> {
+) -> Result<(), CommandError> {
     let mut binding = match config.binding(uid) {
         Some(binding) => binding.clone(),
         None => {

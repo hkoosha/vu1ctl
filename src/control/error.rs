@@ -9,36 +9,18 @@ use serde::{
 };
 use serde_json::Value;
 
-/// One command for the hub: an operation name and its JSON arguments, as
-/// `service::parse` reads them.
-#[derive(Clone, Debug)]
-pub struct Request {
-    pub operation: String,
-    pub arguments: Value,
-}
-
-impl Request {
-    pub fn new(
-        operation: impl Into<String>,
-        arguments: Value,
-    ) -> Self {
-        Self {
-            operation: operation.into(),
-            arguments,
-        }
-    }
-}
-
+/// What every vu1ctl command fails with: a stable `code` (which also picks
+/// the exit code), a message and optional structured details.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct RpcError {
+pub struct CommandError {
     pub code: String,
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub details: Option<Value>,
 }
 
-impl RpcError {
+impl CommandError {
     pub fn new(
         code: impl Into<String>,
         message: impl Into<String>,
@@ -66,7 +48,7 @@ impl RpcError {
         Self::new(code, error.to_string())
     }
 }
-impl fmt::Display for RpcError {
+impl fmt::Display for CommandError {
     fn fmt(
         &self,
         f: &mut fmt::Formatter<'_>,
@@ -74,13 +56,13 @@ impl fmt::Display for RpcError {
         write!(f, "{}: {}", self.code, self.message)
     }
 }
-impl std::error::Error for RpcError {}
-impl From<io::Error> for RpcError {
+impl std::error::Error for CommandError {}
+impl From<io::Error> for CommandError {
     fn from(error: io::Error) -> Self {
         Self::io(error)
     }
 }
-impl From<serde_json::Error> for RpcError {
+impl From<serde_json::Error> for CommandError {
     fn from(error: serde_json::Error) -> Self {
         Self::new("malformed_json", error.to_string())
     }

@@ -20,6 +20,8 @@ use vu1ctl::sensors::binding::{
     ARC_THICKNESS,
     BAR_THICKNESS,
     Backlight,
+    Backoff,
+    BackoffDelay,
     CommandTimeout,
     Defaults,
     Delta,
@@ -1089,9 +1091,14 @@ fn the_last_needle_source_with_a_reading_drives_the_needle() {
         None,
     ]);
     assert_eq!(
-        (failing.needle, failing.scale, failing.marks.len()),
-        (Some(percent(30)), Some(scale(0.0, 100.0)), 0),
+        (failing.needle, failing.scale),
+        (Some(percent(30)), Some(scale(0.0, 100.0))),
         "a failing source leaves the needle to the one before it"
+    );
+    assert!(
+        matches!(failing.marks[..], [Mark::Arc { percent: p, side: Side::Outside, .. }] if p == percent(0)),
+        "a failing arc stays, empty: {:?}",
+        failing.marks
     );
 }
 
@@ -1476,10 +1483,10 @@ fn a_timeout_bounds_its_command_beyond_the_tick() {
 #[test]
 fn sources_inherit_the_dials_settings_and_round_trip() {
     let config = Config::parse(&format!(
-        "version = 1\n[[dial]]\nname = \"credits\"\nuid = \"{UID}\"\n\
-         debug = true\npoll_interval_ms = 60000\ntimeout_ms = 5000\nredraw_interval_ms = 0\ndelta = 2\n\
+        "version = 1\nbackoff_max_ms = 30000\n[[dial]]\nname = \"credits\"\nuid = \"{UID}\"\n\
+         debug = true\npoll_interval_ms = 60000\ntimeout_ms = 5000\nredraw_interval_ms = 0\ndelta = 2\nbackoff_initial_ms = 2000\n\
          [[dial.source]]\ncommand = [\"x\"]\nmin = 0\nmax = 100\n\
-         [[dial.source]]\nfile = \"/x\"\nmin = 0\nmax = 200\ndebug = false\npoll_interval_ms = 1000\nredraw_interval_ms = 2500\ndelta = \"5%\"\nsink = {{ kind = \"bar\" }}\n"
+         [[dial.source]]\nfile = \"/x\"\nmin = 0\nmax = 200\ndebug = false\npoll_interval_ms = 1000\nredraw_interval_ms = 2500\ndelta = \"5%\"\nbackoff = false\nsink = {{ kind = \"bar\" }}\n"
     ))
     .unwrap();
     let dial = &config.dials[0];
@@ -1498,6 +1505,9 @@ fn sources_inherit_the_dials_settings_and_round_trip() {
             ),
             redraw_interval: redraw(0),
             delta: Some(Delta::Absolute(2.0)),
+            backoff: None,
+            backoff_initial: Some(delay(2000)),
+            backoff_max: None,
         }
     );
     assert_eq!(dial.settings_of(first), dial.settings, "all inherited");
@@ -1529,6 +1539,17 @@ fn sources_inherit_the_dials_settings_and_round_trip() {
         "an absolute delta in the reading's unit, a percentage of the range"
     );
     assert_eq!(
+        (config.backoff(dial.settings_of(first)), config.backoff(own)),
+        (
+            Some(Backoff {
+                initial: delay(2000),
+                max: delay(30_000)
+            }),
+            None
+        ),
+        "each backoff value comes from the source, its dial or the file"
+    );
+    assert_eq!(
         Settings::default().redraw_interval(),
         Duration::from_secs(5)
     );
@@ -1539,6 +1560,63 @@ fn sources_inherit_the_dials_settings_and_round_trip() {
         "{text}"
     );
     assert_eq!(Config::parse(&text).unwrap(), config);
+}
+
+fn delay(ms: u64) -> BackoffDelay {
+    BackoffDelay::try_make(Duration::from_millis(ms)).unwrap()
+}
+
+#[test]
+fn backoff_is_on_by_default_and_doubles_up_to_its_max() {
+    let config = Config::parse("version = 1\n").unwrap();
+    let backoff = config.backoff(Settings::default()).unwrap();
+    assert_eq!(
+        (1..=8)
+            .map(|failures| backoff.delay(failures).as_secs())
+            .collect::<Vec<_>>(),
+        [
+            1,
+            2,
+            4,
+            8,
+            16,
+            32,
+            60,
+            60
+        ],
+        "from 1 s, doubling, at most 1 min"
+    );
+    assert_eq!(
+        backoff.delay(u32::MAX),
+        Duration::from_secs(60),
+        "no overflow"
+    );
+    assert_eq!(
+        Backoff {
+            initial: delay(5000),
+            max: delay(1000)
+        }
+        .delay(3),
+        Duration::from_secs(5),
+        "a max below the first wait keeps the first wait"
+    );
+
+    let off = Config::parse("version = 1\nbackoff = false\n").unwrap();
+    assert_eq!(off.backoff(Settings::default()), None, "off in the file");
+    assert_eq!(
+        off.backoff(Settings {
+            backoff: Some(true),
+            ..Settings::default()
+        }),
+        Some(backoff),
+        "a dial or source turns it back on with the file's waits"
+    );
+    let text = off.to_toml().unwrap();
+    assert!(text.contains("backoff = false"), "{text}");
+    assert!(
+        !config.to_toml().unwrap().contains("backoff"),
+        "defaults are left out"
+    );
 }
 
 #[test]
@@ -1918,6 +1996,17 @@ fn a_daemon_table_is_rejected() {
         let error = Config::parse(text).unwrap_err().message;
         assert!(error.contains("unknown field `daemon`"), "{text}: {error}");
     }
+}
+
+#[test]
+fn auto_serial_is_off_unless_set_and_kept_by_rewrites() {
+    let off = Config::parse("version = 1\n").unwrap();
+    assert!(!off.auto_serial);
+    assert!(!off.to_toml().unwrap().contains("auto_serial"));
+    let on = Config::parse("version = 1\nauto_serial = true\n").unwrap();
+    assert!(on.auto_serial);
+    assert_eq!(Config::parse(&on.to_toml().unwrap()).unwrap(), on);
+    assert!(Config::parse("version = 1\nauto_serial = \"yes\"\n").is_err());
 }
 
 #[test]

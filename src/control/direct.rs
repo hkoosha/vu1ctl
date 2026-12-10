@@ -13,11 +13,8 @@ use serde_json::{
     json,
 };
 
-use crate::control::rpc::{
-    Request,
-    RpcError,
-};
-use crate::control::service::{
+use crate::control::error::CommandError;
+use crate::control::operation::{
     self,
     Operation,
     hardware,
@@ -40,6 +37,26 @@ use crate::serial::image;
 use crate::serial::needle::Percent;
 use crate::serial::transport::SerialPortPath;
 
+/// One command for the hub: an operation name and its JSON arguments, as
+/// `operation::parse` reads them.
+#[derive(Clone, Debug)]
+pub struct Request {
+    pub operation: String,
+    pub arguments: Value,
+}
+
+impl Request {
+    pub fn new(
+        operation: impl Into<String>,
+        arguments: Value,
+    ) -> Self {
+        Self {
+            operation: operation.into(),
+            arguments,
+        }
+    }
+}
+
 /// What a stdin stream drives: the needle or one backlight channel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Field {
@@ -50,11 +67,11 @@ pub enum Field {
 }
 
 /// Fails unless `request` names a known operation with valid arguments.
-pub fn validate(request: &Request) -> Result<(), RpcError> {
+pub fn validate(request: &Request) -> Result<(), CommandError> {
     parse(request).map(|_| ())
 }
-fn parse(request: &Request) -> Result<Operation, RpcError> {
-    let operation = service::parse(&request.operation, &request.arguments)?;
+fn parse(request: &Request) -> Result<Operation, CommandError> {
+    let operation = operation::parse(&request.operation, &request.arguments)?;
     match &operation {
         Operation::Reset(_, updates) if updates.is_empty() => Err(validation(
             "dial reset requires explicit --value, RGB channels (omitted channels are zero), or --image",
@@ -70,7 +87,7 @@ pub fn execute(
     request: Request,
     timeout: Duration,
     stop: &AtomicBool,
-) -> Result<Value, RpcError> {
+) -> Result<Value, CommandError> {
     let operation = parse(&request)?;
     let controller = Controller::open(
         port,
@@ -85,15 +102,15 @@ pub fn execute(
     finish(result, cleanup)
 }
 /// One dial's result in a run over every dial.
-pub type DialOutcome = (DialUid, Result<Value, RpcError>);
+pub type DialOutcome = (DialUid, Result<Value, CommandError>);
 /// Runs one request per online dial over a single serial session. Each dial's
 /// failure is returned with it; only opening and closing the port fail the call.
 pub fn execute_each(
     port: &SerialPortPath,
-    request: impl Fn(DialUid) -> Result<Request, RpcError>,
+    request: impl Fn(DialUid) -> Result<Request, CommandError>,
     timeout: Duration,
     stop: &AtomicBool,
-) -> Result<Vec<DialOutcome>, RpcError> {
+) -> Result<Vec<DialOutcome>, CommandError> {
     let controller = Controller::open(
         port,
         ControllerConfig {
@@ -120,9 +137,9 @@ pub fn execute_each(
     Ok(outcomes)
 }
 fn finish(
-    result: Result<Value, RpcError>,
-    cleanup: Result<(), RpcError>,
-) -> Result<Value, RpcError> {
+    result: Result<Value, CommandError>,
+    cleanup: Result<(), CommandError>,
+) -> Result<Value, CommandError> {
     match (result, cleanup) {
         (Ok(result), Ok(())) => Ok(result),
         (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
@@ -136,7 +153,7 @@ fn finish(
 fn live(
     controller: &Controller,
     uid: DialUid,
-) -> Result<Value, RpcError> {
+) -> Result<Value, CommandError> {
     let dial = controller
         .snapshot()
         .into_iter()
@@ -153,7 +170,7 @@ fn dispatch(
     operation: Operation,
     timeout: Duration,
     stop: &AtomicBool,
-) -> Result<Value, RpcError> {
+) -> Result<Value, CommandError> {
     match operation {
         Operation::Hardware(command) => {
             let deadline = Instant::now() + timeout;
@@ -263,7 +280,7 @@ pub fn stream_stdin(
     field: Field,
     mut input: impl BufRead,
     timeout: Duration,
-) -> Result<Value, RpcError> {
+) -> Result<Value, CommandError> {
     let controller = Controller::open(
         port,
         ControllerConfig {
@@ -283,7 +300,7 @@ pub fn stream_controller(
     field: Field,
     input: &mut impl BufRead,
     timeout: Duration,
-) -> Result<Value, RpcError> {
+) -> Result<Value, CommandError> {
     let revision = controller.revision(uid).map_err(hardware)?;
     let mut line = Vec::with_capacity(32);
     let mut generation = None;
@@ -293,11 +310,13 @@ pub fn stream_controller(
         // Bound a text line before allocating.
         let mut limited = (&mut *input).take(65);
         let read =
-            limited.read_until(b'\n', &mut line).map_err(|e| RpcError {
-                code: "input".into(),
-                message: e.to_string(),
-                details: None,
-            })?;
+            limited
+                .read_until(b'\n', &mut line)
+                .map_err(|e| CommandError {
+                    code: "input".into(),
+                    message: e.to_string(),
+                    details: None,
+                })?;
         if read == 0 {
             break;
         }

@@ -10,7 +10,7 @@ use serde_json::{
     json,
 };
 
-use crate::control::rpc::RpcError;
+use crate::control::error::CommandError;
 use crate::control::store::MAX_SOURCE_BYTES;
 use crate::serial::backlight::{
     IdentifyColor,
@@ -36,18 +36,18 @@ use crate::serial::needle::{
     RawDialValue,
 };
 
-pub(crate) fn validation(message: impl Into<String>) -> RpcError {
-    RpcError::validation(message)
+pub(crate) fn validation(message: impl Into<String>) -> CommandError {
+    CommandError::validation(message)
 }
-pub(crate) fn hardware(error: crate::serial::Error) -> RpcError {
-    RpcError {
+pub(crate) fn hardware(error: crate::serial::Error) -> CommandError {
+    CommandError {
         code: error.code().into(),
         message: error.to_string(),
         details: serde_json::to_value(error).ok(),
     }
 }
-pub(crate) fn value<T: Serialize>(result: T) -> Result<Value, RpcError> {
-    serde_json::to_value(result).map_err(|e| RpcError {
+pub(crate) fn value<T: Serialize>(result: T) -> Result<Value, CommandError> {
+    serde_json::to_value(result).map_err(|e| CommandError {
         code: "internal".into(),
         message: e.to_string(),
         details: None,
@@ -66,7 +66,7 @@ impl<'a> Arguments<'a> {
     fn required<T: DeserializeOwned>(
         &self,
         key: &str,
-    ) -> Result<T, RpcError> {
+    ) -> Result<T, CommandError> {
         let value = self
             .0
             .get(key)
@@ -77,7 +77,7 @@ impl<'a> Arguments<'a> {
     fn optional<T: DeserializeOwned>(
         &self,
         key: &str,
-    ) -> Result<Option<T>, RpcError> {
+    ) -> Result<Option<T>, CommandError> {
         self.0
             .get(key)
             .map(|v| {
@@ -89,14 +89,14 @@ impl<'a> Arguments<'a> {
     fn only(
         &self,
         names: &[&str],
-    ) -> Result<(), RpcError> {
+    ) -> Result<(), CommandError> {
         if let Some(key) = self.0.keys().find(|k| !names.contains(&k.as_str()))
         {
             return Err(validation(format!("unknown argument {key}")));
         }
         Ok(())
     }
-    fn source(&self) -> Result<Vec<u8>, RpcError> {
+    fn source(&self) -> Result<Vec<u8>, CommandError> {
         let encoded = self
             .0
             .get("source_base64")
@@ -117,7 +117,7 @@ impl<'a> Arguments<'a> {
 pub(crate) fn parse(
     operation: &str,
     arguments: &Value,
-) -> Result<Operation, RpcError> {
+) -> Result<Operation, CommandError> {
     let object = arguments
         .as_object()
         .ok_or_else(|| validation("arguments must be an object"))?;
@@ -171,7 +171,7 @@ pub(crate) fn parse(
             "source_base64",
         ],
         _ => {
-            return Err(RpcError {
+            return Err(CommandError {
                 code: "unknown_operation".into(),
                 message: format!("unknown operation {operation}"),
                 details: None,
@@ -180,7 +180,7 @@ pub(crate) fn parse(
     };
     a.only(keys)?;
     let uid = || a.required::<DialUid>("uid");
-    let color = || -> Result<Rgb, RpcError> {
+    let color = || -> Result<Rgb, CommandError> {
         Ok(Rgb {
             red: a.required("red")?,
             green: a.required("green")?,
@@ -286,18 +286,19 @@ pub(crate) fn require_delivery(
     controller: &Controller,
     generation: DeliveryGeneration,
     timeout: Duration,
-) -> Result<Value, RpcError> {
+) -> Result<Value, CommandError> {
     let delivery = controller.wait(generation, timeout).map_err(hardware)?;
     match delivery.status {
         DeliveryStatus::Delivered => value(delivery),
-        DeliveryStatus::Failed => {
-            Err(delivery.error.map(hardware).unwrap_or_else(|| RpcError {
+        DeliveryStatus::Failed => Err(delivery
+            .error
+            .map(hardware)
+            .unwrap_or_else(|| CommandError {
                 code: "delivery_failure".into(),
                 message: "delivery failed".into(),
                 details: Some(json!({"generation":generation})),
-            }))
-        }
-        DeliveryStatus::Superseded => Err(RpcError {
+            })),
+        DeliveryStatus::Superseded => Err(CommandError {
             code: "superseded".into(),
             message: "requested generation was superseded".into(),
             details: Some(json!({"generation":generation})),

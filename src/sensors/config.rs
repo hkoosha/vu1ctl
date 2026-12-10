@@ -27,6 +27,8 @@ use super::binding::{
     ARC_THICKNESS,
     BAR_THICKNESS,
     Backlight,
+    Backoff,
+    BackoffDelay,
     CommandTimeout,
     CriticalRange,
     Defaults,
@@ -79,7 +81,7 @@ use super::range::{
     WindowMillis,
 };
 use super::reading::SensorId;
-use crate::control::rpc::RpcError;
+use crate::control::error::CommandError;
 use crate::control::store;
 use crate::os::HardwareSensors;
 use crate::sensors::lhm::LhmUrl;
@@ -113,8 +115,8 @@ pub const MAX_FILE_BYTES: usize = 64 * 1024;
 const DEFAULT_INTERVAL: Duration = Duration::from_millis(500);
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(2);
 
-fn invalid(message: impl Into<String>) -> RpcError {
-    RpcError::new("configuration", message)
+fn invalid(message: impl Into<String>) -> CommandError {
+    CommandError::new("configuration", message)
 }
 
 /// Where sensor readings come from; each OS offers some of them.
@@ -267,12 +269,21 @@ pub struct Config {
     pub defaults: Defaults,
     /// What happens to online dials without an entry.
     pub unconfigured: Unconfigured,
-    /// Whether direct-mode `sensors run` provisions while a configured dial is
-    /// missing; `-n`/`--no-provision` and `--with-provision` override it.
+    /// Whether `sensors run` provisions while a configured dial is missing;
+    /// `-n`/`--no-provision` and `--with-provision` override it.
     pub provision: bool,
+    /// Whether commands given neither `-t` nor `-a` act as if given `-a`:
+    /// find the single attached hub. Off, they need one of them.
+    pub auto_serial: bool,
     /// Where auto-range dials without an `aim` of their own put the needle
     /// after a zoom; unset, the middle.
     pub default_aim: Option<Percent>,
+    /// Whether sources that set none of their own read a failing input again
+    /// with exponential backoff rather than every tick, and its first and
+    /// longest wait (see `Backoff`).
+    pub backoff: bool,
+    pub backoff_initial: BackoffDelay,
+    pub backoff_max: BackoffDelay,
     /// Kept in step with the faces through `set_face_layout`.
     face_layout: LayoutPatch,
     /// `face_layout` over the built-in default.
@@ -292,7 +303,11 @@ impl Default for Config {
             defaults: Defaults::default(),
             unconfigured: Unconfigured::Off,
             provision: true,
+            auto_serial: false,
             default_aim: None,
+            backoff: true,
+            backoff_initial: Backoff::DEFAULT_INITIAL,
+            backoff_max: Backoff::DEFAULT_MAX,
             face_layout: LayoutPatch::default(),
             base_layout: Layout::DEFAULT,
         }
@@ -301,13 +316,13 @@ impl Default for Config {
 
 /// `vu1.toml` in the user's `vu1` configuration directory when it exists
 /// there, else in the machine-wide one.
-pub fn default_path() -> Result<PathBuf, RpcError> {
+pub fn default_path() -> Result<PathBuf, CommandError> {
     crate::control::config::default_file("vu1.toml")
 }
 
 impl Config {
     /// Load and validate; a missing file is a `configuration` error.
-    pub fn load(path: &Path) -> Result<Self, RpcError> {
+    pub fn load(path: &Path) -> Result<Self, CommandError> {
         Self::read(path)?.ok_or_else(|| {
             invalid(format!(
                 "{}: configuration file does not exist",
@@ -316,14 +331,18 @@ impl Config {
         })
     }
     /// Load and validate; a missing file is the default configuration.
-    pub fn load_or_default(path: &Path) -> Result<Self, RpcError> {
+    pub fn load_or_default(path: &Path) -> Result<Self, CommandError> {
         Ok(Self::read(path)?.unwrap_or_default())
     }
-    fn read(path: &Path) -> Result<Option<Self>, RpcError> {
+    /// `auto_serial` of the file at `path`; false when there is no file.
+    pub fn auto_serial_default(path: &Path) -> Result<bool, CommandError> {
+        Ok(Self::read(path)?.is_some_and(|config| config.auto_serial))
+    }
+    fn read(path: &Path) -> Result<Option<Self>, CommandError> {
         match fs::symlink_metadata(path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => {
-                return Err(RpcError::new(
+                return Err(CommandError::new(
                     "storage",
                     format!("{}: {e}", path.display()),
                 ));
@@ -338,7 +357,7 @@ impl Config {
             .map_err(|e| invalid(format!("{}: {}", path.display(), e.message)))
     }
     /// Parse and validate TOML text.
-    pub fn parse(text: &str) -> Result<Self, RpcError> {
+    pub fn parse(text: &str) -> Result<Self, CommandError> {
         let file: File = toml::from_str(text)
             .map_err(|e| invalid(e.to_string().trim_end().to_owned()))?;
         file.validate()
@@ -352,7 +371,7 @@ impl Config {
     pub fn changes_from(
         &self,
         previous: &Self,
-    ) -> Result<Vec<String>, RpcError> {
+    ) -> Result<Vec<String>, CommandError> {
         let (old, old_dials) = comparable(previous)?;
         let (new, new_dials) = comparable(self)?;
         let mut changes = Vec::new();
@@ -397,7 +416,7 @@ impl Config {
         Ok(changes)
     }
     /// Serialize; fails if the configuration would not load back.
-    pub fn to_toml(&self) -> Result<String, RpcError> {
+    pub fn to_toml(&self) -> Result<String, CommandError> {
         let file = File::from_config(self)?;
         let text = toml::to_string(&file).map_err(|e| {
             invalid(format!("cannot serialize configuration: {e}"))
@@ -554,6 +573,17 @@ impl Config {
             .timeout
             .map_or_else(|| self.command_timeout(), CommandTimeout::get)
     }
+    /// The backoff of a source with `settings` (its own over its dial's), each
+    /// value unset there taken from the configuration; None when it is off.
+    pub fn backoff(
+        &self,
+        settings: Settings,
+    ) -> Option<Backoff> {
+        settings.backoff.unwrap_or(self.backoff).then(|| Backoff {
+            initial: settings.backoff_initial.unwrap_or(self.backoff_initial),
+            max: settings.backoff_max.unwrap_or(self.backoff_max),
+        })
+    }
     /// Replaces the entry named like `binding` in place, or appends it.
     pub fn set_binding(
         &mut self,
@@ -601,9 +631,9 @@ impl Config {
     pub fn set_face_layout(
         &mut self,
         patch: LayoutPatch,
-    ) -> Result<(), RpcError> {
+    ) -> Result<(), CommandError> {
         let base = resolve_base(patch)
-            .map_err(|error| RpcError::validation(error.message))?;
+            .map_err(|error| CommandError::validation(error.message))?;
         let faces = self
             .dials
             .iter()
@@ -616,7 +646,7 @@ impl Config {
                     })
                     .transpose()
                     .map_err(|error| {
-                        RpcError::validation(format!(
+                        CommandError::validation(format!(
                             "dial {}: {}",
                             dial.name, error.message
                         ))
@@ -681,7 +711,7 @@ type ComparableDial = (String, toml::Value, Vec<toml::Value>);
 /// `config` as written to the file, split into the global keys and the dials.
 fn comparable(
     config: &Config
-) -> Result<(toml::Value, Vec<ComparableDial>), RpcError> {
+) -> Result<(toml::Value, Vec<ComparableDial>), CommandError> {
     let mut file = File::from_config(config)?;
     let dials = std::mem::take(&mut file.dials)
         .into_iter()
@@ -696,13 +726,15 @@ fn comparable(
                 sources
                     .iter()
                     .map(comparable_value)
-                    .collect::<Result<_, RpcError>>()?,
+                    .collect::<Result<_, CommandError>>()?,
             ))
         })
-        .collect::<Result<_, RpcError>>()?;
+        .collect::<Result<_, CommandError>>()?;
     Ok((comparable_value(&file)?, dials))
 }
-fn comparable_value(item: &impl Serialize) -> Result<toml::Value, RpcError> {
+fn comparable_value(
+    item: &impl Serialize
+) -> Result<toml::Value, CommandError> {
     toml::Value::try_from(item)
         .map_err(|e| invalid(format!("cannot compare configurations: {e}")))
 }
@@ -756,7 +788,7 @@ fn difference(
 }
 
 /// `patch` over the built-in default, validated.
-fn resolve_base(patch: LayoutPatch) -> Result<Layout, RpcError> {
+fn resolve_base(patch: LayoutPatch) -> Result<Layout, CommandError> {
     patch
         .apply(Layout::DEFAULT)
         .and_then(|base| base.validate().map(|()| base))
@@ -792,12 +824,26 @@ struct File {
     unconfigured: Unconfigured,
     #[serde(default = "default_provision", skip_serializing_if = "is_true")]
     provision: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    auto_serial: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     default_value: Option<Percent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     default_backlight: Option<Rgb>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     default_auto_range_aim: Option<Percent>,
+    #[serde(default = "default_backoff", skip_serializing_if = "is_true")]
+    backoff: bool,
+    #[serde(
+        default = "default_backoff_initial",
+        skip_serializing_if = "is_default_backoff_initial"
+    )]
+    backoff_initial_ms: BackoffDelay,
+    #[serde(
+        default = "default_backoff_max",
+        skip_serializing_if = "is_default_backoff_max"
+    )]
+    backoff_max_ms: BackoffDelay,
     #[serde(default, skip_serializing_if = "LayoutPatch::is_empty")]
     face_layout: LayoutPatch,
     /// Dial names and the UID or UID pattern each stands for.
@@ -811,6 +857,21 @@ fn default_interval() -> Duration {
 }
 fn default_provision() -> bool {
     true
+}
+fn default_backoff() -> bool {
+    true
+}
+fn default_backoff_initial() -> BackoffDelay {
+    Backoff::DEFAULT_INITIAL
+}
+fn is_default_backoff_initial(delay: &BackoffDelay) -> bool {
+    *delay == Backoff::DEFAULT_INITIAL
+}
+fn default_backoff_max() -> BackoffDelay {
+    Backoff::DEFAULT_MAX
+}
+fn is_default_backoff_max(delay: &BackoffDelay) -> bool {
+    *delay == Backoff::DEFAULT_MAX
 }
 fn default_sensors_command() -> PathBuf {
     "sensors".into()
@@ -872,6 +933,13 @@ struct DialFile {
     redraw_interval_ms: Option<RedrawInterval>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delta: Option<Delta>,
+    /// false reads a failing input every tick; unset, the global `backoff`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backoff: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backoff_initial_ms: Option<BackoffDelay>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backoff_max_ms: Option<BackoffDelay>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     backlight: Option<Mode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -929,6 +997,12 @@ struct SourceFile {
     redraw_interval_ms: Option<RedrawInterval>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delta: Option<Delta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backoff: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backoff_initial_ms: Option<BackoffDelay>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backoff_max_ms: Option<BackoffDelay>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     auto_range: Option<Entry<AutoRangeFile>>,
     /// Absent, the needle.
@@ -1176,19 +1250,19 @@ fn writable<T, E>(
     name: &str,
     duration: Duration,
     make: fn(Duration) -> Result<T, E>,
-) -> Result<Duration, RpcError> {
+) -> Result<Duration, CommandError> {
     make(duration)
         .map(|_| duration)
         .map_err(|_| invalid(format!("{name} {duration:?} is out of range")))
 }
 
 impl File {
-    fn from_config(config: &Config) -> Result<Self, RpcError> {
+    fn from_config(config: &Config) -> Result<Self, CommandError> {
         let dials = config
             .dials
             .iter()
             .map(|dial| DialFile::from_binding(dial, &config.uids))
-            .collect::<Result<_, RpcError>>()?;
+            .collect::<Result<_, CommandError>>()?;
         Ok(Self {
             version: ConfigVersion::CURRENT,
             interval: writable(
@@ -1211,14 +1285,18 @@ impl File {
             default_value: config.defaults.value,
             default_backlight: config.defaults.backlight,
             default_auto_range_aim: config.default_aim,
+            backoff: config.backoff,
+            backoff_initial_ms: config.backoff_initial,
+            backoff_max_ms: config.backoff_max,
             unconfigured: config.unconfigured,
             provision: config.provision,
+            auto_serial: config.auto_serial,
             face_layout: config.face_layout,
             uids: config.uids.clone(),
             dials,
         })
     }
-    fn validate(self) -> Result<Config, RpcError> {
+    fn validate(self) -> Result<Config, CommandError> {
         self.version
             .require_supported()
             .map_err(|e| invalid(e.to_string()))?;
@@ -1314,7 +1392,11 @@ impl File {
             },
             unconfigured: self.unconfigured,
             provision: self.provision,
+            auto_serial: self.auto_serial,
             default_aim: self.default_auto_range_aim,
+            backoff: self.backoff,
+            backoff_initial: self.backoff_initial_ms,
+            backoff_max: self.backoff_max_ms,
             face_layout: self.face_layout,
             base_layout: base,
         })
@@ -1326,7 +1408,7 @@ impl DialFile {
     fn from_binding(
         d: &DialBinding,
         uids: &BTreeMap<EntryName, DialMatch>,
-    ) -> Result<Self, RpcError> {
+    ) -> Result<Self, CommandError> {
         let (backlight, fixed, rules) = match &d.backlight {
             Backlight::Inherit => (None, None, None),
             Backlight::None => (Some(Mode::None), None, None),
@@ -1381,6 +1463,9 @@ impl DialFile {
             timeout,
             redraw_interval,
             delta,
+            backoff,
+            backoff_initial,
+            backoff_max,
         } = d.settings;
         let mut file = Self {
             name: d.name.clone(),
@@ -1400,6 +1485,9 @@ impl DialFile {
             timeout_ms: timeout,
             redraw_interval_ms: redraw_interval,
             delta,
+            backoff,
+            backoff_initial_ms: backoff_initial,
+            backoff_max_ms: backoff_max,
             backlight,
             fixed,
             rules,
@@ -1448,6 +1536,9 @@ impl DialFile {
             timeout_ms: None,
             redraw_interval_ms: None,
             delta: None,
+            backoff: None,
+            backoff_initial_ms: None,
+            backoff_max_ms: None,
             auto_range: self.auto_range.take(),
             sink: None,
         };
@@ -1458,7 +1549,7 @@ impl DialFile {
         mut self,
         base: Layout,
         uid: DialMatch,
-    ) -> Result<DialBinding, RpcError> {
+    ) -> Result<DialBinding, CommandError> {
         let inline = self.take_inline();
         let name = self.name;
         let fail = |message: String| invalid(format!("dial {name}: {message}"));
@@ -1551,6 +1642,9 @@ impl DialFile {
                 timeout: self.timeout_ms,
                 redraw_interval: self.redraw_interval_ms,
                 delta: self.delta,
+                backoff: self.backoff,
+                backoff_initial: self.backoff_initial_ms,
+                backoff_max: self.backoff_max_ms,
             },
             sources,
             backlight,
@@ -1574,6 +1668,9 @@ impl SourceFile {
             && self.timeout_ms.is_none()
             && self.redraw_interval_ms.is_none()
             && self.delta.is_none()
+            && self.backoff.is_none()
+            && self.backoff_initial_ms.is_none()
+            && self.backoff_max_ms.is_none()
     }
     /// Whether any key saying what it reads or on what range is set.
     fn has_input_keys(&self) -> bool {
@@ -1667,6 +1764,9 @@ impl SourceFile {
             timeout,
             redraw_interval,
             delta,
+            backoff,
+            backoff_initial,
+            backoff_max,
         } = source.settings;
         Ok(Self {
             preset,
@@ -1685,6 +1785,9 @@ impl SourceFile {
             timeout_ms: timeout,
             redraw_interval_ms: redraw_interval,
             delta,
+            backoff,
+            backoff_initial_ms: backoff_initial,
+            backoff_max_ms: backoff_max,
             auto_range,
             sink: Some(&source.sink)
                 .filter(|sink| **sink != Sink::Needle)
@@ -1799,6 +1902,9 @@ impl SourceFile {
                 timeout: self.timeout_ms,
                 redraw_interval: self.redraw_interval_ms,
                 delta: self.delta,
+                backoff: self.backoff,
+                backoff_initial: self.backoff_initial_ms,
+                backoff_max: self.backoff_max_ms,
             },
             sink: self.sink.map_or(Sink::Needle, SinkFile::into_sink),
             ..SourceBinding::new(input, scale)

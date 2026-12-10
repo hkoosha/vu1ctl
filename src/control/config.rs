@@ -1,26 +1,26 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::control::error::CommandError;
 use crate::control::os::{
     self,
     UserDirs,
 };
-use crate::control::rpc::RpcError;
 
 /// A command-line duration: whole milliseconds, 1 ms to 5 minutes.
 #[typekin::duration(unit = millis, domain = 1..=300_000, error = ConfigMillisError)]
 pub struct ConfigMillis(Duration);
 
-fn invalid(message: impl Into<String>) -> RpcError {
-    RpcError::new("configuration", message)
+fn invalid(message: impl Into<String>) -> CommandError {
+    CommandError::new("configuration", message)
 }
 /// The per-user `vu1` configuration directory (`UserDirs::config_dir`).
-pub fn default_config_dir() -> Result<PathBuf, RpcError> {
+pub fn default_config_dir() -> Result<PathBuf, CommandError> {
     os::host().config_dir().map_err(invalid)
 }
 /// Configuration file `name`: in the user's configuration directory when it
 /// exists there, else in the machine-wide one (`/etc/vu1` on Linux).
-pub fn default_file(name: &str) -> Result<PathBuf, RpcError> {
+pub fn default_file(name: &str) -> Result<PathBuf, CommandError> {
     let host = os::host();
     let machine = host.machine_config_dir().map_err(invalid)?;
     Ok(user_or_machine(host.config_dir().ok(), machine, name))
@@ -36,7 +36,7 @@ fn user_or_machine(
         .filter(|path| std::fs::symlink_metadata(path).is_ok())
         .unwrap_or_else(|| machine.join(name))
 }
-pub fn default_state_dir() -> Result<PathBuf, RpcError> {
+pub fn default_state_dir() -> Result<PathBuf, CommandError> {
     os::host().state_dir().map_err(invalid)
 }
 

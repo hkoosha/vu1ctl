@@ -27,7 +27,7 @@ use super::binding::{
     CriticalRange,
     Scale,
 };
-use crate::control::rpc::RpcError;
+use crate::control::error::CommandError;
 use crate::serial::image::{
     HEIGHT,
     WIDTH,
@@ -128,9 +128,9 @@ impl FaceText {
     pub fn parse(
         field: &str,
         text: &str,
-    ) -> Result<Self, RpcError> {
+    ) -> Result<Self, CommandError> {
         Self::try_from_str(text).map_err(|FaceTextError::Rejected(why)| {
-            RpcError::validation(format!("face {field} {why}"))
+            CommandError::validation(format!("face {field} {why}"))
         })
     }
 }
@@ -532,8 +532,8 @@ impl Layout {
     };
     /// Checks what the values' own ranges leave open: that the title, unit and
     /// numbers stay on the display.
-    pub fn validate(&self) -> Result<(), RpcError> {
-        let invalid = |message: String| Err(RpcError::validation(message));
+    pub fn validate(&self) -> Result<(), CommandError> {
+        let invalid = |message: String| Err(CommandError::validation(message));
         // An automatic title is never taller than the stock artwork, and sits
         // highest on blank faces, lowest on stock ones.
         let title = self
@@ -699,7 +699,7 @@ impl LayoutPatch {
     pub fn apply(
         &self,
         base: Layout,
-    ) -> Result<Layout, RpcError> {
+    ) -> Result<Layout, CommandError> {
         let title_size = match self.title_size {
             None => base.title_size,
             Some(Setting::Set(OrAuto(size))) => size,
@@ -778,7 +778,7 @@ fn number<T: Pixels>(
     name: &str,
     setting: Option<Setting<T>>,
     base: T,
-) -> Result<T, RpcError> {
+) -> Result<T, CommandError> {
     match setting {
         None => Ok(base),
         Some(Setting::Set(value)) => Ok(value),
@@ -788,7 +788,7 @@ fn number<T: Pixels>(
                 .map_err(|_| format!("{pixels} is not a pixel count"))
                 .and_then(T::from_pixels)
                 .map_err(|why| {
-                    RpcError::validation(format!(
+                    CommandError::validation(format!(
                         "{name} {offset} takes the inherited {base} out of range: {why}"
                     ))
                 })
@@ -799,7 +799,7 @@ fn size(
     name: &str,
     setting: Option<Setting<TextSize>>,
     base: TextSize,
-) -> Result<TextSize, RpcError> {
+) -> Result<TextSize, CommandError> {
     match setting {
         None => Ok(base),
         Some(Setting::Set(size)) => Ok(size),
@@ -811,7 +811,7 @@ fn offset_size(
     name: &str,
     base: TextSize,
     offset: Offset,
-) -> Result<TextSize, RpcError> {
+) -> Result<TextSize, CommandError> {
     let position = TextSize::ALL
         .iter()
         .position(|size| *size == base)
@@ -821,7 +821,7 @@ fn offset_size(
             .ok()
             .and_then(|index| TextSize::ALL.get(index).copied())
             .ok_or_else(|| {
-                RpcError::validation(format!(
+                CommandError::validation(format!(
                     "{name} {offset} steps past the sizes from {}",
                     base.name()
                 ))
@@ -844,7 +844,7 @@ fn number_top(
     name: &str,
     setting: Option<Setting<OrAuto<Row>>>,
     base: NumberTop,
-) -> Result<NumberTop, RpcError> {
+) -> Result<NumberTop, CommandError> {
     match (setting, base) {
         (None, _) => Ok(base),
         (Some(Setting::Set(OrAuto(Some(row)))), _) => Ok(NumberTop::Row(row)),
@@ -858,7 +858,9 @@ fn number_top(
                 .iter_mut()
                 .find(|slot| slot.is_none())
                 .ok_or_else(|| {
-                    RpcError::validation(format!("{name} has too many offsets"))
+                    CommandError::validation(format!(
+                        "{name} has too many offsets"
+                    ))
                 })?;
             *slot = Some(offset);
             Ok(NumberTop::Auto(offsets))
@@ -911,7 +913,7 @@ impl Face {
         template: Template,
         title: FaceText,
         unit: FaceText,
-    ) -> Result<Self, RpcError> {
+    ) -> Result<Self, CommandError> {
         Self {
             template,
             title,
@@ -936,7 +938,7 @@ impl Face {
         mut self,
         base: Layout,
         overrides: LayoutPatch,
-    ) -> Result<Self, RpcError> {
+    ) -> Result<Self, CommandError> {
         self.layout = overrides.apply(base)?;
         self.overrides = overrides;
         self.checked()
@@ -991,9 +993,9 @@ impl Face {
             ),
         }
     }
-    fn checked(self) -> Result<Self, RpcError> {
+    fn checked(self) -> Result<Self, CommandError> {
         let invalid = |message: String| {
-            Err(RpcError::validation(format!("face {message}")))
+            Err(CommandError::validation(format!("face {message}")))
         };
         if let Err(error) = self.layout.validate() {
             return invalid(error.message);
@@ -1014,16 +1016,8 @@ impl Face {
         }
         Ok(self)
     }
-    /// PNG source bytes of this face without numbers, marked ERROR: its input has
-    /// no usable reading.
-    pub fn render_stall(&self) -> Result<Vec<u8>, RpcError> {
-        let mut canvas = self.draw()?;
-        canvas.arc(self.danger_zone, &self.layout, None, &[]);
-        canvas.stall();
-        canvas.png()
-    }
     /// Everything but the numbers.
-    fn draw(&self) -> Result<Canvas, RpcError> {
+    fn draw(&self) -> Result<Canvas, CommandError> {
         let layout = &self.layout;
         // Validated to lie on the display.
         let title_top =
@@ -1038,14 +1032,14 @@ impl Face {
             let stock =
                 image::load_from_memory_with_format(png, ImageFormat::Png)
                     .map_err(|error| {
-                        RpcError::new(
+                        CommandError::new(
                             "internal",
                             format!("face {}: {error}", self.template.name()),
                         )
                     })?
                     .to_luma8();
             if stock.dimensions() != (WIDTH, HEIGHT) {
-                return Err(RpcError::new(
+                return Err(CommandError::new(
                     "internal",
                     format!(
                         "face {} is not {WIDTH}x{HEIGHT}",
@@ -1129,10 +1123,17 @@ pub struct Picture {
 }
 impl Picture {
     /// PNG source bytes of the display.
-    pub fn render(&self) -> Result<Vec<u8>, RpcError> {
+    pub fn render(&self) -> Result<Vec<u8>, CommandError> {
         self.canvas()?.png()
     }
-    fn canvas(&self) -> Result<Canvas, RpcError> {
+    /// PNG source bytes of the display marked ERROR: a source it shows has no
+    /// usable reading.
+    pub fn render_error(&self) -> Result<Vec<u8>, CommandError> {
+        let mut canvas = self.canvas()?;
+        canvas.stall(&self.layout);
+        canvas.png()
+    }
+    fn canvas(&self) -> Result<Canvas, CommandError> {
         let mut canvas = match &self.face {
             Some(face) => {
                 let mut canvas = face.draw()?;
@@ -1198,25 +1199,20 @@ fn tick_rows(
         })
 }
 
-/// PNG source bytes of a blank display marked ERROR, for a dial without a
-/// generated face whose input has no usable reading.
-pub fn stall_screen() -> Result<Vec<u8>, RpcError> {
-    let mut canvas = Canvas::blank();
-    canvas.stall();
-    canvas.png()
-}
-
 /// What a dial whose input has no usable reading shows.
 const ERROR: &str = "ERROR";
-/// The 10x14 lettering at twice its size: 20x28.
+/// The 10x14 lettering, spaced wider than the large face lettering.
 const ERROR_STYLE: Style = Style {
     font: FONT,
-    scale: 4,
+    scale: 2,
     gap: 6,
-    space: 16,
+    space: 8,
 };
 /// Black around the ERROR lettering, in pixels.
-const ERROR_PADDING: i32 = 8;
+const ERROR_PADDING: i32 = 7;
+/// How far the ERROR box rises back up after moving towards the bottom of the
+/// display, so it covers the unit while staying clear of the arcs above it.
+const ERROR_RAISE: i32 = 5;
 
 /// Rounded to a whole number: 30, 63, 0. Automatic and preset ranges put whole
 /// numbers on the ticks; other ranges get the nearest one. A range narrower
@@ -1288,12 +1284,12 @@ impl Canvas {
     fn blank() -> Self {
         Self(vec![255; (WIDTH * HEIGHT) as usize])
     }
-    fn png(&self) -> Result<Vec<u8>, RpcError> {
+    fn png(&self) -> Result<Vec<u8>, CommandError> {
         let mut png = Vec::new();
         PngEncoder::new(&mut png)
             .write_image(&self.0, WIDTH, HEIGHT, ExtendedColorType::L8)
             .map_err(|error| {
-                RpcError::new("internal", format!("face encoding: {error}"))
+                CommandError::new("internal", format!("face encoding: {error}"))
             })?;
         Ok(png)
     }
@@ -1330,12 +1326,24 @@ impl Canvas {
             x += (style.advance(c) + style.gap) as i32;
         }
     }
-    /// White 20x28 ERROR on a black box in the middle of the display.
-    fn stall(&mut self) {
+    /// White 10x14 ERROR on a black box centred where `layout` puts the unit,
+    /// moved down by half its distance to the bottom of the display, then up
+    /// by `ERROR_RAISE`.
+    fn stall(
+        &mut self,
+        layout: &Layout,
+    ) {
         let style = ERROR_STYLE;
         let (width, height) =
             (style.width(ERROR) as i32, style.height() as i32);
-        let (left, top) = (CENTRE - width / 2, (HEIGHT as i32 - height) / 2);
+        let unit_height = layout.unit_size.style().height() as i32;
+        let unit_centred =
+            layout.unit_top.into_i32() + (unit_height - height) / 2;
+        let below = HEIGHT as i32 - (unit_centred + height + ERROR_PADDING);
+        let (left, top) = (
+            CENTRE - width / 2,
+            unit_centred + below - below / 2 - ERROR_RAISE,
+        );
         self.fill(
             (
                 left - ERROR_PADDING..left + width + ERROR_PADDING,

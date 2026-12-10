@@ -1,3 +1,8 @@
+# Pipelines run only for tag pushes.
+workflow:
+  rules:
+    - if: $CI_COMMIT_TAG
+
 stages:
   - check
   - test
@@ -106,7 +111,7 @@ test:windows:
 # Pushing a tag vX.Y.Z (matching Cargo.toml's version) builds the binaries,
 # publishes them to the generic package registry and creates a GitLab release
 # that links them, without any job artifacts. The tag's annotation, if any,
-# becomes the release notes. Other pipelines build no binaries.
+# becomes the release notes. Other tags run only the checks and tests.
 .release:
   rules:
     - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/

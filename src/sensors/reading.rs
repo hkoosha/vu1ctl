@@ -10,7 +10,7 @@ use serde::{
 };
 
 use super::binding::SensorValue;
-use crate::control::rpc::RpcError;
+use crate::control::error::CommandError;
 
 /// A libsensors chip name, e.g. `k10temp-pci-00c3`: 1..=128 printable ASCII
 /// characters without '/' or '"'.
@@ -43,14 +43,14 @@ impl SensorId {
     pub fn new(
         chip: &str,
         subfeature: &str,
-    ) -> Result<Self, RpcError> {
+    ) -> Result<Self, CommandError> {
         let chip = ChipName::try_from_str(chip).map_err(|()| {
-            RpcError::validation(format!(
+            CommandError::validation(format!(
                 "invalid sensor chip name {chip:?}: expected 1..=128 printable ASCII characters without '/', whitespace or '\"'"
             ))
         })?;
         let subfeature = SubfeatureName::try_from_str(subfeature).map_err(|()| {
-            RpcError::validation(format!(
+            CommandError::validation(format!(
                 "unknown sensor subfeature {subfeature:?}: expected a libsensors name such as temp1_input"
             ))
         })?;
@@ -78,10 +78,10 @@ impl fmt::Display for SensorId {
     }
 }
 impl FromStr for SensorId {
-    type Err = RpcError;
-    fn from_str(text: &str) -> Result<Self, RpcError> {
+    type Err = CommandError;
+    fn from_str(text: &str) -> Result<Self, CommandError> {
         let (chip, subfeature) = text.split_once('/').ok_or_else(|| {
-            RpcError::validation(format!(
+            CommandError::validation(format!(
                 "invalid sensor identifier {text:?}: expected CHIP/SUBFEATURE"
             ))
         })?;
@@ -102,7 +102,7 @@ impl<'de> Deserialize<'de> for SensorId {
     ) -> Result<Self, D::Error> {
         String::deserialize(deserializer)?
             .parse()
-            .map_err(|e: RpcError| serde::de::Error::custom(e.message))
+            .map_err(|e: CommandError| serde::de::Error::custom(e.message))
     }
 }
 

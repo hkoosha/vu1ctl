@@ -29,7 +29,7 @@ use std::process::{
     Stdio,
 };
 
-use crate::control::rpc::RpcError;
+use crate::control::error::CommandError;
 use crate::control::target::Target;
 use crate::install::{
     Options,
@@ -43,8 +43,8 @@ pub(in crate::os) const PROGRAM: &str = "vu1ctl";
 pub(in crate::os) fn storage(
     path: &Path,
     error: impl Display,
-) -> RpcError {
-    RpcError::new("storage", format!("{}: {error}", path.display()))
+) -> CommandError {
+    CommandError::new("storage", format!("{}: {error}", path.display()))
 }
 
 /// Linux and macOS install a machine-wide service only: its configuration
@@ -52,16 +52,16 @@ pub(in crate::os) fn storage(
 /// driver.
 pub(in crate::os) fn require_machine_scope(
     options: &Options
-) -> Result<(), RpcError> {
+) -> Result<(), CommandError> {
     if options.pawnio() {
-        return Err(RpcError::validation(
+        return Err(CommandError::validation(
             "--with-pawnio, --insecure and the other PawnIO options are for \
              Windows, where they install PawnIO; Linux reads CPU sensors \
              through hwmon and macOS through the SMC",
         ));
     }
     match options.scope {
-        Some(Scope::User) => Err(RpcError::validation(
+        Some(Scope::User) => Err(CommandError::validation(
             "--scope user is for Windows; on Linux and macOS install sets up a \
              machine-wide service whose configuration only root can change",
         )),
@@ -74,13 +74,13 @@ pub(in crate::os) fn require_machine_scope(
 /// single attached hub again at every start.
 pub(in crate::os) fn hub_args(
     options: &Options
-) -> Result<Vec<String>, RpcError> {
+) -> Result<Vec<String>, CommandError> {
     let Some(port) = &options.serial_port
     else {
         return Ok(vec!["--auto-serial".into()]);
     };
     if !Path::new(port).is_absolute() {
-        return Err(RpcError::validation(
+        return Err(CommandError::validation(
             "--serial-port must be an absolute device path",
         ));
     }
@@ -94,7 +94,7 @@ pub(in crate::os) fn hub_args(
 fn set_access(
     path: &Path,
     mode: u32,
-) -> Result<(), RpcError> {
+) -> Result<(), CommandError> {
     lchown(path, Some(0), Some(0))
         .and_then(|()| fs::set_permissions(path, Permissions::from_mode(mode)))
         .map_err(|e| storage(path, e))
@@ -105,7 +105,7 @@ fn set_access(
 pub(in crate::os) fn directory(
     path: &Path,
     mode: u32,
-) -> Result<(), RpcError> {
+) -> Result<(), CommandError> {
     fs::create_dir_all(path).map_err(|e| storage(path, e))?;
     let metadata = fs::symlink_metadata(path).map_err(|e| storage(path, e))?;
     if !metadata.is_dir() {
@@ -120,7 +120,7 @@ pub(in crate::os) fn put(
     path: &Path,
     text: &str,
     mode: u32,
-) -> Result<(), RpcError> {
+) -> Result<(), CommandError> {
     let (Some(parent), Some(name)) = (path.parent(), path.file_name())
     else {
         return Err(storage(path, "not a file path"));
@@ -157,7 +157,7 @@ pub(in crate::os) fn ensure_file(
     path: &Path,
     text: &str,
     mode: u32,
-) -> Result<bool, RpcError> {
+) -> Result<bool, CommandError> {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             put(path, text, mode)?;
@@ -172,7 +172,7 @@ pub(in crate::os) fn ensure_file(
 }
 
 /// Removes file `path`; returns whether there was one.
-pub(in crate::os) fn remove(path: &Path) -> Result<bool, RpcError> {
+pub(in crate::os) fn remove(path: &Path) -> Result<bool, CommandError> {
     match fs::remove_file(path) {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -185,14 +185,14 @@ pub(in crate::os) fn remove(path: &Path) -> Result<bool, RpcError> {
 pub(in crate::os) fn query(
     program: &str,
     arguments: &[&str],
-) -> Result<String, RpcError> {
+) -> Result<String, CommandError> {
     let output = Command::new(program)
         .args(arguments)
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| RpcError::new("service", format!("{program}: {e}")))?;
+        .map_err(|e| CommandError::new("service", format!("{program}: {e}")))?;
     if !output.status.success() {
-        return Err(RpcError::new(
+        return Err(CommandError::new(
             "service",
             format!(
                 "{program} {}: {}",
@@ -210,12 +210,12 @@ pub(in crate::os) fn query(
 pub(in crate::os) fn run(
     program: &str,
     arguments: &[&str],
-) -> Result<(), RpcError> {
+) -> Result<(), CommandError> {
     let status = Command::new(program)
         .args(arguments)
         .stdout(Stdio::null())
         .status()
-        .map_err(|e| RpcError::new("service", format!("{program}: {e}")))?;
+        .map_err(|e| CommandError::new("service", format!("{program}: {e}")))?;
     succeeded(program, arguments, status)
 }
 
@@ -224,12 +224,12 @@ pub(in crate::os) fn succeeded(
     program: &str,
     arguments: &[&str],
     status: ExitStatus,
-) -> Result<(), RpcError> {
+) -> Result<(), CommandError> {
     if status.success() {
         Ok(())
     }
     else {
-        Err(RpcError::new(
+        Err(CommandError::new(
             "service",
             format!("{program} {} failed ({status})", arguments.join(" ")),
         ))
@@ -237,16 +237,20 @@ pub(in crate::os) fn succeeded(
 }
 
 /// Fails unless `install` wrote the service definition `path`.
-pub(in crate::os) fn require_installed(path: &Path) -> Result<(), RpcError> {
+pub(in crate::os) fn require_installed(
+    path: &Path
+) -> Result<(), CommandError> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(RpcError::new(
-            "service",
-            format!(
-                "{} does not exist: run `vu1ctl install` first",
-                path.display()
-            ),
-        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            Err(CommandError::new(
+                "service",
+                format!(
+                    "{} does not exist: run `vu1ctl install` first",
+                    path.display()
+                ),
+            ))
+        }
         Err(e) => Err(storage(path, e)),
     }
 }

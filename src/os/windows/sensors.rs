@@ -11,7 +11,7 @@ use super::disk::Drives;
 use super::gpu::Gpus;
 use super::pawnio::Cpu;
 use super::thermal::Zones;
-use crate::control::rpc::RpcError;
+use crate::control::error::CommandError;
 use crate::sensors::binding::SensorValue;
 use crate::sensors::reading::{
     Reading,
@@ -60,10 +60,10 @@ impl Native {
     }
 }
 impl SensorBackend for Native {
-    fn list(&mut self) -> Result<Vec<Reading>, RpcError> {
+    fn list(&mut self) -> Result<Vec<Reading>, CommandError> {
         let readings = windows::readings(&self.channels(&|_| true, true));
         if readings.is_empty() {
-            return Err(RpcError::new(
+            return Err(CommandError::new(
                 "sensor_source",
                 "Windows reports no GPU, drive or ACPI thermal zone sensors, and no CPU sensors through PawnIO (https://pawnio.eu)",
             ));
@@ -73,7 +73,7 @@ impl SensorBackend for Native {
     fn sample(
         &mut self,
         ids: &BTreeSet<SensorId>,
-    ) -> Result<BTreeMap<SensorId, Option<SensorValue>>, RpcError> {
+    ) -> Result<BTreeMap<SensorId, Option<SensorValue>>, CommandError> {
         let chips: BTreeSet<&str> =
             ids.iter().map(|id| id.chip().as_str()).collect();
         let channels = self.channels(&|chip| chips.contains(chip), false);

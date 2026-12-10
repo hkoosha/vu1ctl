@@ -29,7 +29,7 @@ use io_kit_sys::{
 use mach2::port::MACH_PORT_NULL;
 use mach2::traps::mach_task_self;
 
-use crate::control::rpc::RpcError;
+use crate::control::error::CommandError;
 use crate::os::SensorBackend;
 use crate::sensors::binding::SensorValue;
 use crate::sensors::reading::{
@@ -50,8 +50,8 @@ const READ_KEY_INFO: u8 = 9;
 /// The key whose `ui32` value is the number of keys.
 const KEY_COUNT: [u8; 4] = *b"#KEY";
 
-fn source_error(message: impl Into<String>) -> RpcError {
-    RpcError::new("sensor_source", message)
+fn source_error(message: impl Into<String>) -> CommandError {
+    CommandError::new("sensor_source", message)
 }
 
 /// `SMCKeyData_keyInfo_t`.
@@ -102,7 +102,7 @@ pub(super) struct Smc {
     connection: Option<Connection>,
 }
 impl Smc {
-    fn values(&mut self) -> Result<Vec<SmcValue>, RpcError> {
+    fn values(&mut self) -> Result<Vec<SmcValue>, CommandError> {
         if self.connection.is_none() {
             self.connection = Some(Connection::open()?);
         }
@@ -111,13 +111,13 @@ impl Smc {
     }
 }
 impl SensorBackend for Smc {
-    fn list(&mut self) -> Result<Vec<Reading>, RpcError> {
+    fn list(&mut self) -> Result<Vec<Reading>, CommandError> {
         Ok(smc::readings(&self.values()?))
     }
     fn sample(
         &mut self,
         ids: &BTreeSet<SensorId>,
-    ) -> Result<BTreeMap<SensorId, Option<SensorValue>>, RpcError> {
+    ) -> Result<BTreeMap<SensorId, Option<SensorValue>>, CommandError> {
         Ok(smc::sample(&self.values()?, ids))
     }
 }
@@ -139,7 +139,7 @@ impl fmt::Debug for Connection {
     }
 }
 impl Connection {
-    fn open() -> Result<Self, RpcError> {
+    fn open() -> Result<Self, CommandError> {
         // SAFETY: the name is NUL-terminated; IOServiceMatching returns a new
         // dictionary or null.
         let matching = unsafe { IOServiceMatching(c"AppleSMC".as_ptr()) };
@@ -180,7 +180,7 @@ impl Connection {
 
     /// Every key `smc::wanted` maps, with its type and size. Keys whose
     /// index or info cannot be read are left out.
-    fn keys(&self) -> Result<Vec<Key>, RpcError> {
+    fn keys(&self) -> Result<Vec<Key>, CommandError> {
         let count = self
             .info(KEY_COUNT)
             .and_then(|info| self.read(KEY_COUNT, info))

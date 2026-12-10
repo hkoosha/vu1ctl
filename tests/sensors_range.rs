@@ -4,7 +4,7 @@ use std::time::{
     Instant,
 };
 
-use vu1ctl::control::rpc::RpcError;
+use vu1ctl::control::error::CommandError;
 use vu1ctl::sensors::binding::{
     CriticalRange,
     Scale,
@@ -45,14 +45,14 @@ trait Render {
         &self,
         scale: Scale,
         critical: &[CriticalRange],
-    ) -> Result<Vec<u8>, RpcError>;
+    ) -> Result<Vec<u8>, CommandError>;
 }
 impl Render for Face {
     fn render(
         &self,
         scale: Scale,
         critical: &[CriticalRange],
-    ) -> Result<Vec<u8>, RpcError> {
+    ) -> Result<Vec<u8>, CommandError> {
         Picture {
             face: Some(self.clone()),
             layout: self.layout(),
@@ -737,29 +737,48 @@ fn faces_relabel_only_their_numbers_and_validate_their_text() {
 
 #[test]
 fn stalled_dials_show_white_error_on_black_without_numbers() {
-    // The box: 20x28 ERROR (120 px wide) from row 58, padded by 8 px, centred.
+    // The box: 10x14 ERROR (72 px wide) padded by 7 px, centred on the 6x9
+    // unit from row 100 (rows 91..119), moved down by half of the 25 rows left
+    // below it, then up by 5: rows 99..127, the lettering from row 106,
+    // covering the unit's rows 100..109.
     let boxed = |(x, y): (usize, usize)| {
-        (50..94).contains(&y) && (31..167).contains(&x)
+        (99..127).contains(&y) && (56..142).contains(&x)
     };
-    let screen = black(&vu1ctl::sensors::face::stall_screen().unwrap());
+    let screen = black(
+        &Picture {
+            face: None,
+            layout: Layout::DEFAULT,
+            scale: None,
+            critical: [].into(),
+            marks: Vec::new(),
+        }
+        .render_error()
+        .unwrap(),
+    );
     let inked: Vec<_> = differing(&screen, &[false; 200 * 144]);
     assert!(
         !inked.is_empty() && inked.iter().copied().all(boxed),
         "only the box is drawn on a blank display: {inked:?}"
     );
     assert!(
-        inked.contains(&(31, 50)) && inked.contains(&(166, 93)),
-        "the box spans twice the old lettering and padding: {inked:?}"
+        inked.contains(&(56, 99)) && inked.contains(&(141, 126)),
+        "the box spans the lettering and its padding: {inked:?}"
     );
     assert!(
-        rows(&screen, 50..58)[31..167].iter().all(|&ink| ink)
-            && rows(&screen, 58..86)
+        rows(&screen, 99..106)[56..142].iter().all(|&ink| ink)
+            && rows(&screen, 106..120)
                 .chunks(200)
-                .any(|row| row[39..159].contains(&false)),
+                .any(|row| row[63..135].contains(&false)),
         "white lettering on a black box"
     );
+    let in_box = |pixels: &[bool]| {
+        rows(pixels, 99..127)
+            .chunks(200)
+            .map(|row| row[56..142].to_vec())
+            .collect::<Vec<_>>()
+    };
 
-    // Numbers moved above the box, which now covers their default places.
+    // Numbers moved to the top, clear of the arc's outer edge.
     let face = Face::new(Template::CpuTemp, text(""), text(""))
         .unwrap()
         .with_layout(
@@ -771,27 +790,62 @@ fn stalled_dials_show_white_error_on_black_without_numbers() {
             LayoutPatch::default(),
         )
         .unwrap();
-    let stalled = black(&face.render_stall().unwrap());
+    let stalled = black(
+        &Picture {
+            face: Some(face.clone()),
+            layout: face.layout(),
+            scale: None,
+            critical: [].into(),
+            marks: Vec::new(),
+        }
+        .render_error()
+        .unwrap(),
+    );
     let changed = differing(
         &black(&face.render(scale(20.0, 80.0), &[]).unwrap()),
         &stalled,
     );
     assert!(
         changed.iter().all(|&at| boxed(at) || radius(at) >= 163.0)
-            && changed.iter().any(|&(_, y)| y < 50),
+            && changed.iter().any(|&(_, y)| y < 91),
         "a stalled face keeps everything but its numbers, and adds the box: {changed:?}"
     );
     assert_eq!(
-        rows(&stalled, 50..94)
-            .chunks(200)
-            .map(|row| row[31..167].to_vec())
-            .collect::<Vec<_>>(),
-        rows(&screen, 50..94)
-            .chunks(200)
-            .map(|row| row[31..167].to_vec())
-            .collect::<Vec<_>>(),
+        in_box(&stalled),
+        in_box(&screen),
         "the same box over the face"
     );
+
+    // A dial whose other sources still read keeps its numbers around the box.
+    let picture = Picture {
+        face: Some(face.clone()),
+        layout: face.layout(),
+        scale: Some(scale(20.0, 80.0)),
+        critical: [].into(),
+        marks: Vec::new(),
+    };
+    let marked = black(&picture.render_error().unwrap());
+    let changed = differing(&black(&picture.render().unwrap()), &marked);
+    assert!(
+        !changed.is_empty() && changed.iter().copied().all(boxed),
+        "only the box is added to the picture: {changed:?}"
+    );
+    assert_eq!(in_box(&marked), in_box(&screen), "the same box over it");
+    let with_unit = |unit: &str| {
+        let face = Face::new(Template::Blank, text("CPU"), text(unit)).unwrap();
+        black(
+            &Picture {
+                layout: face.layout(),
+                face: Some(face),
+                scale: None,
+                critical: [].into(),
+                marks: Vec::new(),
+            }
+            .render_error()
+            .unwrap(),
+        )
+    };
+    assert_eq!(with_unit("RPM"), with_unit(""), "the box hides the unit");
 }
 
 fn inked_in(

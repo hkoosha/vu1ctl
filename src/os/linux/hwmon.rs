@@ -20,7 +20,7 @@ use std::path::{
     PathBuf,
 };
 
-use crate::control::rpc::RpcError;
+use crate::control::error::CommandError;
 use crate::os::SensorBackend;
 use crate::sensors::binding::SensorValue;
 use crate::sensors::reading::{
@@ -47,8 +47,8 @@ const HUMIDITY: u16 = 0x06;
 /// Bound on the `device` link chain walked by `find_bus_type`, against link cycles.
 const MAX_CHAIN: usize = 64;
 
-fn source_error(message: impl Into<String>) -> RpcError {
-    RpcError::new("sensor_source", message)
+fn source_error(message: impl Into<String>) -> CommandError {
+    CommandError::new("sensor_source", message)
 }
 
 #[derive(Debug)]
@@ -83,7 +83,7 @@ impl Hwmon {
 }
 impl SensorBackend for Hwmon {
     /// Every readable subfeature of every chip with its current value.
-    fn list(&mut self) -> Result<Vec<Reading>, RpcError> {
+    fn list(&mut self) -> Result<Vec<Reading>, CommandError> {
         let chips = self.discover()?;
         if chips.is_empty() {
             return Err(source_error(format!(
@@ -125,7 +125,7 @@ impl SensorBackend for Hwmon {
     fn sample(
         &mut self,
         ids: &BTreeSet<SensorId>,
-    ) -> Result<BTreeMap<SensorId, Option<SensorValue>>, RpcError> {
+    ) -> Result<BTreeMap<SensorId, Option<SensorValue>>, CommandError> {
         let mut rebuilt = false;
         if self.cache.is_none() {
             self.cache = Some(index(&self.discover()?));
@@ -185,7 +185,7 @@ impl Hwmon {
     }
 
     /// `sensors_read_sysfs_chips`: every hwmon class device, chips sorted by name.
-    fn discover(&self) -> Result<Vec<Chip>, RpcError> {
+    fn discover(&self) -> Result<Vec<Chip>, CommandError> {
         let class = self.root.join("class/hwmon");
         let entries = fs::read_dir(&class)
             .map_err(|e| source_error(format!("{}: {e}", class.display())))?;

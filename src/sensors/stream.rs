@@ -34,6 +34,7 @@ use serde_json::{
 };
 
 use super::binding::{
+    Backoff,
     DialBinding,
     PollInterval,
     Scale,
@@ -47,7 +48,6 @@ use super::config::{
     SourceKind,
 };
 use super::face::{
-    self,
     Face,
     Mark,
     Picture,
@@ -63,7 +63,7 @@ use super::{
     DEBUG_LOG,
     Source,
 };
-use crate::control::rpc::RpcError;
+use crate::control::error::CommandError;
 use crate::control::target::Target;
 use crate::serial::backlight::Rgb;
 use crate::serial::controller::DeliveryGeneration;
@@ -72,25 +72,22 @@ use crate::serial::needle::Percent;
 
 const REFRESH: Duration = Duration::from_secs(10);
 
-/// What a dial's display shows, when vu1ctl draws it.
+/// What a dial's display shows, when vu1ctl draws it: the face, if any,
+/// labelled for the needle's scale, under the display sinks' marks. Marked
+/// ERROR when `error`: a display sink's source, or every needle source, has no
+/// usable reading. A face then drops its numbers when no needle source reads.
 #[derive(Clone, PartialEq)]
-enum Screen {
-    /// The face, if any, labelled for the needle's scale, under the display
-    /// sinks' marks.
-    Picture(Picture),
-    /// The generated face marked ERROR.
-    StallFace(Face),
-    /// A blank display marked ERROR, for a dial without a generated face. It
-    /// stays after a source recovers unless the dial has display sinks: there is
-    /// no picture of the dial's own to go back to.
-    Stall,
+struct Screen {
+    picture: Picture,
+    error: bool,
 }
 impl Screen {
-    fn render(&self) -> Result<Vec<u8>, RpcError> {
-        match self {
-            Self::Picture(picture) => picture.render(),
-            Self::StallFace(face) => face.render_stall(),
-            Self::Stall => face::stall_screen(),
+    fn render(&self) -> Result<Vec<u8>, CommandError> {
+        if self.error {
+            self.picture.render_error()
+        }
+        else {
+            self.picture.render()
         }
     }
 }
@@ -106,14 +103,18 @@ struct Sent {
 /// A dial and the index of one of its entry's sources.
 type SourceKey = (DialUid, usize);
 
-/// A source's last reading, shown until its `poll_interval` lets its input be
-/// read again.
+/// A source's last reading, shown until its input may be read again: after its
+/// `poll_interval`, and while it fails after its backoff wait.
 struct Held {
     input: Input,
-    poll_interval: PollInterval,
+    /// The settings it was held with; others read the input again.
+    poll_interval: Option<PollInterval>,
+    backoff: Option<Backoff>,
     /// When the input may be read again.
     until: Instant,
     reading: Result<SensorValue, String>,
+    /// Failed reads in a row; each doubles the backoff wait.
+    failures: u32,
 }
 
 /// The reading a source's sink shows, and when the sink took it.
@@ -183,7 +184,7 @@ enum Status {
     /// No usable reading: ERROR was admitted with these generations; the needle
     /// stays where it was.
     Stale(String, Vec<DeliveryGeneration>),
-    Failed(RpcError),
+    Failed(CommandError),
 }
 
 /// One source's reading in one tick, and what its sink shows.
@@ -389,8 +390,9 @@ impl Stream<'_> {
         });
         super::sample(&mut self.source, inputs)
     }
-    /// The readings of sources whose `poll_interval` has not passed since their
-    /// input was last read; a changed input or interval reads it again.
+    /// The readings of sources whose `poll_interval` or backoff wait has not
+    /// passed since their input was last read; a changed input, interval or
+    /// backoff reads it again.
     fn held(
         &mut self,
         now: Instant,
@@ -398,9 +400,10 @@ impl Stream<'_> {
         let (config, resolution) = (&self.config, &self.resolution);
         let current = |key: SourceKey, held: &Held| {
             source_of(config, resolution, key).is_some_and(|(dial, source)| {
+                let settings = dial.settings_of(source);
                 source.input == held.input
-                    && dial.settings_of(source).poll_interval
-                        == Some(held.poll_interval)
+                    && settings.poll_interval == held.poll_interval
+                    && config.backoff(settings) == held.backoff
             })
         };
         self.held.retain(|key, held| current(*key, held));
@@ -527,6 +530,11 @@ impl Stream<'_> {
         let mut values = Vec::with_capacity(binding.sources.len());
         let mut sources = Vec::with_capacity(binding.sources.len());
         let mut errors = Vec::new();
+        // Whether some display sink has no usable reading, whether some needle
+        // source has one, and whether one has none: the needle falls back to an
+        // earlier source, a mark has none to fall back to.
+        let (mut display_failed, mut needle_read, mut needle_failed) =
+            (false, false, false);
         for (number, source) in (1..).zip(&binding.sources) {
             let key = (uid, number - 1);
             let settings = binding.settings_of(source);
@@ -537,16 +545,39 @@ impl Stream<'_> {
                         samples.get(&source.input).cloned().unwrap_or_else(
                             || Err(format!("{} was not read", source.input)),
                         );
-                    if let Some(poll_interval) = settings.poll_interval {
-                        holding.insert(
-                            key,
-                            Held {
-                                input: source.input.clone(),
-                                poll_interval,
-                                until: started + poll_interval.get(),
-                                reading: reading.clone(),
-                            },
+                    // A failing input waits out its backoff, a polled one its
+                    // interval; the longer wins.
+                    let backoff = config.backoff(settings);
+                    let failures = match &reading {
+                        Ok(_) => 0,
+                        Err(_) => holding
+                            .get(&key)
+                            .map_or(0, |held| held.failures)
+                            .saturating_add(1),
+                    };
+                    let wait =
+                        settings.poll_interval.map(PollInterval::get).max(
+                            backoff
+                                .filter(|_| failures > 0)
+                                .map(|backoff| backoff.delay(failures)),
                         );
+                    match wait {
+                        Some(wait) => {
+                            holding.insert(
+                                key,
+                                Held {
+                                    input: source.input.clone(),
+                                    poll_interval: settings.poll_interval,
+                                    backoff,
+                                    until: started + wait,
+                                    reading: reading.clone(),
+                                    failures,
+                                },
+                            );
+                        }
+                        None => {
+                            holding.remove(&key);
+                        }
                     }
                     reading
                 }
@@ -605,12 +636,16 @@ impl Stream<'_> {
                 }
                 (Ok(_), Some(_)) => true,
             };
-            // A mark keeps what its sink took; the needle follows only a source
-            // with a usable reading, so an earlier one takes over while it fails.
-            let shown = taken
-                .get(&key)
-                .filter(|_| usable || source.sink.is_display())
-                .map(|taken| taken.value);
+            match (source.sink.is_display(), usable) {
+                (true, false) => display_failed = true,
+                (false, true) => needle_read = true,
+                (false, false) => needle_failed = true,
+                (true, true) => {}
+            }
+            // A sink shows only a usable reading: the needle then falls back
+            // to an earlier source, a mark shows empty.
+            let shown =
+                taken.get(&key).filter(|_| usable).map(|taken| taken.value);
             if settings.debug() {
                 let logged = (reading.clone(), scale, shown);
                 if logged_sources.get(&key) != Some(&logged) {
@@ -659,28 +694,29 @@ impl Stream<'_> {
         if stale.is_some() {
             percent = None;
         }
-        let screen = match (&stale, &binding.face) {
-            (Some(_), Some(face)) => Some(Screen::StallFace(face.clone())),
-            (Some(_), None) => Some(Screen::Stall),
-            (None, face)
-                if face.is_some()
-                    || binding
-                        .sources
-                        .iter()
-                        .any(|source| source.sink.is_display()) =>
-            {
-                Some(Screen::Picture(Picture {
-                    face: face.clone(),
-                    layout: face
-                        .as_ref()
-                        .map_or(config.base_layout(), Face::layout),
-                    scale: shown.scale,
-                    critical: binding.critical.clone(),
-                    marks: shown.marks.clone(),
-                }))
-            }
-            (None, _) => None,
-        };
+        let error = display_failed || needle_failed && !needle_read;
+        // A dial with neither a generated face nor display sinks shows an image
+        // of its own, so it gets a blank display only for ERROR, which then
+        // stays after a source recovers: there is no picture to go back to.
+        let screen = (error
+            || binding.face.is_some()
+            || binding
+                .sources
+                .iter()
+                .any(|source| source.sink.is_display()))
+        .then(|| Screen {
+            picture: Picture {
+                face: binding.face.clone(),
+                layout: binding
+                    .face
+                    .as_ref()
+                    .map_or(config.base_layout(), Face::layout),
+                scale: shown.scale,
+                critical: binding.critical.clone(),
+                marks: shown.marks.clone(),
+            },
+            error,
+        });
         if binding.debug() {
             let logged = (
                 percent,
@@ -721,7 +757,7 @@ impl Stream<'_> {
         percent: Option<Percent>,
         color: Option<Rgb>,
         debug: bool,
-    ) -> (Vec<DeliveryGeneration>, Option<RpcError>) {
+    ) -> (Vec<DeliveryGeneration>, Option<CommandError>) {
         let sent = self.sent.entry(uid).or_default();
         let mut generations = Vec::new();
         if let Some(screen) =
@@ -777,7 +813,7 @@ impl Stream<'_> {
         &mut self,
         key: &str,
         generations: Vec<DeliveryGeneration>,
-        failure: Option<RpcError>,
+        failure: Option<CommandError>,
         stale: Option<String>,
     ) -> Status {
         match (failure, stale) {
@@ -877,7 +913,7 @@ pub fn run(
     mode: Mode,
     provisioning: Option<Provisioning>,
     stop: &AtomicBool,
-) -> Result<Value, RpcError> {
+) -> Result<Value, CommandError> {
     let config = Config::load(path)?;
     let source = Source::from_config(&config, kind.unwrap_or(config.source));
     let output = Output::open(target, timeout)?;
@@ -916,7 +952,7 @@ fn run_once(
     timeout: Duration,
     provisioning: Option<Provisioning>,
     stop: &AtomicBool,
-) -> Result<Value, RpcError> {
+) -> Result<Value, CommandError> {
     let provisioning = Provisioning::chosen(provisioning, &stream.config);
     let provision = match provisioning {
         Provisioning::Skip => false,
@@ -933,7 +969,7 @@ fn run_once(
     stream.refresh();
     // Which dial a pattern means is not guessed: no dial is updated.
     if !stream.resolution.problems.is_empty() {
-        return Err(RpcError::validation(format!(
+        return Err(CommandError::validation(format!(
             "{}: {}",
             stream.path.display(),
             stream.resolution.problems.join("; ")
@@ -972,7 +1008,7 @@ fn run_once(
                 (
                     "stale",
                     Some(error.err().unwrap_or_else(|| {
-                        RpcError::new("input_unavailable", message)
+                        CommandError::new("input_unavailable", message)
                     })),
                 )
             }
@@ -994,7 +1030,7 @@ fn run_once(
     }
     let result = json!({"source": stream.source.kind(), "bindings": bindings});
     if failed > 0 {
-        return Err(RpcError {
+        return Err(CommandError {
             code: "incomplete".into(),
             message: format!("{failed} of {total} dial(s) were not updated"),
             details: Some(result),
@@ -1008,7 +1044,7 @@ fn run_loop(
     provisioning: Option<Provisioning>,
     reload: bool,
     stop: &AtomicBool,
-) -> Result<Value, RpcError> {
+) -> Result<Value, CommandError> {
     let mut next_refresh = Instant::now();
     let mut next_provision = Instant::now();
     let mut provisioned = false;

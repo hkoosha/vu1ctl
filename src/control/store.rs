@@ -16,23 +16,23 @@ use std::time::{
     UNIX_EPOCH,
 };
 
+use crate::control::error::CommandError;
 use crate::control::os::{
     self,
     PrivateFs,
     ReplaceError,
 };
-use crate::control::rpc::RpcError;
 
 /// Largest image source a command reads.
 pub const MAX_SOURCE_BYTES: usize = 4 * 1024 * 1024;
 
-fn storage(message: impl Into<String>) -> RpcError {
-    RpcError::new("storage", message)
+fn storage(message: impl Into<String>) -> CommandError {
+    CommandError::new("storage", message)
 }
 fn io_error(
     path: &Path,
     e: std::io::Error,
-) -> RpcError {
+) -> CommandError {
     storage(format!("{}: {e}", shown(path)))
 }
 /// `path` for messages.
@@ -42,7 +42,7 @@ fn shown(path: &Path) -> String {
 pub fn read_bounded(
     path: &Path,
     cap: usize,
-) -> Result<Vec<u8>, RpcError> {
+) -> Result<Vec<u8>, CommandError> {
     let file = os::host()
         .open_regular_no_follow(path)
         .map_err(|e| io_error(path, e))?;
@@ -76,7 +76,7 @@ const REPLACE_RETRY: Duration = Duration::from_secs(5);
 pub fn publish_file(
     destination: &Path,
     bytes: &[u8],
-) -> Result<(), RpcError> {
+) -> Result<(), CommandError> {
     let parent = destination
         .parent()
         .ok_or_else(|| storage("publication has no parent directory"))?;

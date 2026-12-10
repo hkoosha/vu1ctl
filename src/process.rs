@@ -12,7 +12,7 @@ use std::time::{
     Instant,
 };
 
-use crate::control::rpc::RpcError;
+use crate::control::error::CommandError;
 use crate::os::{
     Processes,
     Spawned,
@@ -23,8 +23,8 @@ pub const MAX_OUTPUT: usize = 1024 * 1024;
 const MAX_STDERR: usize = 64 * 1024;
 const POLL: Duration = Duration::from_millis(10);
 
-fn source_error(message: impl Into<String>) -> RpcError {
-    RpcError::new("sensor_source", message)
+fn source_error(message: impl Into<String>) -> CommandError {
+    CommandError::new("sensor_source", message)
 }
 
 enum Captured {
@@ -39,8 +39,8 @@ enum Captured {
 pub fn capture(
     command: Command,
     timeout: Duration,
-    spawn_error: impl FnOnce(io::Error) -> RpcError,
-) -> Result<Vec<u8>, RpcError> {
+    spawn_error: impl FnOnce(io::Error) -> CommandError,
+) -> Result<Vec<u8>, CommandError> {
     let program = command.get_program().to_string_lossy().into_owned();
     let deadline = Instant::now() + timeout;
     let Spawned {

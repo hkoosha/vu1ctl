@@ -18,7 +18,7 @@ use super::cpu::Cpus;
 use super::network::Network;
 use super::preset::Preset;
 use super::reading::SensorId;
-use crate::control::rpc::RpcError;
+use crate::control::error::CommandError;
 use crate::process::{
     self,
     MAX_OUTPUT,
@@ -107,9 +107,9 @@ impl External {
     pub fn command(
         argv: Vec<String>,
         filter: Option<String>,
-    ) -> Result<Self, RpcError> {
+    ) -> Result<Self, CommandError> {
         if argv.first().is_none_or(String::is_empty) {
-            return Err(RpcError::validation("a command needs a program"));
+            return Err(CommandError::validation("a command needs a program"));
         }
         Ok(Self {
             origin: Origin::Command(argv),
@@ -119,9 +119,9 @@ impl External {
     pub fn file(
         path: PathBuf,
         filter: Option<String>,
-    ) -> Result<Self, RpcError> {
+    ) -> Result<Self, CommandError> {
         if path.as_os_str().is_empty() {
-            return Err(RpcError::validation("a file input needs a path"));
+            return Err(CommandError::validation("a file input needs a path"));
         }
         Ok(Self {
             origin: Origin::File(path),
@@ -147,7 +147,7 @@ impl External {
                 let mut command = Command::new(&argv[0]);
                 command.args(&argv[1..]);
                 process::capture(command, timeout, |error| {
-                    RpcError::new(
+                    CommandError::new(
                         "sensor_source",
                         match error.kind() {
                             io::ErrorKind::NotFound => {
@@ -207,15 +207,15 @@ enum Format {
     Json(json::Filter),
 }
 impl Format {
-    fn new(filter: Option<String>) -> Result<Self, RpcError> {
+    fn new(filter: Option<String>) -> Result<Self, CommandError> {
         match filter {
             None => Ok(Self::Number),
             #[cfg(feature = "source_json")]
             Some(text) => json::Filter::new(text)
                 .map(Self::Json)
-                .map_err(RpcError::validation),
+                .map_err(CommandError::validation),
             #[cfg(not(feature = "source_json"))]
-            Some(_) => Err(RpcError::validation(
+            Some(_) => Err(CommandError::validation(
                 "jq filters need vu1ctl built with the source_json feature",
             )),
         }

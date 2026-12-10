@@ -3,8 +3,8 @@ use std::collections::BTreeSet;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use crate::control::rpc::RpcError;
-use crate::control::service::hardware;
+use crate::control::error::CommandError;
+use crate::control::operation::hardware;
 use crate::control::target::Target;
 use crate::serial::backlight::Rgb;
 use crate::serial::controller::{
@@ -32,7 +32,7 @@ impl Output {
     pub fn open(
         target: Target,
         timeout: Duration,
-    ) -> Result<Self, RpcError> {
+    ) -> Result<Self, CommandError> {
         let controller = Controller::open(
             target.port(),
             ControllerConfig {
@@ -67,7 +67,7 @@ impl Output {
     pub fn provision(
         &self,
         stop: &AtomicBool,
-    ) -> Result<(), RpcError> {
+    ) -> Result<(), CommandError> {
         self.controller
             .execute_until(Command::Provision, self.timeout, stop)
             .map(|_| ())
@@ -78,7 +78,7 @@ impl Output {
         &self,
         uid: DialUid,
         value: Percent,
-    ) -> Result<DeliveryGeneration, RpcError> {
+    ) -> Result<DeliveryGeneration, CommandError> {
         self.controller
             .admit(uid, Update::Value(value), None)
             .map_err(hardware)
@@ -88,7 +88,7 @@ impl Output {
         &self,
         uid: DialUid,
         color: Rgb,
-    ) -> Result<DeliveryGeneration, RpcError> {
+    ) -> Result<DeliveryGeneration, CommandError> {
         self.controller
             .admit(uid, Update::Backlight(color), None)
             .map_err(hardware)
@@ -98,7 +98,7 @@ impl Output {
         &self,
         uid: DialUid,
         png: &[u8],
-    ) -> Result<DeliveryGeneration, RpcError> {
+    ) -> Result<DeliveryGeneration, CommandError> {
         let prepared = crate::serial::image::prepare(png).map_err(hardware)?;
         self.controller
             .admit(uid, Update::Image(prepared), None)
@@ -109,7 +109,7 @@ impl Output {
         &self,
         generation: DeliveryGeneration,
         timeout: Duration,
-    ) -> Result<(), RpcError> {
+    ) -> Result<(), CommandError> {
         let delivery = self
             .controller
             .wait(generation, timeout)
@@ -118,24 +118,24 @@ impl Output {
             DeliveryStatus::Delivered => Ok(()),
             DeliveryStatus::Failed => {
                 Err(delivery.error.map(hardware).unwrap_or_else(|| {
-                    RpcError::new(
+                    CommandError::new(
                         "delivery_failure",
                         format!("generation {generation} failed"),
                     )
                 }))
             }
-            DeliveryStatus::Superseded => Err(RpcError::new(
+            DeliveryStatus::Superseded => Err(CommandError::new(
                 "superseded",
                 format!("generation {generation} was superseded"),
             )),
-            DeliveryStatus::Accepted => Err(RpcError::new(
+            DeliveryStatus::Accepted => Err(CommandError::new(
                 "deadline_exceeded",
                 "delivery wait expired; queued hardware work was not cancelled",
             )),
         }
     }
     /// Releases the port, shutting the controller down without zeroing dials.
-    pub fn close(self) -> Result<(), RpcError> {
+    pub fn close(self) -> Result<(), CommandError> {
         self.controller
             .shutdown(false, self.timeout)
             .map_err(hardware)

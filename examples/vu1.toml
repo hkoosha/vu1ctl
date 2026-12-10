@@ -45,10 +45,22 @@ unconfigured = "off"
 # provisions, so only the dials the hub lists are used. `-n`/`--no-provision`
 # and `--with-provision` override it.
 provision = true
+# Commands that reach the hub need `-t PORT` or `-a` (the single attached
+# FT231X, USB 0403:6015). true makes `-a` the default of commands given
+# neither; leave it off where some other serial device could look like a hub.
+auto_serial = false
 # Optional: where auto-range sources without their own `aim` put the reading
 # after a zoom, as a percentage of the range: 50 (the default) centres it,
 # 20 keeps it near the beginning, 80 near the end.
 default_auto_range_aim = 50
+# Optional: a source whose read fails reads its input again only after a wait
+# that starts at backoff_initial_ms and doubles after each further failure, up
+# to backoff_max_ms (100..=86400000 each), instead of every tick; a good read
+# starts over. true (the default) turns it on for every dial and source that
+# does not set its own `backoff`; false reads failing inputs every tick.
+backoff = true
+backoff_initial_ms = 1000
+backoff_max_ms = 60000
 
 # Optional: the face layout every generated face inherits; a dial's own
 # face.layout values win over it one by one. Shown with the built-in defaults.
@@ -217,6 +229,9 @@ face = { title = "CREDITS", unit = "%" }
 # delta: least change of a reading its sink takes, smaller ones are ignored: a
 #   number in the reading's unit, or "N%" of the source's min..max span
 #   (default: any change).
+# backoff, backoff_initial_ms, backoff_max_ms: the file's backoff for this
+#   dial's sources, each value inherited unless set (`backoff = false` turns it
+#   off).
 # debug = true
 poll_interval_ms = 60000
 timeout_ms = 5000

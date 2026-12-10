@@ -15,7 +15,7 @@ implemented.
   an inference from the old web preview.
 - [Official backlight documentation](https://docs.vudials.com/api/dial_UID_backlight/)
   explicitly describes a 0–100% backlight range rather than 0–255. Public Rust,
-  RPC and CLI RGB channels remain 8-bit. Only serial encoding computes
+  CLI and vu1.toml RGB channels remain 8-bit. Only serial encoding computes
   `(u16::from(channel) * 100 + 127) / 255`; ACK-confirmed state retains the
   requested 8-bit values. The resulting brightness is quantized, not physically
   measured. The serial command keeps the legacy five-byte RGBW form, the only

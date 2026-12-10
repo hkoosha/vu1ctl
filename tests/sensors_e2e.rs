@@ -443,6 +443,46 @@ fn command_inputs_drive_dials_and_stall_while_they_fail() {
 }
 
 #[test]
+fn failing_inputs_back_off_unless_turned_off() {
+    let hub = Hub::new();
+    let directory = TempDir::new();
+    let (slow, fast) = (directory.0.join("slow"), directory.0.join("fast"));
+    // Each run leaves a line behind and prints no number.
+    let failing = |runs: &Path| {
+        format!(
+            "[\"sh\", \"-c\", {:?}]",
+            format!("echo >> '{}'; echo busy", runs.display())
+        )
+    };
+    let config = directory.0.join("vu1.toml");
+    std::fs::write(&config, format!(
+        "version = 1\ninterval_ms = 200\n\n[[dial]]\nname = \"pair\"\nuid = \"{UID}\"\n\n[[dial.source]]\ncommand = {}\nmin = 0\nmax = 100\n\n[[dial.source]]\ncommand = {}\nmin = 0\nmax = 100\nbackoff = false\n",
+        failing(&slow),
+        failing(&fast),
+    )).unwrap();
+    let mut running = run_direct(&hub, &config);
+    let runs = |path: &Path| {
+        std::fs::read_to_string(path).map_or(0, |text| text.lines().count())
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while runs(&fast) < 15 {
+        assert!(
+            Instant::now() < deadline,
+            "the input without backoff stalled"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    terminate(running.0.take().unwrap());
+    // 15 ticks of 200 ms take 3 s: retries 1, 2 and 4 s apart fit at most 3.
+    assert!(
+        (1..=3).contains(&runs(&slow)),
+        "the default backoff waits 1 s, then 2 s, ... ({} runs against {})",
+        runs(&slow),
+        runs(&fast)
+    );
+}
+
+#[test]
 #[cfg(feature = "source_json")]
 fn dial_debug_reports_jq_result_and_the_percentage_delivered() {
     let hub = Hub::new();
@@ -3150,6 +3190,49 @@ fn a_dial_with_only_display_sinks_gets_a_picture_and_its_own_value() {
         (count(&hub, SHOW, &[0]), writes(&hub, PERCENT)),
         (2, needles)
     );
+}
+
+#[test]
+fn a_failing_display_source_shows_error_while_the_needle_reads() {
+    let hub = Hub::new();
+    let directory = TempDir::new();
+    let (needle, level) =
+        (directory.0.join("needle"), directory.0.join("level"));
+    put(&needle, "40");
+    put(&level, "64");
+    let config = directory.0.join("vu1.toml");
+    std::fs::write(&config, format!(
+        "version = 1\ninterval_ms = 200\n\n[[dial]]\nname = \"mixed\"\nuid = \"{UID}\"\n\n[[dial.source]]\nfile = {needle:?}\nmin = 0\nmax = 100\n\n[[dial.source]]\nfile = {level:?}\nmin = 0\nmax = 100\nsink = {{ kind = \"bar\" }}\n"
+    )).unwrap();
+    let mut running = run_direct(&hub, &config);
+
+    wait_for(
+        &hub,
+        PERCENT,
+        &[
+            0,
+            40,
+        ],
+        1,
+    );
+    let pictures = count(&hub, SHOW, &[0]);
+    // The bar's source fails: ERROR over the picture, the needle still follows.
+    put(&level, "busy");
+    wait_for(&hub, SHOW, &[0], pictures + 1);
+    put(&needle, "60");
+    wait_for(
+        &hub,
+        PERCENT,
+        &[
+            0,
+            60,
+        ],
+        1,
+    );
+    // Recovered: the picture without the box.
+    put(&level, "64");
+    wait_for(&hub, SHOW, &[0], pictures + 2);
+    terminate(running.0.take().unwrap());
 }
 
 #[test]

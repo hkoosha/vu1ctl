@@ -21,8 +21,8 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use crate::control::error::CommandError;
 use crate::control::os::Stop;
-use crate::control::rpc::RpcError;
 use crate::install::{
     Options,
     ServiceAction,
@@ -123,14 +123,14 @@ pub trait CpuStats: Send + Debug {
 /// A hardware sensor source: readings named `CHIP/SUBFEATURE`.
 pub trait SensorBackend: Send + Debug {
     /// Every reading, values included (unavailable values are None).
-    fn list(&mut self) -> Result<Vec<Reading>, RpcError>;
+    fn list(&mut self) -> Result<Vec<Reading>, CommandError>;
     /// Values for the requested ids only. Absent key = id not found; None =
     /// unavailable (unreadable, non-finite, or ambiguous because the id occurs
     /// more than once).
     fn sample(
         &mut self,
         ids: &BTreeSet<SensorId>,
-    ) -> Result<BTreeMap<SensorId, Option<SensorValue>>, RpcError>;
+    ) -> Result<BTreeMap<SensorId, Option<SensorValue>>, CommandError>;
 }
 
 /// The hardware sensor sources and network counters this OS offers.
@@ -148,7 +148,7 @@ pub trait HardwareSensors: Sync {
         &self,
         kind: SourceKind,
         config: &Config,
-    ) -> Result<Box<dyn SensorBackend>, RpcError>;
+    ) -> Result<Box<dyn SensorBackend>, CommandError>;
     /// Network counters configured by `config`.
     fn net_stats(
         &self,
@@ -178,7 +178,7 @@ pub trait ServiceHost: Sync {
         stop: &Stop,
         stop_wait: Duration,
         body: Box<dyn FnOnce() -> u8 + Send>,
-    ) -> Result<u8, RpcError>;
+    ) -> Result<u8, CommandError>;
 }
 
 /// Registering `sensors run` with the service manager, and running it there.
@@ -197,24 +197,24 @@ pub trait ServiceInstaller: Sync {
     fn install(
         &self,
         options: &Options,
-    ) -> Result<Value, RpcError>;
+    ) -> Result<Value, CommandError>;
     /// Stops and removes the service; configuration and logs stay.
-    fn uninstall(&self) -> Result<Value, RpcError>;
+    fn uninstall(&self) -> Result<Value, CommandError>;
     /// The installed service: whether it runs, starts with the system, and
     /// its command line.
-    fn status(&self) -> Result<Value, RpcError>;
+    fn status(&self) -> Result<Value, CommandError>;
     /// Has the service manager carry out `action`, then reports `status`.
     fn control(
         &self,
         action: ServiceAction,
-    ) -> Result<Value, RpcError>;
+    ) -> Result<Value, CommandError>;
     /// Replaces the arguments the service runs `vu1ctl` with, keeping the
     /// rest of its definition; a running service keeps the old ones until it
     /// restarts.
     fn set_arguments(
         &self,
         arguments: &[String],
-    ) -> Result<Value, RpcError>;
+    ) -> Result<Value, CommandError>;
     /// Writes the service's log to stdout: its last `lines` lines (all with
     /// `None`), then with `follow` what it logs next until interrupted. The
     /// log stays after `uninstall`, and reading it needs no elevation.
@@ -222,7 +222,7 @@ pub trait ServiceInstaller: Sync {
         &self,
         lines: Option<usize>,
         follow: bool,
-    ) -> Result<(), RpcError>;
+    ) -> Result<(), CommandError>;
     /// The `--service NAME` the arguments must carry, when the service
     /// manager needs the process to register under its name (Windows).
     fn service_name(&self) -> Option<&'static str>;

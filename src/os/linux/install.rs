@@ -21,7 +21,7 @@ use serde_json::{
     json,
 };
 
-use crate::control::rpc::RpcError;
+use crate::control::error::CommandError;
 use crate::control::target::Target;
 use crate::install;
 use crate::install::{
@@ -113,11 +113,11 @@ WantedBy=multi-user.target
 }
 
 /// The group that may read and write `device`: the one the service joins.
-fn device_group(device: &str) -> Result<String, RpcError> {
+fn device_group(device: &str) -> Result<String, CommandError> {
     let metadata =
         fs::metadata(device).map_err(|e| storage(Path::new(device), e))?;
     if metadata.gid() == 0 || metadata.mode() & 0o060 != 0o060 {
-        return Err(RpcError::new(
+        return Err(CommandError::new(
             "service",
             format!(
                 "{device} is not read-write for a group other than root; give it one (a udev rule) and run install again"
@@ -135,14 +135,14 @@ fn device_group(device: &str) -> Result<String, RpcError> {
         })
     };
     name.ok_or_else(|| {
-        RpcError::new(
+        CommandError::new(
             "service",
             format!("{device}: group {} has no name", metadata.gid()),
         )
     })
 }
 
-pub(super) fn install(options: &Options) -> Result<Value, RpcError> {
+pub(super) fn install(options: &Options) -> Result<Value, CommandError> {
     require_machine_scope(options)?;
     // Everything that can fail without side effects comes first.
     let hub_args = hub_args(options)?;
@@ -152,7 +152,7 @@ pub(super) fn install(options: &Options) -> Result<Value, RpcError> {
         None => match Target::auto_serial() {
             Ok(target) => target.port().as_str().to_owned(),
             Err(error) => {
-                return Err(RpcError::new(
+                return Err(CommandError::new(
                     error.code,
                     format!(
                         "{}: connect the hub, or pass --serial-port, so install can find the group that may open it",
@@ -190,7 +190,7 @@ pub(super) fn install(options: &Options) -> Result<Value, RpcError> {
     }))
 }
 
-pub(super) fn uninstall() -> Result<Value, RpcError> {
+pub(super) fn uninstall() -> Result<Value, CommandError> {
     let removed = remove(Path::new(UNIT))?;
     Ok(json!({
         "services": [{
@@ -246,21 +246,21 @@ fn exec_words(line: &str) -> Option<Vec<String>> {
     }
 }
 
-fn read_unit() -> Result<String, RpcError> {
+fn read_unit() -> Result<String, CommandError> {
     require_installed(Path::new(UNIT))?;
     fs::read_to_string(UNIT).map_err(|e| storage(Path::new(UNIT), e))
 }
 
 /// The words of the unit's first `ExecStart=`.
-fn exec_start(unit: &str) -> Result<Vec<String>, RpcError> {
+fn exec_start(unit: &str) -> Result<Vec<String>, CommandError> {
     let line = unit
         .lines()
         .find_map(|line| line.strip_prefix("ExecStart="))
         .ok_or_else(|| {
-            RpcError::new("service", format!("{UNIT} has no ExecStart="))
+            CommandError::new("service", format!("{UNIT} has no ExecStart="))
         })?;
     exec_words(line).ok_or_else(|| {
-        RpcError::new(
+        CommandError::new(
             "service",
             format!("{UNIT}: ExecStart= ends inside a quote or escape"),
         )
@@ -268,7 +268,7 @@ fn exec_start(unit: &str) -> Result<Vec<String>, RpcError> {
 }
 
 /// What `systemctl show` says about the unit.
-fn properties() -> Result<BTreeMap<String, String>, RpcError> {
+fn properties() -> Result<BTreeMap<String, String>, CommandError> {
     Ok(query(
         "systemctl",
         &[
@@ -283,7 +283,7 @@ fn properties() -> Result<BTreeMap<String, String>, RpcError> {
     .collect())
 }
 
-pub(super) fn status() -> Result<Value, RpcError> {
+pub(super) fn status() -> Result<Value, CommandError> {
     let command = exec_start(&read_unit()?)?;
     let properties = properties()?;
     let property =
@@ -299,7 +299,7 @@ pub(super) fn status() -> Result<Value, RpcError> {
     }))
 }
 
-pub(super) fn control(action: ServiceAction) -> Result<Value, RpcError> {
+pub(super) fn control(action: ServiceAction) -> Result<Value, CommandError> {
     require_installed(Path::new(UNIT))?;
     // A unit written since systemd last read it applies once it reloads.
     if properties()?
@@ -329,7 +329,7 @@ pub(super) fn control(action: ServiceAction) -> Result<Value, RpcError> {
 pub(super) fn logs(
     lines: Option<usize>,
     follow: bool,
-) -> Result<(), RpcError> {
+) -> Result<(), CommandError> {
     let lines = format!(
         "--lines={}",
         lines.map_or_else(|| "all".to_owned(), |lines| lines.to_string())
@@ -347,14 +347,18 @@ pub(super) fn logs(
     let status = Command::new("journalctl")
         .args(&arguments)
         .status()
-        .map_err(|e| RpcError::new("service", format!("journalctl: {e}")))?;
+        .map_err(|e| {
+            CommandError::new("service", format!("journalctl: {e}"))
+        })?;
     if status.signal() == Some(libc::SIGPIPE) {
         return Ok(());
     }
     succeeded("journalctl", &arguments, status)
 }
 
-pub(super) fn set_arguments(arguments: &[String]) -> Result<Value, RpcError> {
+pub(super) fn set_arguments(
+    arguments: &[String]
+) -> Result<Value, CommandError> {
     let unit = read_unit()?;
     let line = format!(
         "ExecStart={}",
@@ -373,7 +377,7 @@ pub(super) fn set_arguments(arguments: &[String]) -> Result<Value, RpcError> {
         text.push('\n');
     }
     if !replaced {
-        return Err(RpcError::new(
+        return Err(CommandError::new(
             "service",
             format!("{UNIT} has no ExecStart="),
         ));

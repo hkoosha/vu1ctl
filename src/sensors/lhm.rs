@@ -31,7 +31,7 @@ use super::reading::{
     SubfeatureName,
     describe,
 };
-use crate::control::rpc::RpcError;
+use crate::control::error::CommandError;
 use crate::os::SensorBackend;
 
 /// Where LibreHardwareMonitor serves `data.json` unless `lhm_url` says
@@ -70,8 +70,8 @@ impl Default for LhmUrl {
     }
 }
 
-fn source_error(message: impl Into<String>) -> RpcError {
-    RpcError::new("sensor_source", message)
+fn source_error(message: impl Into<String>) -> CommandError {
+    CommandError::new("sensor_source", message)
 }
 
 /// LibreHardwareMonitor's web server, asked for every reading once per
@@ -89,7 +89,7 @@ impl Lhm {
         Self { url, timeout }
     }
     /// The body of a `200` answer to `GET url`.
-    fn fetch(&self) -> Result<Vec<u8>, RpcError> {
+    fn fetch(&self) -> Result<Vec<u8>, CommandError> {
         let url = self.url.as_str();
         let rest = url
             .strip_prefix("http://")
@@ -172,7 +172,7 @@ impl Lhm {
         &self,
         authority: &str,
         deadline: Instant,
-    ) -> Result<TcpStream, RpcError> {
+    ) -> Result<TcpStream, CommandError> {
         let url = self.url.as_str();
         let (host, port) = split_authority(authority).ok_or_else(|| {
             source_error(format!("lhm_url {url}: invalid port"))
@@ -205,7 +205,7 @@ impl Lhm {
     fn io_error(
         &self,
         error: io::Error,
-    ) -> RpcError {
+    ) -> CommandError {
         let url = self.url.as_str();
         source_error(match error.kind() {
             io::ErrorKind::ConnectionRefused => format!(
@@ -226,7 +226,7 @@ impl Lhm {
     }
 }
 impl SensorBackend for Lhm {
-    fn list(&mut self) -> Result<Vec<Reading>, RpcError> {
+    fn list(&mut self) -> Result<Vec<Reading>, CommandError> {
         let readings = parse(&self.fetch()?)?;
         if readings.is_empty() {
             return Err(source_error(format!(
@@ -239,7 +239,7 @@ impl SensorBackend for Lhm {
     fn sample(
         &mut self,
         ids: &BTreeSet<SensorId>,
-    ) -> Result<BTreeMap<SensorId, Option<SensorValue>>, RpcError> {
+    ) -> Result<BTreeMap<SensorId, Option<SensorValue>>, CommandError> {
         let mut values = BTreeMap::new();
         for reading in self.list()? {
             if !ids.contains(&reading.id) {
@@ -465,7 +465,7 @@ impl Kind {
 /// the numeric `RawValue` when present, else `Value` as formatted in the
 /// server's locale (`45.3 °C`, `45,3 °C`, `°F` converted); `-`, `NaN` and
 /// anything else unparseable are unavailable.
-pub fn parse(json: &[u8]) -> Result<Vec<Reading>, RpcError> {
+pub fn parse(json: &[u8]) -> Result<Vec<Reading>, CommandError> {
     let root: Node = serde_json::from_slice(json).map_err(|e| {
         source_error(format!("LibreHardwareMonitor data.json is invalid: {e}"))
     })?;

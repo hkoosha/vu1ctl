@@ -23,7 +23,7 @@ use serde_json::{
     json,
 };
 
-use crate::control::rpc::RpcError;
+use crate::control::error::CommandError;
 use crate::control::target::Target;
 use crate::sensors::binding::{
     Scale,
@@ -71,7 +71,7 @@ impl Gauge {
             self.title
         }
     }
-    fn face(&self) -> Result<Face, RpcError> {
+    fn face(&self) -> Result<Face, CommandError> {
         Face::new(
             self.template,
             FaceText::parse("title", self.title)?,
@@ -367,7 +367,7 @@ fn deliver(
     scene: &Scene,
     sent: &mut Sent,
     now: Instant,
-) -> Result<(), RpcError> {
+) -> Result<(), CommandError> {
     // The face first, so the needle moves on the scale it belongs to.
     if !matches!(&sent.face, Some((face, scale)) if *face == scene.face && *scale == scene.scale)
     {
@@ -406,7 +406,7 @@ pub fn run(
     timeout: Duration,
     duration: Option<Duration>,
     stop: &AtomicBool,
-) -> Result<Value, RpcError> {
+) -> Result<Value, CommandError> {
     let output = Output::open(target, timeout)?;
     let result = show(
         &output,

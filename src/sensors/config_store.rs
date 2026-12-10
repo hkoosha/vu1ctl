@@ -14,8 +14,8 @@ use super::config::{
     Config,
     MAX_FILE_BYTES,
 };
+use crate::control::error::CommandError;
 use crate::control::os::PrivateFs;
-use crate::control::rpc::RpcError;
 use crate::control::store;
 
 /// What `save` did.
@@ -43,7 +43,7 @@ pub fn backup_path(path: &Path) -> PathBuf {
 pub fn save(
     path: &Path,
     config: &Config,
-) -> Result<Saved, RpcError> {
+) -> Result<Saved, CommandError> {
     let text = config.to_toml()?;
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         crate::control::os::host()
@@ -73,6 +73,6 @@ pub fn save(
 fn storage(
     path: &Path,
     error: &io::Error,
-) -> RpcError {
-    RpcError::new("storage", format!("{}: {error}", path.display()))
+) -> CommandError {
+    CommandError::new("storage", format!("{}: {error}", path.display()))
 }

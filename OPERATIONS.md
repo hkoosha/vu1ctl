@@ -98,10 +98,10 @@ scripts after upgrading the binary, because clap's dynamic completion protocol
 is not stable across dependency upgrades. Config edits alone do not require
 regeneration.
 
-Without `-t`, every command finds the single attached hub; with several, name
-the hub's port, preferably by a stable `/dev/serial/by-id/` symlink (see
-[Select one target](#select-one-target)). The process needs hardware
-permissions; it opens no network port and takes no network credentials.
+Commands that reach the hub need `-t PORT` or `-a`; nothing picks a serial
+device on its own (see [Select one target](#select-one-target)). Prefer a stable
+`/dev/serial/by-id/` symlink for `-t`. The process needs hardware permissions;
+it opens no network port and takes no network credentials.
 
 ## Run
 
@@ -109,8 +109,8 @@ Every command opens the hub's serial port, does its work and releases the port;
 there is no background process to start first:
 
 ```sh
-vu1ctl dial list
-vu1ctl --json dial show 000102030405060708090a0b
+vu1ctl -a dial list
+vu1ctl -a --json dial show 000102030405060708090a0b
 vu1ctl -t /dev/serial/by-id/usb-FTDI_... dial list  # macOS /dev/cu.*, COM3
 ```
 
@@ -132,9 +132,9 @@ pass `--config`/`--sensors-config`) to keep your own. `--config` and
 `--sensors-config` skip the lookup.
 
 `vu1.toml` is the only state: no dial name or image is stored anywhere else, and
-every command acts on the hardware as it finds it. The file holds no hub
-settings; a `[daemon]` table left from an older version fails to load
-(``unknown field `daemon` ``), so delete it.
+every command acts on the hardware as it finds it. A `[daemon]` table left from
+an older version fails to load (``unknown field `daemon` ``): move its
+`auto_serial` to the top of the file and delete the rest.
 
 Opening the port reads the hub's device map and the dials' UIDs only: it never
 rescans, provisions, changes easing, zeroes needles or writes backlights. Dials
@@ -147,23 +147,33 @@ what they were last sent.
 
 ## Select one target
 
-| `--target` / `-t` | Port |
+| Selection | Port |
 | --- | --- |
-| Omitted | The single attached VU1 hub, as `-a` |
-| Existing serial/TTY character-device path or symlink | That port (Linux, macOS) |
-| macOS `/dev/cu.*` | That port; use `cu.*`, not `tty.*`, which blocks on DCD |
-| Windows `COM3` or `\\.\COM3` (case-insensitive) | That port |
+| `-t` / `--target` existing serial/TTY character-device path or symlink | That port (Linux, macOS) |
+| `-t` macOS `/dev/cu.*` | That port; use `cu.*`, not `tty.*`, which blocks on DCD |
+| `-t` Windows `COM3` or `\\.\COM3` (case-insensitive) | That port |
+| `-a` / `--auto-serial` | The single attached VU1 hub (USB 0403:6015) |
+| Neither | `auto_serial = true` in vu1.toml: as `-a`; otherwise a usage error |
+
+A command that reaches the hub never picks a serial device on its own: any
+device on a serial port could be sent bytes it would act on. Give `-t PORT`, or
+`-a` to enumerate the serial ports and use the single attached FT231X (USB
+0403:6015); no hub or several hubs is an error, so select one with `-t PORT`
+instead. `-a` cannot be combined with `-t`. `auto_serial = true` at the top of
+the vu1.toml the command reads (`sensors --config`, else `--sensors-config`,
+else the default file) makes `-a` the default of commands given neither; `-t`
+still selects any port. Leave it off where another serial device could look like
+a hub.
 
 Regular files, directories, non-TTY devices and missing paths are usage errors.
-A port that fails to open never falls back to another one. Without `-t`, the
-serial ports are enumerated and the single attached VU1 hub (USB 0403:6015) is
-used; no hub or several hubs is an error, so select one with `-t PORT` instead.
-`-a` / `--auto-serial` asks for that discovery explicitly, e.g.
-`vu1ctl -a dial list`, and cannot be combined with `-t`. The port is opened
+A port that fails to open never falls back to another one. The port is opened
 exclusively: a command fails port-busy while another process, such as the
 running service, holds it.
 
 ## Commands and delivery
+
+The examples here and below leave out `-t PORT`/`-a`, as with
+`auto_serial = true`.
 
 ```sh
 vu1ctl hub scan        # rescan addressed dials and list them
@@ -359,7 +369,7 @@ vu1ctl sensors settings cpu --source 2 --delta 5% --redraw-interval 10s
 vu1ctl sensors settings cpu --delta inherit     # inherit it again
 vu1ctl sensors preview UID --output face.png  # inspect it offline
 vu1ctl sensors show                # dry run: readings, percents and colours
-vu1ctl sensors run                 # the single attached hub, until Ctrl-C
+vu1ctl -a sensors run              # the single attached hub, until Ctrl-C
 vu1ctl -t /dev/ttyUSB0 sensors run # the hub at this port
 vu1ctl sensors run -n              # skip provisioning: only dials the hub lists
 vu1ctl sensors run --no-reload     # ignore edits of vu1.toml while running
@@ -437,15 +447,15 @@ well: source 1, which drives the needle with the dial's settings, before the
 source thus needs no table, and rewrites write a first source that drives the
 needle with no settings of its own this way.
 
-**Settings.** `debug`, `poll_interval_ms`, `timeout_ms`, `redraw_interval_ms`
-and `delta` set on a dial apply to all its sources; set on a source, they
-override the dial's for that source. `redraw_interval_ms` (0 to 24 h, default
-5000) is the least time between two redraws a bar, arc or number causes: a
-changed reading waits, then shows once the interval has passed. `delta` is the
-least change of a reading its sink takes, smaller changes being ignored: a
-number in the reading's unit (`delta = 2`) or a percentage of the source's range
-(`delta = "5%"`). `sensors settings DIAL [--source N]` sets them, `inherit`
-unsets one.
+**Settings.** `debug`, `poll_interval_ms`, `timeout_ms`, `redraw_interval_ms`,
+`delta`, `backoff`, `backoff_initial_ms` and `backoff_max_ms` set on a dial
+apply to all its sources; set on a source, they override the dial's for that
+source. `redraw_interval_ms` (0 to 24 h, default 5000) is the least time between
+two redraws a bar, arc or number causes: a changed reading waits, then shows
+once the interval has passed. `delta` is the least change of a reading its sink
+takes, smaller changes being ignored: a number in the reading's unit
+(`delta = 2`) or a percentage of the source's range (`delta = "5%"`).
+`sensors settings DIAL [--source N]` sets them, `inherit` unsets one.
 
 **Presets.** `preset = "NAME"` in a source (or
 `vu1ctl sensors preset DIAL NAME`) gives the source an input, a range and an
@@ -603,6 +613,20 @@ reading the same input still read it every tick. A network or CPU rate that only
 such sources read is measured over the 250 ms first-read wait, not averaged over
 the interval. Changing a source's input or interval reads it at the next tick.
 
+**Backoff.** A source whose read fails (see ERROR below) reads its input again
+only after a wait: `backoff_initial_ms` after the first failure, then twice the
+last wait each time, at most `backoff_max_ms` (100 ms to 24 h each; defaults
+1000 and 60000, so 1 s, 2 s, 4 s … 1 min). In between it keeps the failed
+reading, ERROR included; the first good read starts over. It is on by default:
+`backoff = false` at the top of `vu1.toml` turns it off for every source, and
+`backoff`, `backoff_initial_ms` and `backoff_max_ms` there set what dials and
+sources inherit. A dial's or source's own values (`settings DIAL [--source N]`
+with `--backoff false|true`, `--backoff-initial 5s`, `--backoff-max 5m`) win
+over them one by one, so a dial can turn it back on or a single source off. A
+`poll_interval_ms` longer than the wait holds the reading instead. Other sources
+reading the same input still read it on their own schedule. Changing a source's
+input or backoff reads it at the next tick.
+
 **Commands and files.** Instead of a sensor, `bind` takes
 `--command PROGRAM [ARG]...` (it takes every argument after it, so give it last;
 `command = [...]` in `vu1.toml`) or `--file PATH` (`file = "..."`). Each tick
@@ -624,15 +648,21 @@ tick.
 
 **ERROR.** A source without a usable reading (a sensor missing or unreadable, a
 command failing, timing out or printing no number, a file missing, a filter
-giving no number, or a first reading that gives no ±10 % range) keeps showing
-its last usable reading, and `run` reports it as `dial NAME source N`. A dial
-none of whose sources has a usable reading shows ERROR in 20×28 white letters
-(the 10×14 lettering doubled) on a black box and its needle stays where it was;
-its backlight keeps its last colour unless it is fixed or inherits a default. A
-generated face drops its numbers for the box and comes back labelled once
-readings resume. A dial without a generated face gets a blank display with the
-box, which stays after the input recovers: vu1ctl has no image of the dial's own
-to put back. `run --once` fails when any dial stalls, after delivering ERROR.
+giving no number, or a first reading that gives no ±10 % range) is reported by
+`run` as `dial NAME source N`. A needle source hands the needle to an earlier
+one that reads; with none, the needle stays where it was. A display sink shows
+empty: an arc keeps its outline and label without fill, a bar draws nothing and
+a number disappears. While a display sink's source, or every needle source, has
+no usable reading, the dial's picture shows ERROR in 10×14 white letters on a
+black box, centred on the unit, moved down by half of its distance to the bottom
+of the display and back up 5 pixels so it covers the unit, removed once readings
+resume; a needle source failing while another still drives the needle shows
+none. A generated face drops its numbers while no needle source reads. When no
+source has a usable reading the backlight keeps its last colour unless it is
+fixed or inherits a default. A dial with neither a generated face nor display
+sinks gets a blank display with the box, which stays after the input recovers:
+vu1ctl has no image of the dial's own to put back. `run --once` fails when any
+dial stalls, after delivering ERROR.
 
 A source without `min`/`max` (in `vu1.toml` or `bind`) takes its range from its
 input: `sensors run` sets it to the first reading ± 10 % of that reading,
@@ -751,7 +781,7 @@ its configuration.
 ## Demo
 
 ```sh
-vu1ctl demo                        # the single attached hub, until Ctrl-C
+vu1ctl -a demo                     # the single attached hub, until Ctrl-C
 vu1ctl demo --duration 5m          # for five minutes
 ```
 
@@ -882,9 +912,9 @@ default, keeping `vu1.toml`.
 ### Per-user services
 
 `deploy/vu1-sensors.service` runs
-`vu1ctl sensors --config %h/.config/vu1/vu1.toml run` from the user's own
-`~/.local/bin`, finding the single attached hub; add `--target PORT` to name
-one, and change the `--config` path to match any `XDG_CONFIG_HOME` override.
+`vu1ctl --auto-serial sensors --config %h/.config/vu1/vu1.toml run` from the
+user's own `~/.local/bin`; replace `--auto-serial` with `--target PORT` to name
+the hub, and change the `--config` path to match any `XDG_CONFIG_HOME` override.
 Copy it to `~/.config/systemd/user/`, then use `systemctl --user daemon-reload`
 and `systemctl --user enable --now vu1-sensors.service`. Inspect stderr through
 the journal. The user needs access to the hub's serial device.

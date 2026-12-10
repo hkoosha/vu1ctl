@@ -2,9 +2,10 @@
 Description=VU1 hardware sensor streaming
 
 [Service]
-# Finds the single attached hub; name it with `--target /dev/serial/by-id/…`.
+# --auto-serial uses the single attached hub; name it with
+# `--target /dev/serial/by-id/…` instead when another device could match.
 # Edits of vu1.toml apply within a tick; `run --no-reload` turns that off.
-ExecStart=%h/.local/bin/vu1ctl sensors --config %h/.config/vu1/vu1.toml run
+ExecStart=%h/.local/bin/vu1ctl --auto-serial sensors --config %h/.config/vu1/vu1.toml run
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=10

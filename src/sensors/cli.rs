@@ -27,6 +27,7 @@ use super::binding::{
     ARC_THICKNESS,
     BAR_THICKNESS,
     Backlight,
+    BackoffDelay,
     CommandTimeout,
     Delta,
     DialBinding,
@@ -104,7 +105,7 @@ use crate::args::{
     percent,
 };
 use crate::completion::UidCompletion;
-use crate::control::rpc::RpcError;
+use crate::control::error::CommandError;
 use crate::control::target::Target;
 use crate::serial::backlight::Rgb;
 use crate::serial::device::DialUid;
@@ -429,12 +430,12 @@ impl InputArgs {
         sensor: Option<String>,
         config: &Config,
         kind: SourceKind,
-    ) -> Result<(Input, Option<ScaleSetting>), RpcError> {
+    ) -> Result<(Input, Option<ScaleSetting>), CommandError> {
         let sensor = sensor.map(|text| text.parse::<SensorId>()).transpose()?;
         let input = match (sensor, self.file, self.command.is_empty()) {
             (Some(sensor), None, true) => {
                 if self.filter.is_some() {
-                    return Err(RpcError::validation(
+                    return Err(CommandError::validation(
                         "--filter needs --file or --command",
                     ));
                 }
@@ -448,7 +449,7 @@ impl InputArgs {
                 Input::External(External::command(self.command, self.filter)?)
             }
             _ => {
-                return Err(RpcError::validation(
+                return Err(CommandError::validation(
                     "give one of SENSOR, --file and --command",
                 ));
             }
@@ -459,7 +460,7 @@ impl InputArgs {
             }
             (None, None) => None,
             _ => {
-                return Err(RpcError::validation(
+                return Err(CommandError::validation(
                     "--min and --max must be given together",
                 ));
             }
@@ -528,7 +529,7 @@ impl SinkOptions {
     fn sink(
         self,
         kind: SinkKind,
-    ) -> Result<Sink, RpcError> {
+    ) -> Result<Sink, CommandError> {
         let Self {
             thickness,
             gap,
@@ -569,7 +570,7 @@ impl SinkOptions {
             .iter()
             .find(|(option, set)| *set && !takes.contains(option))
         {
-            return Err(RpcError::validation(format!(
+            return Err(CommandError::validation(format!(
                 "{option} does not apply to a {} sink",
                 kind.name()
             )));
@@ -590,7 +591,7 @@ impl SinkOptions {
             SinkKind::Number => {
                 let (Some(x), Some(y)) = (x, y)
                 else {
-                    return Err(RpcError::validation(
+                    return Err(CommandError::validation(
                         "a number sink needs --x and --y",
                     ));
                 };
@@ -640,7 +641,7 @@ fn inheritable<T>(
 #[group(required = true, multiple = true)]
 pub struct SettingArgs {
     /// Log the input's output and readings and what they drive: true, false, or inherit [default: false]
-    #[arg(long, value_name = "BOOL|inherit", value_parser = parse_debug)]
+    #[arg(long, value_name = "BOOL|inherit", value_parser = parse_bool)]
     debug: Option<Own<bool>>,
     /// Least time between two reads of the input, 1s to 24h, e.g. 2m, 90s, 1500ms; or inherit [default: every tick]
     #[arg(long, value_name = "DURATION|inherit", value_parser = parse_poll_interval)]
@@ -654,6 +655,15 @@ pub struct SettingArgs {
     /// Least change of the reading its sink takes: a number in the reading's unit, e.g. 2.5, or a percentage of the source's range, e.g. 5%; or inherit [default: any change]
     #[arg(long, value_name = "DELTA|inherit", value_parser = parse_delta)]
     delta: Option<Own<Delta>>,
+    /// Whether a failing input is read again only after waits that double from --backoff-initial up to --backoff-max, rather than every tick: true, false, or inherit [default: backoff in the file, else true]
+    #[arg(long, value_name = "BOOL|inherit", value_parser = parse_bool)]
+    backoff: Option<Own<bool>>,
+    /// First backoff wait, 100ms to 24h; or inherit [default: backoff_initial_ms in the file, else 1s]
+    #[arg(long, value_name = "DURATION|inherit", value_parser = parse_backoff_delay)]
+    backoff_initial: Option<Own<BackoffDelay>>,
+    /// Longest backoff wait, 100ms to 24h; or inherit [default: backoff_max_ms in the file, else 1m]
+    #[arg(long, value_name = "DURATION|inherit", value_parser = parse_backoff_delay)]
+    backoff_max: Option<Own<BackoffDelay>>,
 }
 impl SettingArgs {
     fn apply(
@@ -674,6 +684,15 @@ impl SettingArgs {
         }
         if let Some(delta) = self.delta {
             delta.apply(&mut settings.delta);
+        }
+        if let Some(backoff) = self.backoff {
+            backoff.apply(&mut settings.backoff);
+        }
+        if let Some(initial) = self.backoff_initial {
+            initial.apply(&mut settings.backoff_initial);
+        }
+        if let Some(max) = self.backoff_max {
+            max.apply(&mut settings.backoff_max);
         }
     }
 }
@@ -714,7 +733,7 @@ impl Dials {
         config: &Config,
         applies: impl Fn(&DialBinding) -> bool,
         what: &str,
-    ) -> Result<Vec<EntryName>, RpcError> {
+    ) -> Result<Vec<EntryName>, CommandError> {
         if let Some(dial) = &self.dial {
             return Ok(vec![entry(config, dial)?.name.clone()]);
         }
@@ -725,7 +744,7 @@ impl Dials {
             .map(|dial| dial.name.clone())
             .collect();
         if names.is_empty() {
-            return Err(RpcError::validation(format!(
+            return Err(CommandError::validation(format!(
                 "--global found no {what} in the configuration"
             )));
         }
@@ -770,9 +789,9 @@ pub fn per_dial_path(
 fn entry<'c>(
     config: &'c Config,
     dial: &DialRef,
-) -> Result<&'c DialBinding, RpcError> {
+) -> Result<&'c DialBinding, CommandError> {
     config.find(dial).ok_or_else(|| {
-        RpcError::validation(match dial {
+        CommandError::validation(match dial {
             DialRef::Name(name) => format!("no dial is named {name}"),
             DialRef::Match(target) => format!(
                 "dial {target} has no entry; create one with `vu1ctl sensors bind`, `sensors source add` or `sensors preset`"
@@ -788,10 +807,10 @@ fn entry_or_new(
     config: &Config,
     dial: &DialRef,
     name: Option<EntryName>,
-) -> Result<DialBinding, RpcError> {
+) -> Result<DialBinding, CommandError> {
     if let Some(existing) = config.find(dial) {
         return match name {
-            Some(_) => Err(RpcError::validation(format!(
+            Some(_) => Err(CommandError::validation(format!(
                 "dial {dial} already has an entry, named {}; rename it with `vu1ctl sensors name {} NEW_NAME`",
                 existing.name, existing.name
             ))),
@@ -804,12 +823,12 @@ fn entry_or_new(
                 return Ok(DialBinding::new(mapped.clone(), target.clone()));
             }
             Some(_) => {
-                return Err(RpcError::validation(format!(
+                return Err(CommandError::validation(format!(
                     "{mapped} is the dial's name already; leave out --name"
                 )));
             }
             None => {
-                return Err(RpcError::validation(format!(
+                return Err(CommandError::validation(format!(
                     "no dial is named {mapped}; give the dial's UID to create an entry, and --name {mapped} to name it, or map the name to the UID in [uids]"
                 )));
             }
@@ -821,13 +840,13 @@ fn entry_or_new(
         (None, Some(mapped), _) => mapped.clone(),
         (None, None, DialMatch::Uid(uid)) => EntryName::of_uid(*uid),
         (None, None, DialMatch::Glob(_)) => {
-            return Err(RpcError::validation(format!(
+            return Err(CommandError::validation(format!(
                 "{target} has no entry; give --name to name the new one"
             )));
         }
     };
     if let Some(taken) = config.named(&name) {
-        return Err(RpcError::validation(format!(
+        return Err(CommandError::validation(format!(
             "the name {name} is taken by the entry for {}; give another with --name",
             taken.uid
         )));
@@ -837,7 +856,7 @@ fn entry_or_new(
 
 /// `binding` once validated; a source driving the needle replaces the
 /// dial's fixed `value`.
-fn finish(mut binding: DialBinding) -> Result<DialBinding, RpcError> {
+fn finish(mut binding: DialBinding) -> Result<DialBinding, CommandError> {
     if binding.has_needle() {
         binding.value = None;
     }
@@ -850,7 +869,7 @@ fn source_at(
     binding: &DialBinding,
     number: usize,
     extend: bool,
-) -> Result<Option<&SourceBinding>, RpcError> {
+) -> Result<Option<&SourceBinding>, CommandError> {
     let count = binding.sources.len();
     if let Some(source) = binding.sources.get(number - 1) {
         return Ok(Some(source));
@@ -858,7 +877,7 @@ fn source_at(
     if extend && number == count + 1 {
         return Ok(None);
     }
-    Err(RpcError::validation(match (count, extend) {
+    Err(CommandError::validation(match (count, extend) {
         (0, false) => format!("dial {} has no sources", binding.name),
         (_, false) => format!(
             "dial {} has {count} source(s): give 1 to {count}",
@@ -892,8 +911,8 @@ fn edit_each(
     config: &mut Config,
     global: bool,
     names: Vec<EntryName>,
-    change: impl Fn(&Config, DialBinding) -> Result<DialBinding, RpcError>,
-) -> Result<Value, RpcError> {
+    change: impl Fn(&Config, DialBinding) -> Result<DialBinding, CommandError>,
+) -> Result<Value, CommandError> {
     let mut saved = Vec::with_capacity(names.len());
     for name in names {
         let existing = config
@@ -904,7 +923,7 @@ fn edit_each(
             change(config, existing).and_then(finish).map_err(|error| {
                 let prefix = format!("dial {name}: ");
                 if global && !error.message.starts_with(&prefix) {
-                    RpcError {
+                    CommandError {
                         message: format!("{prefix}{}", error.message),
                         ..error
                     }
@@ -931,7 +950,7 @@ fn save_one(
     path: &Path,
     config: &mut Config,
     binding: DialBinding,
-) -> Result<Value, RpcError> {
+) -> Result<Value, CommandError> {
     let binding = finish(binding)?;
     let saved = describe(&binding);
     config.set_binding(binding);
@@ -1028,7 +1047,7 @@ fn parse_suffix(text: &str) -> Result<FaceText, String> {
 fn parse_label(text: &str) -> Result<FaceText, String> {
     FaceText::parse("arc label", text).map_err(|error| error.message)
 }
-fn parse_debug(text: &str) -> Result<Own<bool>, String> {
+fn parse_bool(text: &str) -> Result<Own<bool>, String> {
     inheritable(text, |text| match text.trim() {
         "true" => Ok(true),
         "false" => Ok(false),
@@ -1058,6 +1077,13 @@ fn parse_redraw_interval(text: &str) -> Result<Own<RedrawInterval>, String> {
 }
 fn parse_delta(text: &str) -> Result<Own<Delta>, String> {
     inheritable(text, str::parse)
+}
+fn parse_backoff_delay(text: &str) -> Result<Own<BackoffDelay>, String> {
+    inheritable(text, |text| {
+        BackoffDelay::try_make(parse_duration(text)?).map_err(|_| {
+            format!("`{text}` is not a backoff wait from 100ms to 24h")
+        })
+    })
 }
 /// `auto-range` without `--window`, `--settle` or a preset's.
 const DEFAULT_WINDOW: WindowMillis = window_millis!(30 * 60 * 1000);
@@ -1116,12 +1142,12 @@ fn interface_input(
     preset: Preset,
     name: &str,
     sum: bool,
-) -> Result<Input, RpcError> {
+) -> Result<Input, CommandError> {
     let direction = preset.direction().ok_or_else(|| {
-        RpcError::validation("an interface needs preset net-in or net-out")
+        CommandError::validation("an interface needs preset net-in or net-out")
     })?;
     let interface = Interface::try_from_str(name).map_err(|_| {
-        RpcError::validation(format!(
+        CommandError::validation(format!(
             "{name:?} is not a network interface name"
         ))
     })?;
@@ -1144,7 +1170,7 @@ fn with_preset(
     preset: Preset,
     input: Input,
     icons: bool,
-) -> Result<DialBinding, RpcError> {
+) -> Result<DialBinding, CommandError> {
     let old = source_at(&binding, number, true)?.cloned();
     let mut settings = old
         .as_ref()
@@ -1218,12 +1244,12 @@ fn face_source(binding: &DialBinding) -> Option<&SourceBinding> {
 /// Executes a sensors command; only `run` and `init` resolve and contact a target.
 pub fn execute(
     args: SensorsArgs,
-    target: impl FnOnce() -> Result<Target, RpcError>,
+    target: impl FnOnce() -> Result<Target, CommandError>,
     timeout: Duration,
     stop: &AtomicBool,
-) -> Result<Value, RpcError> {
+) -> Result<Value, CommandError> {
     if let Some(kind) = args.source {
-        config::offered(kind).map_err(RpcError::validation)?;
+        config::offered(kind).map_err(CommandError::validation)?;
     }
     let path = match args.config {
         Some(path) => path,
@@ -1251,15 +1277,17 @@ pub fn execute(
             // Two optional positionals: with --global the first one is the sensor.
             let (dial, sensor) = match (global, dial, sensor) {
                 (true, Some(_), Some(_)) => {
-                    return Err(RpcError::validation("--global takes no dial"));
+                    return Err(CommandError::validation(
+                        "--global takes no dial",
+                    ));
                 }
                 (true, first, second) => (None, first.or(second)),
                 (false, Some(dial), sensor) => (
-                    Some(dial_ref(&dial).map_err(RpcError::validation)?),
+                    Some(dial_ref(&dial).map_err(CommandError::validation)?),
                     sensor,
                 ),
                 (false, None, _) => {
-                    return Err(RpcError::validation(
+                    return Err(CommandError::validation(
                         "give a dial, or --global",
                     ));
                 }
@@ -1423,7 +1451,7 @@ pub fn execute(
             if let Some(taken) =
                 config.named(&name).filter(|taken| taken.uid != binding.uid)
             {
-                return Err(RpcError::validation(format!(
+                return Err(CommandError::validation(format!(
                     "the name {name} is taken by the entry for {}",
                     taken.uid
                 )));
@@ -1514,7 +1542,7 @@ pub fn execute(
                             .and_then(|source| source.input.sensor());
                         let reading = match (sensor, readings.as_ref()) {
                         (Some(id), Some(readings)) => Some(readings.iter().find(|reading| &reading.id == id)
-                            .ok_or_else(|| RpcError::validation(format!("sensor {id} is not reported now; pass --template, or --title and --unit")))?),
+                            .ok_or_else(|| CommandError::validation(format!("sensor {id} is not reported now; pass --template, or --title and --unit")))?),
                         _ => None,
                     };
                         let template = template.unwrap_or_else(|| {
@@ -1572,7 +1600,7 @@ pub fn execute(
         }) => {
             let mut config = Config::load_or_default(&path)?;
             let mut binding = entry(&config, &dial)?.clone();
-            let face = binding.face.clone().ok_or_else(|| RpcError::validation(format!("dial {} has no generated face; enable it with `vu1ctl sensors face {}`", binding.name, binding.name)))?;
+            let face = binding.face.clone().ok_or_else(|| CommandError::validation(format!("dial {} has no generated face; enable it with `vu1ctl sensors face {}`", binding.name, binding.name)))?;
             let overrides = if reset {
                 LayoutPatch::default()
             }
@@ -1673,14 +1701,14 @@ pub fn execute(
                             None => {
                                 let scale = current_scale(source, &samples)
                                 .map_err(|reason| {
-                                    RpcError::validation(format!(
+                                    CommandError::validation(format!(
                                         "dial {} source {number}: no range to size min_zoom from ({reason}); pass --min-zoom",
                                         binding.name
                                     ))
                                 })?;
                                 let span = (scale.max() - scale.min()).abs();
                                 Span::try_make(span / 10.0).map_err(|_| {
-                                RpcError::validation(
+                                CommandError::validation(
                                     "auto-range min_zoom must be a positive number",
                                 )
                             })?
@@ -1726,7 +1754,7 @@ pub fn execute(
             if let [dial] = selected[..]
                 && !draws(dial)
             {
-                return Err(RpcError::validation(format!(
+                return Err(CommandError::validation(format!(
                     "dial {} draws nothing: give it a face with `vu1ctl sensors face {}`, or a bar, arc or number source",
                     dial.name, dial.name
                 )));
@@ -1760,7 +1788,7 @@ pub fn execute(
                     output.clone()
                 };
                 fs::write(&file, &png).map_err(|error| {
-                    RpcError::new(
+                    CommandError::new(
                         "storage",
                         format!("{}: {error}", file.display()),
                     )
@@ -1836,7 +1864,7 @@ pub fn execute(
                 })
                 .collect();
             Ok(
-                json!({"source": kind, "config": path, "defaults": {"backlight": config.defaults.backlight, "value": config.defaults.value, "auto_range_aim": config.default_aim}, "unconfigured": config.unconfigured.name(), "bindings": bindings}),
+                json!({"source": kind, "config": path, "defaults": {"backlight": config.defaults.backlight, "value": config.defaults.value, "auto_range_aim": config.default_aim}, "backoff": {"enabled": config.backoff, "initial_ms": config.backoff_initial.count(), "max_ms": config.backoff_max.count()}, "unconfigured": config.unconfigured.name(), "bindings": bindings}),
             )
         }
         SensorsCommand::Preset {
@@ -1862,11 +1890,11 @@ pub fn execute(
                     &name,
                     sum_interfaces.unwrap_or(true),
                 )?,
-                (None, None) => preset
-                    .input()
-                    .ok_or_else(|| RpcError::validation(preset.missing()))?,
+                (None, None) => preset.input().ok_or_else(|| {
+                    CommandError::validation(preset.missing())
+                })?,
                 (Some(_), Some(_)) => {
-                    return Err(RpcError::validation(
+                    return Err(CommandError::validation(
                         "give --sensor or --interface, not both",
                     ));
                 }
@@ -1938,7 +1966,7 @@ pub fn execute(
                 (order.is_none(), order, index)
             });
             if slots.len() > listed.len() {
-                return Err(RpcError::validation(format!(
+                return Err(CommandError::validation(format!(
                     "{} presets for {} online dial(s); `vu1ctl dial list` shows them",
                     slots.len(),
                     listed.len()
@@ -2006,7 +2034,7 @@ pub fn execute(
                 }
             }
             if !failures.is_empty() {
-                return Err(RpcError::validation(format!(
+                return Err(CommandError::validation(format!(
                     "nothing saved; {}",
                     failures.join("; ")
                 )));
@@ -2112,7 +2140,7 @@ fn check_reported(
     config: &Config,
     kind: SourceKind,
     sensor: &SensorId,
-) -> Result<(), RpcError> {
+) -> Result<(), CommandError> {
     check_listed(&Source::from_config(config, kind).list()?, kind, sensor)
 }
 
@@ -2121,18 +2149,18 @@ fn check_listed(
     readings: &[Reading],
     kind: SourceKind,
     sensor: &SensorId,
-) -> Result<(), RpcError> {
+) -> Result<(), CommandError> {
     let found = readings
         .iter()
         .filter(|reading| reading.id == *sensor)
         .count();
     match found {
-        0 => Err(RpcError::validation(format!(
+        0 => Err(CommandError::validation(format!(
             "sensor {sensor} is not reported by the {} source; see `vu1ctl sensors list --all`",
             source_name(kind)
         ))),
         1 => Ok(()),
-        _ => Err(RpcError::validation(format!(
+        _ => Err(CommandError::validation(format!(
             "sensor {sensor} is ambiguous: {found} chips share that name"
         ))),
     }
@@ -2229,6 +2257,9 @@ fn describe_settings(settings: Settings) -> Value {
         timeout,
         redraw_interval,
         delta,
+        backoff,
+        backoff_initial,
+        backoff_max,
     } = settings;
     let mut object = Map::new();
     if let Some(debug) = debug {
@@ -2245,6 +2276,15 @@ fn describe_settings(settings: Settings) -> Value {
     }
     if let Some(delta) = delta {
         object.insert("delta".into(), json!(delta));
+    }
+    if let Some(backoff) = backoff {
+        object.insert("backoff".into(), json!(backoff));
+    }
+    if let Some(initial) = backoff_initial {
+        object.insert("backoff_initial_ms".into(), json!(initial.count()));
+    }
+    if let Some(max) = backoff_max {
+        object.insert("backoff_max_ms".into(), json!(max.count()));
     }
     Value::Object(object)
 }

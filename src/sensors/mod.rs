@@ -45,7 +45,7 @@ use reading::{
     SensorId,
 };
 
-use crate::control::rpc::RpcError;
+use crate::control::error::CommandError;
 use crate::os::{
     HardwareSensors,
     Processes,
@@ -193,7 +193,7 @@ pub struct Source {
     kind: config::SourceKind,
     /// The host's backend, or why it could not be built; the error is
     /// reported by every `list` and `sample`.
-    backend: Result<Box<dyn SensorBackend>, RpcError>,
+    backend: Result<Box<dyn SensorBackend>, CommandError>,
     detected: BTreeMap<Preset, Detection>,
     counters: Counters,
     cpu: Load,
@@ -242,14 +242,14 @@ impl Source {
         self.kind
     }
     /// Every reading, values included (unavailable values are None). For `list`/`show`/`bind`.
-    pub fn list(&mut self) -> Result<Vec<Reading>, RpcError> {
+    pub fn list(&mut self) -> Result<Vec<Reading>, CommandError> {
         backend(&mut self.backend)?.list()
     }
     /// Values for the requested ids only. Absent key = id not found; None = unavailable (unreadable, non-finite, or ambiguous because the id occurs more than once).
     pub fn sample(
         &mut self,
         ids: &BTreeSet<SensorId>,
-    ) -> Result<BTreeMap<SensorId, Option<SensorValue>>, RpcError> {
+    ) -> Result<BTreeMap<SensorId, Option<SensorValue>>, CommandError> {
         backend(&mut self.backend)?.sample(ids)
     }
     /// What `preset` found when last looked up, if it was.
@@ -341,8 +341,8 @@ impl Source {
 
 /// The backend, or why there is none.
 fn backend(
-    backend: &mut Result<Box<dyn SensorBackend>, RpcError>
-) -> Result<&mut dyn SensorBackend, RpcError> {
+    backend: &mut Result<Box<dyn SensorBackend>, CommandError>
+) -> Result<&mut dyn SensorBackend, CommandError> {
     match backend {
         Ok(backend) => Ok(backend.as_mut()),
         Err(error) => Err(error.clone()),

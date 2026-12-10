@@ -38,14 +38,12 @@ use vu1ctl::completion::UidCompletion;
 use vu1ctl::control::direct::{
     self,
     Field,
+    Request,
 };
+use vu1ctl::control::error::CommandError;
 use vu1ctl::control::os::{
     Stdin,
     Stop,
-};
-use vu1ctl::control::rpc::{
-    Request,
-    RpcError,
 };
 use vu1ctl::control::store::{
     MAX_SOURCE_BYTES,
@@ -88,10 +86,10 @@ use vu1ctl::serial::needle::{
     about = "Control VU1 dials and stream hardware sensors to them"
 )]
 struct Cli {
-    /// The hub's serial port: a device path such as /dev/serial/by-id/usb-FTDI_…, /dev/cu.usbserial-… or COM3 [default: the single attached hub]
+    /// The hub's serial port: a device path such as /dev/serial/by-id/usb-FTDI_…, /dev/cu.usbserial-… or COM3; commands that reach the hub need this or --auto-serial
     #[arg(short = 't', long, global = true)]
     target: Option<String>,
-    /// Find the single attached VU1 hub (USB 0403:6015), as without --target; not combinable with --target
+    /// Use the single attached VU1 hub (USB 0403:6015); not combinable with --target. Commands given neither default to it when vu1.toml sets `auto_serial = true`
     #[arg(short = 'a', long, global = true)]
     auto_serial: bool,
     /// Print results as JSON
@@ -106,7 +104,7 @@ struct Cli {
     /// Instead of sending, remove what -p saves for `backlight`, `dial backlight` or `dial set`: the dial's own setting, or without a UID (or with -g) the default
     #[arg(long, global = true)]
     forget: bool,
-    #[arg(long, global = true, value_name = "PATH", help = default_help("The vu1.toml -p and --forget write; `dial list` lists its [[dial]] entries first, in file order, and `hub compare` compares them with the bus", vu1ctl::sensors::config::default_path(), "; `sensors` commands take `sensors --config` instead"))]
+    #[arg(long, global = true, value_name = "PATH", help = default_help("The vu1.toml -p and --forget write and whose auto_serial applies; `dial list` lists its [[dial]] entries first, in file order, and `hub compare` compares them with the bus", vu1ctl::sensors::config::default_path(), "; `sensors` commands take `sensors --config` instead"))]
     sensors_config: Option<PathBuf>,
     /// Write diagnostics to this file instead of stderr; at startup a file over 10 MiB is renamed to PATH.1
     #[arg(long, global = true, value_name = "PATH")]
@@ -308,7 +306,7 @@ fn uid_or_color(text: &str) -> Result<UidOrColor, String> {
 fn backlight_args(
     first: Option<UidOrColor>,
     color: Option<Rgb>,
-) -> Result<(Option<DialUid>, Option<Rgb>), RpcError> {
+) -> Result<(Option<DialUid>, Option<Rgb>), CommandError> {
     match (first, color) {
         (Some(UidOrColor::Uid(uid)), color) => Ok((Some(uid), color)),
         (Some(UidOrColor::Color(color)), None) => Ok((None, Some(color))),
@@ -499,21 +497,21 @@ impl Dial {
 fn error(
     code: &str,
     message: impl Into<String>,
-) -> RpcError {
-    RpcError {
+) -> CommandError {
+    CommandError {
         code: code.into(),
         message: message.into(),
         details: None,
     }
 }
-fn source(file: &Path) -> Result<String, RpcError> {
+fn source(file: &Path) -> Result<String, CommandError> {
     Ok(STANDARD.encode(read_bounded(file, MAX_SOURCE_BYTES)?))
 }
 /// `what` with its default path for `--help`: this OS's location, or why
 /// there is none.
 fn default_help(
     what: &str,
-    path: Result<PathBuf, RpcError>,
+    path: Result<PathBuf, CommandError>,
     rest: &str,
 ) -> String {
     match path {
@@ -523,7 +521,7 @@ fn default_help(
         }
     }
 }
-fn command(command: &Top) -> Result<Request, RpcError> {
+fn command(command: &Top) -> Result<Request, CommandError> {
     let (operation, arguments) = match command {
         Top::Completions { .. }
         | Top::Install { .. }
@@ -569,7 +567,7 @@ fn command(command: &Top) -> Result<Request, RpcError> {
 fn dial_command(
     dial: &Dial,
     uid: DialUid,
-) -> Result<Request, RpcError> {
+) -> Result<Request, CommandError> {
     let (operation, arguments) = match dial {
         Dial::Show { .. } => ("dial.show", json!({"uid":uid})),
         Dial::Reload { .. } => ("dial.reload", json!({"uid":uid})),
@@ -660,7 +658,7 @@ fn set_value(
     first: Option<UidOrPercent>,
     percent: Option<Percent>,
     global: bool,
-) -> Result<Percent, RpcError> {
+) -> Result<Percent, CommandError> {
     match (global, first, percent) {
         (true, Some(UidOrPercent::Percent(value)), None)
         | (false, Some(UidOrPercent::Uid(_)), Some(value)) => Ok(value),
@@ -671,7 +669,7 @@ fn set_value(
         _ => Err(error("validation", "give a dial UID and a percentage")),
     }
 }
-fn field(field: &str) -> Result<Field, RpcError> {
+fn field(field: &str) -> Result<Field, CommandError> {
     match field {
         "needle" => Ok(Field::Needle),
         "red" => Ok(Field::Red),
@@ -681,8 +679,18 @@ fn field(field: &str) -> Result<Field, RpcError> {
     }
 }
 /// The vu1.toml of -p, --forget and `dial list`.
-fn sensors_path(path: Option<PathBuf>) -> Result<PathBuf, RpcError> {
+fn sensors_path(path: Option<PathBuf>) -> Result<PathBuf, CommandError> {
     path.map_or_else(vu1ctl::sensors::config::default_path, Ok)
+}
+/// The vu1.toml `cli` reads: `sensors --config` or `run --config`, else
+/// `--sensors-config`, else the default one.
+fn command_config(cli: &Cli) -> Result<PathBuf, CommandError> {
+    let given = match &cli.command {
+        Top::Sensors(args) => args.config.clone(),
+        Top::Run(args) => args.config.clone(),
+        _ => None,
+    };
+    sensors_path(given.or_else(|| cli.sensors_config.clone()))
 }
 /// Puts `dial list`'s dials in the order of their `[[dial]]` entries in
 /// `config`, each with its `order` there counting from 1 and the entry's name
@@ -724,7 +732,7 @@ fn compare(
     scan: &Value,
     path: &Path,
     config: &vu1ctl::sensors::config::Config,
-) -> Result<Value, RpcError> {
+) -> Result<Value, CommandError> {
     let mut found = scan
         .get("dials")
         .and_then(Value::as_array)
@@ -742,7 +750,7 @@ fn compare(
                 })?;
             Ok((uid, dial.get("index").and_then(Value::as_u64)))
         })
-        .collect::<Result<Vec<_>, RpcError>>()?;
+        .collect::<Result<Vec<_>, CommandError>>()?;
     found.sort_by_key(|&(_, index)| index);
     let online = found.iter().map(|&(uid, _)| uid).collect();
     let resolution = config.resolve(&online);
@@ -778,7 +786,7 @@ fn compare(
 type Settings = (Option<DialUid>, Vec<Change>);
 /// What -p saves for `command`: the settings it sends. `None` for commands -p
 /// ignores and for a `dial reset` sending neither value nor colour.
-fn persistable(command: &Top) -> Result<Option<Settings>, RpcError> {
+fn persistable(command: &Top) -> Result<Option<Settings>, CommandError> {
     let Top::Dial(dial) = command
     else {
         return Ok(None);
@@ -822,7 +830,9 @@ fn persistable(command: &Top) -> Result<Option<Settings>, RpcError> {
 }
 /// What --forget removes for `command`: the dial's own setting, or without a
 /// UID the default.
-fn forgettable(command: &Top) -> Result<(Option<DialUid>, Change), RpcError> {
+fn forgettable(
+    command: &Top
+) -> Result<(Option<DialUid>, Change), CommandError> {
     match command {
         Top::Backlight { first, color, .. } => {
             match backlight_args(*first, *color)? {
@@ -859,7 +869,7 @@ fn forgettable(command: &Top) -> Result<(Option<DialUid>, Change), RpcError> {
 fn run(
     mut cli: Cli,
     stop: Arc<AtomicBool>,
-) -> Result<Value, RpcError> {
+) -> Result<Value, CommandError> {
     if cli.forget {
         let (uid, change) = forgettable(&cli.command)?;
         let path = sensors_path(cli.sensors_config)?;
@@ -946,8 +956,8 @@ fn run(
 fn dispatch(
     cli: Cli,
     stop: Arc<AtomicBool>,
-) -> Result<Value, RpcError> {
-    let target = Target::select(cli.target.as_deref())?;
+) -> Result<Value, CommandError> {
+    let target = Target::select(cli.target.as_deref(), cli.auto_serial)?;
     let timeout = cli.timeout;
     let streamed = match &cli.command {
         Top::Dial(Dial::Stream { uid, field: f, .. }) => {
@@ -986,8 +996,8 @@ fn dispatch(
     }
     Ok(result)
 }
-fn interrupted(details: Value) -> RpcError {
-    RpcError {code:"interrupted".into(),message:"command interrupted; the observed result is retained and no in-flight hardware cancellation is claimed".into(),details:Some(details)}
+fn interrupted(details: Value) -> CommandError {
+    CommandError {code:"interrupted".into(),message:"command interrupted; the observed result is retained and no in-flight hardware cancellation is claimed".into(),details:Some(details)}
 }
 /// Runs a per-dial command for every online dial and reports each outcome; any
 /// failure fails the whole command after every dial was tried.
@@ -996,7 +1006,7 @@ fn each_dial(
     target: &Target,
     timeout: Duration,
     stop: &AtomicBool,
-) -> Result<Value, RpcError> {
+) -> Result<Value, CommandError> {
     let outcomes = direct::execute_each(
         target.port(),
         |uid| dial_command(dial, uid),
@@ -1025,7 +1035,7 @@ fn each_dial(
         .collect();
     match failed.first() {
         None => Ok(summary),
-        Some((uid, first)) => Err(RpcError {
+        Some((uid, first)) => Err(CommandError {
             code: first.code.clone(),
             message: format!(
                 "{} of {} dials failed; dial {uid}: {}",
@@ -1037,7 +1047,7 @@ fn each_dial(
         }),
     }
 }
-fn exit_code(error: &RpcError) -> u8 {
+fn exit_code(error: &CommandError) -> u8 {
     match error.code.as_str() {
         "validation" | "invalid_input" | "unknown_operation"
         | "configuration" => 2,
@@ -1274,7 +1284,7 @@ fn uses_target(command: &Top) -> bool {
     }
 }
 /// `vu1ctl service`: the OS service manager acting on the installed service.
-fn service(command: &ServiceCommand) -> Result<Value, RpcError> {
+fn service(command: &ServiceCommand) -> Result<Value, CommandError> {
     let host = vu1ctl::os::host();
     let action = match command {
         ServiceCommand::Status => return host.status(),
@@ -1322,7 +1332,7 @@ fn service_logs(
 fn service_arguments(
     arguments: &[String],
     name: Option<&str>,
-) -> Result<(), RpcError> {
+) -> Result<(), CommandError> {
     let cli = Cli::try_parse_from(
         std::iter::once("vu1ctl").chain(arguments.iter().map(String::as_str)),
     )
@@ -1349,7 +1359,7 @@ fn service_arguments(
 /// Under a service manager stderr goes nowhere: failures also go to the log.
 static SERVICE_RUN: AtomicBool = AtomicBool::new(false);
 fn fail(
-    error: &RpcError,
+    error: &CommandError,
     json: bool,
 ) -> u8 {
     if SERVICE_RUN.load(Ordering::Relaxed) {
@@ -1490,7 +1500,7 @@ fn main() -> ExitCode {
 /// Runs the parsed command; `stop` is the installed stop when a service
 /// manager runs it, else commands that need one install it here.
 fn execute(
-    cli: Cli,
+    mut cli: Cli,
     stop: Option<Stop>,
 ) -> u8 {
     let json = cli.json;
@@ -1523,6 +1533,20 @@ fn execute(
             ),
             json,
         );
+    }
+    // `auto_serial = true` in the vu1.toml the command reads makes -a the
+    // default of commands given neither -t nor -a. Without a config directory
+    // there is no file.
+    if !cli.auto_serial
+        && cli.target.is_none()
+        && !cli.forget
+        && uses_target(&cli.command)
+        && let Ok(path) = command_config(&cli)
+    {
+        match vu1ctl::sensors::config::Config::auto_serial_default(&path) {
+            Ok(auto) => cli.auto_serial = auto,
+            Err(error) => return fail(&error, json),
+        }
     }
     // Pure output: no target resolution, signal handlers or hardware access.
     if let Top::Completions { shell } = cli.command {
@@ -1577,25 +1601,26 @@ fn execute(
     };
     let result = match cli.command {
         Top::Sensors(args) => {
-            let target = cli.target;
+            let (target, auto) = (cli.target, cli.auto_serial);
             sensors::execute(
                 args,
-                || Target::select(target.as_deref()),
+                || Target::select(target.as_deref(), auto),
                 cli.timeout,
                 stop.flag(),
             )
         }
-        Top::Demo { duration } => Target::select(cli.target.as_deref())
-            .and_then(|target| {
-                demo::run(target, cli.timeout, duration, stop.flag())
-            }),
+        Top::Demo { duration } => {
+            Target::select(cli.target.as_deref(), cli.auto_serial).and_then(
+                |target| demo::run(target, cli.timeout, duration, stop.flag()),
+            )
+        }
         _ => run(cli, stop.flag().clone()),
     };
     report(result, json)
 }
 /// Prints a command's result as JSON or for people; returns the exit code.
 fn report(
-    result: Result<Value, RpcError>,
+    result: Result<Value, CommandError>,
     json: bool,
 ) -> u8 {
     match result {

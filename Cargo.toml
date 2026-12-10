@@ -1,6 +1,6 @@
 [package]
 name = "vu1ctl"
-version = "0.5.0"
+version = "0.6.0"
 description = "CLI, daemon, and sensor streaming for VU1 dials"
 edition = "2024"
 rust-version = "1.100"

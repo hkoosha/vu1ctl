@@ -9,7 +9,7 @@ use std::io::{
 };
 use std::path::Path;
 
-use crate::control::rpc::RpcError;
+use crate::control::error::CommandError;
 
 /// Where the service's `vu1.toml` and logs live (Windows; Linux and macOS
 /// install machine-wide only).
@@ -56,9 +56,9 @@ impl Options {
     /// ones; each version needs its SHA-256 unless `insecure`.
     pub fn pawnio_releases(
         &self
-    ) -> Result<(Option<Release>, Option<Release>), RpcError> {
+    ) -> Result<(Option<Release>, Option<Release>), CommandError> {
         if self.pawnio_version.is_some() && !self.with_pawnio {
-            return Err(RpcError::validation(
+            return Err(CommandError::validation(
                 "--pawnio-version picks the setup --with-pawnio runs; give \
                  --with-pawnio too",
             ));
@@ -97,11 +97,11 @@ fn release(
     version: Option<&str>,
     sha: Option<&str>,
     insecure: bool,
-) -> Result<Option<Release>, RpcError> {
+) -> Result<Option<Release>, CommandError> {
     let Some(version) = version
     else {
         return match sha {
-            Some(_) => Err(RpcError::validation(format!(
+            Some(_) => Err(CommandError::validation(format!(
                 "--{flag}-sha checks the download of --{flag}-version; give \
                  that too"
             ))),
@@ -115,7 +115,7 @@ fn release(
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
     if !tag {
-        return Err(RpcError::validation(format!(
+        return Err(CommandError::validation(format!(
             "--{flag}-version must be a release tag such as 2.2.0"
         )));
     }
@@ -127,13 +127,13 @@ fn release(
             Some(sha.to_ascii_lowercase())
         }
         Some(_) => {
-            return Err(RpcError::validation(format!(
+            return Err(CommandError::validation(format!(
                 "--{flag}-sha must be a SHA-256: 64 hex digits"
             )));
         }
         None if insecure => None,
         None => {
-            return Err(RpcError::validation(format!(
+            return Err(CommandError::validation(format!(
                 "--{flag}-version needs --{flag}-sha with the download's \
                  SHA-256, or --insecure to take it unchecked"
             )));
@@ -161,21 +161,21 @@ pub enum ServiceAction {
 fn storage(
     path: &Path,
     error: &io::Error,
-) -> RpcError {
-    RpcError::new("storage", format!("{}: {error}", path.display()))
+) -> CommandError {
+    CommandError::new("storage", format!("{}: {error}", path.display()))
 }
 
 /// Fails when a `vu1.toml` at `path` that `install` would keep does not load
 /// on this OS (another OS's sensor source, for one), so the service is never
 /// set up to fail at its first start. A missing file is fine: `install`
 /// writes one.
-pub fn check_sensors_config(path: &Path) -> Result<(), RpcError> {
+pub fn check_sensors_config(path: &Path) -> Result<(), CommandError> {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         _ => crate::sensors::config::Config::load(path)
             .map(drop)
             .map_err(|error| {
-                RpcError::new(
+                CommandError::new(
                     error.code,
                     format!(
                         "the service would fail to start: {}; fix that file or move it away so install writes a new one",
@@ -196,7 +196,7 @@ pub const SENSORS_CONFIG: &str = "# Created by `vu1ctl install`. Bind dials with
 pub fn create(
     path: &Path,
     text: &str,
-) -> Result<(), RpcError> {
+) -> Result<(), CommandError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| storage(parent, &e))?;
     }

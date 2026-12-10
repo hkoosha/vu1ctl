@@ -13,7 +13,7 @@ use super::binding::{
     Scale,
     SensorValue,
 };
-use crate::control::rpc::RpcError;
+use crate::control::error::CommandError;
 use crate::serial::needle::Percent;
 
 /// A positive, finite width in a reading's unit: the narrowest refit range (min
@@ -53,9 +53,9 @@ impl AutoRange {
         window: WindowMillis,
         settle: WindowMillis,
         min_zoom: Span,
-    ) -> Result<Self, RpcError> {
+    ) -> Result<Self, CommandError> {
         if settle > window {
-            return Err(RpcError::validation(
+            return Err(CommandError::validation(
                 "auto-range settle time must be at most the window",
             ));
         }

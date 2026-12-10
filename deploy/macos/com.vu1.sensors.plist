@@ -7,6 +7,7 @@
 	<key>ProgramArguments</key>
 	<array>
 		<string>@HOME@/.local/bin/vu1ctl</string>
+		<string>--auto-serial</string>
 		<string>sensors</string>
 		<string>--config</string>
 		<string>@HOME@/.config/vu1/vu1.toml</string>

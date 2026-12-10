@@ -5,13 +5,13 @@ that drives the dials from hardware readings or commands.
 
 ```sh
 vu1ctl install      # sensor streaming service: Linux, macOS and Windows
-vu1ctl dial list    # the single attached hub, or -t PORT
+vu1ctl -a dial list # -a: the single attached hub; or -t PORT
 ```
 
 ```sh
 # Example config, to show some sensors. This will initialize a config file and
 # you might need to move that file to proper location based on your setup:
-vu1ctl sensors init cpu-temp,gpu-temp,pump-speed,net-out,net-in,fan-speed=nct6687-isa-0a20/fan3_input
+vu1ctl -a sensors init cpu-temp,gpu-temp,pump-speed,net-out,net-in,fan-speed=nct6687-isa-0a20/fan3_input
 ```
 
 [OPERATIONS.md](OPERATIONS.md) covers building, configuration, services and

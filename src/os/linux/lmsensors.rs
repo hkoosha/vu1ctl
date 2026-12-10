@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
-use crate::control::rpc::RpcError;
+use crate::control::error::CommandError;
 use crate::os::SensorBackend;
 use crate::process;
 use crate::sensors::binding::SensorValue;
@@ -19,8 +19,8 @@ use crate::sensors::reading::{
     SensorId,
 };
 
-fn source_error(message: impl Into<String>) -> RpcError {
-    RpcError::new("sensor_source", message)
+fn source_error(message: impl Into<String>) -> CommandError {
+    CommandError::new("sensor_source", message)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,7 +31,7 @@ pub(super) struct SensorsCommand {
 
 impl SensorsCommand {
     /// Run `program -j` once within `timeout` and parse its output.
-    fn run(&self) -> Result<Vec<Reading>, RpcError> {
+    fn run(&self) -> Result<Vec<Reading>, CommandError> {
         let program = self.program.display();
         let mut command = Command::new(&self.program);
         command.arg("-j").env("LC_ALL", "C");
@@ -55,13 +55,13 @@ impl SensorsCommand {
     }
 }
 impl SensorBackend for SensorsCommand {
-    fn list(&mut self) -> Result<Vec<Reading>, RpcError> {
+    fn list(&mut self) -> Result<Vec<Reading>, CommandError> {
         self.run()
     }
     fn sample(
         &mut self,
         ids: &BTreeSet<SensorId>,
-    ) -> Result<BTreeMap<SensorId, Option<SensorValue>>, RpcError> {
+    ) -> Result<BTreeMap<SensorId, Option<SensorValue>>, CommandError> {
         let mut values = BTreeMap::new();
         for reading in self.run()? {
             if !ids.contains(&reading.id) {

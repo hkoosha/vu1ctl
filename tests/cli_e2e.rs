@@ -1661,6 +1661,102 @@ fn a_vu1_toml_with_a_daemon_table_stops_commands_before_the_hub() {
 }
 
 #[test]
+fn the_hub_is_used_only_when_selected() {
+    let hub = Hub::new();
+    let temp = TempDir::new();
+    std::fs::create_dir(temp.0.join("vu1")).unwrap();
+    let config = temp.0.join("vu1").join("vu1.toml");
+    let unselected = "no hub selected";
+    let auto_serial =
+        |value: &str| format!("version = 1\nauto_serial = {value}\n");
+    let list = |arguments: &[&str]| {
+        let output = configured(&temp.0, arguments);
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+
+    // Neither -t, -a nor auto_serial: no serial device is looked for, with or
+    // without a vu1.toml.
+    for setting in [
+        None,
+        Some("false"),
+    ] {
+        if let Some(value) = setting {
+            std::fs::write(&config, auto_serial(value)).unwrap();
+        }
+        for command in [
+            &[
+                "dial",
+                "list",
+            ][..],
+            &[
+                "sensors",
+                "run",
+                "--once",
+            ],
+            &[
+                "demo",
+                "--duration",
+                "1s",
+            ],
+        ] {
+            let (code, stderr) = list(command);
+            assert_eq!(code, Some(2), "{setting:?} {command:?}: {stderr}");
+            assert!(
+                stderr.contains(unselected),
+                "{setting:?} {command:?}: {stderr}"
+            );
+        }
+    }
+    // -t still selects the port.
+    let (code, stderr) = list(&[
+        "-t",
+        hub.path.to_str().unwrap(),
+        "dial",
+        "list",
+    ]);
+    assert_eq!(code, Some(0), "{stderr}");
+    // auto_serial = true of the vu1.toml a command reads asks for discovery,
+    // as -a does; whether a hub is attached here does not matter.
+    let other = temp.0.join("other.toml");
+    std::fs::write(&other, auto_serial("true")).unwrap();
+    for command in [
+        &[
+            "-a",
+            "dial",
+            "list",
+        ][..],
+        &[
+            "--sensors-config",
+            other.to_str().unwrap(),
+            "dial",
+            "list",
+        ],
+    ] {
+        let (_, stderr) = list(command);
+        assert!(!stderr.contains(unselected), "{command:?}: {stderr}");
+    }
+    // A malformed value stops commands that reach the hub, not the others.
+    std::fs::write(&config, auto_serial("\"yes\"")).unwrap();
+    let (code, stderr) = list(&[
+        "dial",
+        "list",
+    ]);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("auto_serial"), "{stderr}");
+    assert_eq!(
+        list(&[
+            "completions",
+            "bash"
+        ])
+        .0,
+        Some(0)
+    );
+}
+
+#[test]
 fn service_edit_checks_the_command_line_before_touching_the_service() {
     let temp = TempDir::new();
     for arguments in [

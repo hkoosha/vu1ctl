@@ -37,9 +37,12 @@ use super::matching::{
 };
 use super::preset::Preset;
 use super::range::AutoRange;
-use crate::control::rpc::RpcError;
+use crate::control::error::CommandError;
 use crate::serial::backlight::Rgb;
-use crate::serial::needle::Percent;
+use crate::serial::needle::{
+    Percent,
+    percent,
+};
 
 /// A finite sensor reading in its quantity's unit. The difference of two
 /// readings is a plain `f64`, which may overflow to infinity.
@@ -66,11 +69,11 @@ impl CriticalRange {
     }
 }
 impl FromStr for CriticalRange {
-    type Err = RpcError;
+    type Err = CommandError;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let invalid = || {
-            RpcError::validation(format!(
+            CommandError::validation(format!(
                 "critical range {text:?}: expected min..max with finite numbers and min <= max"
             ))
         };
@@ -147,6 +150,40 @@ pub struct RedrawInterval(Duration);
 
 /// Redraw interval of a display sink that sets none, nor its dial.
 pub const DEFAULT_REDRAW_INTERVAL: Duration = Duration::from_secs(5);
+
+/// A wait of exponential backoff: whole milliseconds, 100 ms to a day.
+#[typekin::duration(
+    unit = millis,
+    domain = 100..=86_400_000,
+    error = BackoffDelayError,
+    with = [serde, display],
+)]
+pub struct BackoffDelay(Duration);
+
+/// How a failing source's input is read again: `initial` after its first
+/// failed read, each further wait twice the last, at most `max` (never below
+/// `initial`). A successful read starts over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Backoff {
+    pub initial: BackoffDelay,
+    pub max: BackoffDelay,
+}
+impl Backoff {
+    /// What a configuration that sets none of it uses: on, from 1 s to 1 min.
+    pub const DEFAULT_INITIAL: BackoffDelay = backoff_delay!(1_000);
+    pub const DEFAULT_MAX: BackoffDelay = backoff_delay!(60_000);
+    /// The wait after `failures` failed reads in a row, at least 1.
+    pub fn delay(
+        self,
+        failures: u32,
+    ) -> Duration {
+        let initial = self.initial.get();
+        initial
+            .saturating_mul(1 << failures.saturating_sub(1).min(31))
+            .min(self.max.get())
+            .max(initial)
+    }
+}
 
 /// How far a reading must move from the one its sink shows before the sink
 /// takes it; smaller moves are ignored. Written as a number in the reading's
@@ -285,6 +322,12 @@ pub struct Settings {
     pub redraw_interval: Option<RedrawInterval>,
     /// Least move of the reading its sink takes; unset, any change.
     pub delta: Option<Delta>,
+    /// Whether a failing input is read again with backoff; unset, the
+    /// configuration's `backoff`.
+    pub backoff: Option<bool>,
+    /// First and longest backoff wait; unset, the configuration's.
+    pub backoff_initial: Option<BackoffDelay>,
+    pub backoff_max: Option<BackoffDelay>,
 }
 impl Settings {
     /// These settings, with `inherited` filling in what they leave unset.
@@ -298,6 +341,9 @@ impl Settings {
             timeout: self.timeout.or(inherited.timeout),
             redraw_interval: self.redraw_interval.or(inherited.redraw_interval),
             delta: self.delta.or(inherited.delta),
+            backoff: self.backoff.or(inherited.backoff),
+            backoff_initial: self.backoff_initial.or(inherited.backoff_initial),
+            backoff_max: self.backoff_max.or(inherited.backoff_max),
         }
     }
     pub fn debug(&self) -> bool {
@@ -413,6 +459,25 @@ impl Sink {
             }),
         }
     }
+    /// What a display sink draws without a usable reading: an arc stays,
+    /// empty; a bar is empty anyway and a number has nothing to show.
+    pub fn unread_mark(&self) -> Option<Mark> {
+        match self {
+            Self::Arc {
+                side,
+                thickness,
+                gap,
+                label,
+            } => Some(Mark::Arc {
+                side: *side,
+                thickness: *thickness,
+                gap: *gap,
+                percent: percent!(0),
+                label: label.clone(),
+            }),
+            Self::Needle | Self::Bar { .. } | Self::Number { .. } => None,
+        }
+    }
 }
 
 /// `value` with `decimals` decimals, rounded half away from zero; no `-` on a
@@ -502,14 +567,14 @@ impl Scale {
     pub fn new(
         min: SensorValue,
         max: SensorValue,
-    ) -> Result<Self, RpcError> {
+    ) -> Result<Self, CommandError> {
         if min == max {
-            return Err(RpcError::validation(format!(
+            return Err(CommandError::validation(format!(
                 "scale min and max must differ (both are {min})"
             )));
         }
         if !(max - min).is_finite() {
-            return Err(RpcError::validation(
+            return Err(CommandError::validation(
                 "scale span max - min must be a finite number",
             ));
         }
@@ -597,16 +662,16 @@ impl Backlight {
     pub fn rules(
         rules: Vec<Rule>,
         fallback: Option<Rgb>,
-    ) -> Result<Self, RpcError> {
+    ) -> Result<Self, CommandError> {
         if rules.is_empty() {
-            return Err(RpcError::validation(
+            return Err(CommandError::validation(
                 "backlight rules need at least one rule",
             ));
         }
         if let Some(pair) =
             rules.windows(2).find(|pair| pair[0].up_to >= pair[1].up_to)
         {
-            return Err(RpcError::validation(format!(
+            return Err(CommandError::validation(format!(
                 "backlight rule limits must be strictly ascending ({} is followed by {})",
                 pair[0].up_to, pair[1].up_to
             )));
@@ -676,9 +741,9 @@ impl DialBinding {
     }
     /// Fails when settings contradict each other; messages start with the
     /// dial's name.
-    pub fn checked(self) -> Result<Self, RpcError> {
+    pub fn checked(self) -> Result<Self, CommandError> {
         let invalid = |message: String| {
-            Err(RpcError::validation(format!(
+            Err(CommandError::validation(format!(
                 "dial {}: {message}",
                 self.name
             )))
@@ -704,7 +769,7 @@ impl DialBinding {
             };
             if !inherited.is_empty() {
                 return invalid(
-                    "poll_interval_ms, timeout_ms, redraw_interval_ms and delta need a source"
+                    "poll_interval_ms, timeout_ms, redraw_interval_ms, delta and the backoff keys need a source"
                         .into(),
                 );
             }
@@ -741,23 +806,26 @@ impl DialBinding {
     /// What the dial shows from each source's value and scale, in the order
     /// of `sources`: the needle's percent and the scale labelling the face
     /// from the last needle source with a value, and the marks of the display
-    /// sources with one, in order.
+    /// sources in order, drawn empty without a value or range.
     pub fn shown(
         &self,
         values: &[(Option<SensorValue>, Option<Scale>)],
     ) -> Shown {
         let mut shown = Shown::default();
         for (source, &(value, scale)) in self.sources.iter().zip(values) {
-            let Some(value) = value
-            else {
-                continue;
-            };
             match &source.sink {
                 Sink::Needle => {
-                    shown.needle = scale.and_then(|scale| scale.percent(value));
-                    shown.scale = scale;
+                    if let Some(value) = value {
+                        shown.needle =
+                            scale.and_then(|scale| scale.percent(value));
+                        shown.scale = scale;
+                    }
                 }
-                sink => shown.marks.extend(sink.mark(value, scale)),
+                sink => shown.marks.extend(
+                    value
+                        .and_then(|value| sink.mark(value, scale))
+                        .or_else(|| sink.unread_mark()),
+                ),
             }
         }
         shown

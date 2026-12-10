@@ -21,8 +21,8 @@ use serde_json::{
 use vu1ctl::control::direct::{
     self,
     Field,
+    Request,
 };
-use vu1ctl::control::rpc::Request;
 use vu1ctl::serial::controller::{
     Controller,
     ControllerConfig,

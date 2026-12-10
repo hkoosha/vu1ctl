@@ -106,7 +106,7 @@ use super::{
     pawnio,
     wide,
 };
-use crate::control::rpc::RpcError;
+use crate::control::error::CommandError;
 use crate::install::{
     self,
     Options,
@@ -138,12 +138,12 @@ struct Layout {
     logs: PathBuf,
 }
 
-fn folder(variable: &str) -> Result<PathBuf, RpcError> {
+fn folder(variable: &str) -> Result<PathBuf, CommandError> {
     env::var_os(variable)
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .ok_or_else(|| {
-            RpcError::new(
+            CommandError::new(
                 "configuration",
                 format!("%{variable}% is not set to an absolute path"),
             )
@@ -151,11 +151,11 @@ fn folder(variable: &str) -> Result<PathBuf, RpcError> {
 }
 
 /// `%ProgramFiles%\vu1`, which only administrators may write.
-pub(super) fn bin_dir() -> Result<PathBuf, RpcError> {
+pub(super) fn bin_dir() -> Result<PathBuf, CommandError> {
     Ok(folder("ProgramFiles")?.join("vu1"))
 }
 
-fn layout(scope: Scope) -> Result<Layout, RpcError> {
+fn layout(scope: Scope) -> Result<Layout, CommandError> {
     let binary = bin_dir()?.join("vu1ctl.exe");
     Ok(match scope {
         // The CLI defaults, so `vu1ctl` acts on the file the service uses.
@@ -182,14 +182,14 @@ fn layout(scope: Scope) -> Result<Layout, RpcError> {
 /// The global arguments with which the service reaches the hub directly:
 /// `--target PORT` for `--serial-port`, else `--auto-serial`, which finds
 /// the single attached hub again at every start.
-fn hub_args(options: &Options) -> Result<Vec<OsString>, RpcError> {
+fn hub_args(options: &Options) -> Result<Vec<OsString>, CommandError> {
     let Some(text) = &options.serial_port
     else {
         return Ok(vec!["--auto-serial".into()]);
     };
     let serial = crate::serial::os::host();
     let port = serial.parse_name(text).ok_or_else(|| {
-        RpcError::validation(format!(
+        CommandError::validation(format!(
             "--serial-port must be {}",
             serial.name_hint()
         ))
@@ -203,8 +203,8 @@ fn hub_args(options: &Options) -> Result<Vec<OsString>, RpcError> {
 fn failed(
     action: impl std::fmt::Display,
     error: impl std::fmt::Display,
-) -> RpcError {
-    RpcError::new("service", format!("{action}: {error}"))
+) -> CommandError {
+    CommandError::new("service", format!("{action}: {error}"))
 }
 
 fn os_code(error: &windows_service::Error) -> Option<u32> {
@@ -242,11 +242,11 @@ fn elevated() -> bool {
     queried != 0 && elevation.TokenIsElevated != 0
 }
 
-fn require_elevation(command: &str) -> Result<(), RpcError> {
+fn require_elevation(command: &str) -> Result<(), CommandError> {
     if elevated() {
         return Ok(());
     }
-    Err(RpcError::new(
+    Err(CommandError::new(
         "permission",
         format!(
             "{command} changes system services: run it from a terminal opened with \"Run as administrator\""
@@ -254,7 +254,7 @@ fn require_elevation(command: &str) -> Result<(), RpcError> {
     ))
 }
 
-fn manager() -> Result<ServiceManager, RpcError> {
+fn manager() -> Result<ServiceManager, CommandError> {
     ServiceManager::local_computer(
         None::<&str>,
         ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
@@ -274,7 +274,7 @@ fn open(
     manager: &ServiceManager,
     name: &str,
     access: ServiceAccess,
-) -> Result<Option<Service>, RpcError> {
+) -> Result<Option<Service>, CommandError> {
     match manager.open_service(name, access) {
         Ok(service) => Ok(Some(service)),
         Err(e) if os_code(&e) == Some(ERROR_SERVICE_DOES_NOT_EXIST) => Ok(None),
@@ -286,9 +286,9 @@ fn open(
 fn installed(
     manager: &ServiceManager,
     access: ServiceAccess,
-) -> Result<Service, RpcError> {
+) -> Result<Service, CommandError> {
     open(manager, SERVICE, access)?.ok_or_else(|| {
-        RpcError::new(
+        CommandError::new(
             "service",
             format!(
                 "service {SERVICE} is not installed: run `vu1ctl install` first"
@@ -303,7 +303,7 @@ fn watch(
     service: &Service,
     timeout: Duration,
     done: impl Fn(ServiceState) -> bool,
-) -> Result<(ServiceState, ServiceExitCode), RpcError> {
+) -> Result<(ServiceState, ServiceExitCode), CommandError> {
     let deadline = Instant::now() + timeout;
     loop {
         let status = service
@@ -320,7 +320,7 @@ fn watch(
 fn stop(
     service: &Service,
     name: &str,
-) -> Result<(), RpcError> {
+) -> Result<(), CommandError> {
     match service.stop() {
         Ok(_) => {}
         Err(e) if os_code(&e) == Some(ERROR_SERVICE_NOT_ACTIVE) => {
@@ -331,7 +331,7 @@ fn stop(
     let (state, _) =
         watch(service, STOP_WAIT, |state| state == ServiceState::Stopped)?;
     if state != ServiceState::Stopped {
-        return Err(RpcError::new(
+        return Err(CommandError::new(
             "service",
             format!(
                 "service {name} did not stop within {} s",
@@ -369,7 +369,7 @@ fn register(
     existing: Option<Service>,
     definition: &Definition,
     binary: &Path,
-) -> Result<Service, RpcError> {
+) -> Result<Service, CommandError> {
     let name = definition.name;
     let info = ServiceInfo {
         name: name.into(),
@@ -393,7 +393,7 @@ fn register(
         }
         None => manager.create_service(&info, ACCESS).map_err(|e| {
             if os_code(&e) == Some(ERROR_SERVICE_MARKED_FOR_DELETE) {
-                RpcError::new(
+                CommandError::new(
                     "service",
                     format!(
                         "service {name} is still being deleted: close the Services console and Event Viewer, then run install again"
@@ -471,7 +471,7 @@ fn grant(
     path: &Path,
     account: &str,
     rights: &str,
-) -> Result<(), RpcError> {
+) -> Result<(), CommandError> {
     let icacls = folder("SystemRoot")?.join(r"System32\icacls.exe");
     let output = Command::new(icacls)
         .arg(path)
@@ -493,21 +493,21 @@ fn grant(
 fn grant_read(
     file: &Path,
     account: &str,
-) -> Result<(), RpcError> {
+) -> Result<(), CommandError> {
     if let Some(directory) = file.parent() {
         grant(directory, account, "(OI)(IO)R")?;
     }
     grant(file, account, "R")
 }
 
-fn create_dir(path: &Path) -> Result<(), RpcError> {
+fn create_dir(path: &Path) -> Result<(), CommandError> {
     fs::create_dir_all(path).map_err(|e| {
-        RpcError::new("storage", format!("{}: {e}", path.display()))
+        CommandError::new("storage", format!("{}: {e}", path.display()))
     })
 }
 
 /// Copies this executable to `binary` unless it already runs from there.
-fn copy_self(binary: &Path) -> Result<bool, RpcError> {
+fn copy_self(binary: &Path) -> Result<bool, CommandError> {
     let current = env::current_exe()
         .and_then(fs::canonicalize)
         .map_err(|e| failed("cannot locate this executable", e))?;
@@ -526,7 +526,7 @@ fn copy_self(binary: &Path) -> Result<bool, RpcError> {
 /// An open `HKLM\…\Environment` key, closed on drop.
 struct EnvironmentKey(HKEY);
 impl EnvironmentKey {
-    fn open() -> Result<Self, RpcError> {
+    fn open() -> Result<Self, CommandError> {
         let name = wide(OsStr::new(ENVIRONMENT));
         let mut key: HKEY = ptr::null_mut();
         // SAFETY: a predefined root key, a NUL-terminated subkey name and an
@@ -549,7 +549,7 @@ impl EnvironmentKey {
         Ok(Self(key))
     }
     /// The unexpanded machine `Path`; empty when unset.
-    fn path(&self) -> Result<OsString, RpcError> {
+    fn path(&self) -> Result<OsString, CommandError> {
         let name = wide(OsStr::new("Path"));
         let mut bytes = 0;
         // SAFETY: a size query on an open key.
@@ -598,7 +598,7 @@ impl EnvironmentKey {
     fn set_path(
         &self,
         value: &OsStr,
-    ) -> Result<(), RpcError> {
+    ) -> Result<(), CommandError> {
         let name = wide(OsStr::new("Path"));
         let data = wide(value);
         // SAFETY: an open key and a NUL-terminated REG_EXPAND_SZ value.
@@ -667,7 +667,7 @@ fn other_entries(
 
 /// Appends `directory` to the machine `Path` unless it is there; returns
 /// whether it changed.
-fn add_to_path(directory: &Path) -> Result<bool, RpcError> {
+fn add_to_path(directory: &Path) -> Result<bool, CommandError> {
     let key = EnvironmentKey::open()?;
     let current = key.path()?;
     if other_entries(&current, directory).1 {
@@ -683,7 +683,7 @@ fn add_to_path(directory: &Path) -> Result<bool, RpcError> {
 }
 
 /// Removes `directory` from the machine `Path`; returns whether it was there.
-fn remove_from_path(directory: &Path) -> Result<bool, RpcError> {
+fn remove_from_path(directory: &Path) -> Result<bool, CommandError> {
     let key = EnvironmentKey::open()?;
     let (entries, found) = other_entries(&key.path()?, directory);
     if found {
@@ -705,10 +705,10 @@ fn state_name(state: ServiceState) -> &'static str {
 }
 
 /// The words of a service command line, as the started process gets them.
-fn split_command_line(line: &OsStr) -> Result<Vec<OsString>, RpcError> {
+fn split_command_line(line: &OsStr) -> Result<Vec<OsString>, CommandError> {
     // An empty line would split into the path of this process.
     if line.is_empty() {
-        return Err(RpcError::new(
+        return Err(CommandError::new(
             "service",
             format!("service {SERVICE} has an empty command line"),
         ));
@@ -743,7 +743,7 @@ fn split_command_line(line: &OsStr) -> Result<Vec<OsString>, RpcError> {
 }
 
 /// The words of the service's command line, from its configuration.
-fn command(config: &ServiceConfig) -> Result<Vec<String>, RpcError> {
+fn command(config: &ServiceConfig) -> Result<Vec<String>, CommandError> {
     Ok(split_command_line(config.executable_path.as_os_str())?
         .iter()
         .map(|word| word.to_string_lossy().into_owned())
@@ -760,7 +760,7 @@ fn log_file(command: &[String]) -> Option<&str> {
 
 /// The service's state, whether it starts with Windows, and its command
 /// line with the log it names.
-fn describe(service: &Service) -> Result<Value, RpcError> {
+fn describe(service: &Service) -> Result<Value, CommandError> {
     let query = |e| failed(format!("cannot query service {SERVICE}"), e);
     let status = service.query_status().map_err(query)?;
     let config = service.query_config().map_err(query)?;
@@ -779,7 +779,7 @@ fn describe(service: &Service) -> Result<Value, RpcError> {
 fn reconfigure(
     service: &Service,
     edit: impl FnOnce(&mut ServiceInfo),
-) -> Result<(), RpcError> {
+) -> Result<(), CommandError> {
     let config = service
         .query_config()
         .map_err(|e| failed(format!("cannot query service {SERVICE}"), e))?;
@@ -806,7 +806,7 @@ fn reconfigure(
 }
 
 /// Starts `service` and reports how it is doing a moment later.
-fn start(service: &Service) -> Result<Value, RpcError> {
+fn start(service: &Service) -> Result<Value, CommandError> {
     match service.start::<&OsStr>(&[]) {
         Ok(()) => {}
         Err(e) if os_code(&e) == Some(ERROR_SERVICE_ALREADY_RUNNING) => {}
@@ -834,13 +834,13 @@ fn start(service: &Service) -> Result<Value, RpcError> {
     Ok(report)
 }
 
-pub(super) fn install(options: &Options) -> Result<Value, RpcError> {
+pub(super) fn install(options: &Options) -> Result<Value, CommandError> {
     require_elevation("install")?;
     let layout = layout(options.scope.unwrap_or(Scope::User))?;
     // Everything that can fail without side effects comes first.
     let hub_args = hub_args(options)?;
     if options.pawnio() && !pawnio::setup_available() {
-        return Err(RpcError::validation(
+        return Err(CommandError::validation(
             "--with-pawnio and the other PawnIO options: PawnIO's CPU modules \
              run on x86-64 Windows only",
         ));
@@ -848,7 +848,7 @@ pub(super) fn install(options: &Options) -> Result<Value, RpcError> {
     let (setup_release, modules_release) = options.pawnio_releases()?;
     if modules_release.is_some() && !options.with_pawnio && !pawnio::installed()
     {
-        return Err(RpcError::validation(
+        return Err(CommandError::validation(
             "--pawnio-modules-version picks the module of an installed PawnIO, \
              and none is installed: add --with-pawnio",
         ));
@@ -870,7 +870,7 @@ pub(super) fn install(options: &Options) -> Result<Value, RpcError> {
             setup_release.as_ref(),
             options.insecure,
         )
-        .map_err(|e| RpcError::new("service", e))?;
+        .map_err(|e| CommandError::new("service", e))?;
     }
     let pawnio_running = pawnio::installed();
     // The module now, so the service needs no network when it starts.
@@ -964,7 +964,7 @@ pub(super) fn install(options: &Options) -> Result<Value, RpcError> {
     }))
 }
 
-pub(super) fn uninstall() -> Result<Value, RpcError> {
+pub(super) fn uninstall() -> Result<Value, CommandError> {
     require_elevation("uninstall")?;
     let manager = manager()?;
     let state = match open(&manager, SERVICE, ACCESS)? {
@@ -1016,13 +1016,13 @@ pub(super) fn uninstall() -> Result<Value, RpcError> {
     }))
 }
 
-fn query_manager() -> Result<ServiceManager, RpcError> {
+fn query_manager() -> Result<ServiceManager, CommandError> {
     ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
         .map_err(|e| failed("cannot open the service control manager", e))
 }
 
 /// Needs no elevation: querying is open to every user.
-pub(super) fn status() -> Result<Value, RpcError> {
+pub(super) fn status() -> Result<Value, CommandError> {
     let service = installed(
         &query_manager()?,
         ServiceAccess::QUERY_STATUS | ServiceAccess::QUERY_CONFIG,
@@ -1034,14 +1034,14 @@ pub(super) fn status() -> Result<Value, RpcError> {
 pub(super) fn logs(
     lines: Option<usize>,
     follow: bool,
-) -> Result<(), RpcError> {
+) -> Result<(), CommandError> {
     let service = installed(&query_manager()?, ServiceAccess::QUERY_CONFIG)?;
     let config = service
         .query_config()
         .map_err(|e| failed(format!("cannot query service {SERVICE}"), e))?;
     let command = command(&config)?;
     let log = log_file(&command).ok_or_else(|| {
-        RpcError::new(
+        CommandError::new(
             "service",
             format!(
                 "service {SERVICE} runs without --log-file, so it keeps no log: `vu1ctl install` restores it"
@@ -1053,7 +1053,7 @@ pub(super) fn logs(
 
 pub(super) fn control(
     action: install::ServiceAction
-) -> Result<Value, RpcError> {
+) -> Result<Value, CommandError> {
     require_elevation("service")?;
     let manager = manager()?;
     let service = installed(&manager, ACCESS)?;
@@ -1087,7 +1087,9 @@ pub(super) fn control(
     Ok(json!({"services": [report]}))
 }
 
-pub(super) fn set_arguments(arguments: &[String]) -> Result<Value, RpcError> {
+pub(super) fn set_arguments(
+    arguments: &[String]
+) -> Result<Value, CommandError> {
     require_elevation("service edit")?;
     let manager = manager()?;
     let service = installed(&manager, ACCESS)?;

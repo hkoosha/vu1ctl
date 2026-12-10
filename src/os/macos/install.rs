@@ -15,7 +15,7 @@ use serde_json::{
     json,
 };
 
-use crate::control::rpc::RpcError;
+use crate::control::error::CommandError;
 use crate::install;
 use crate::install::{
     Options,
@@ -101,7 +101,7 @@ fn plist(arguments: &[&str]) -> String {
     )
 }
 
-pub(super) fn install(options: &Options) -> Result<Value, RpcError> {
+pub(super) fn install(options: &Options) -> Result<Value, CommandError> {
     require_machine_scope(options)?;
     let hub_args = hub_args(options)?;
     install::check_sensors_config(Path::new(SENSORS_CONFIG))?;
@@ -135,7 +135,7 @@ pub(super) fn install(options: &Options) -> Result<Value, RpcError> {
     }))
 }
 
-pub(super) fn uninstall() -> Result<Value, RpcError> {
+pub(super) fn uninstall() -> Result<Value, CommandError> {
     let removed = remove(Path::new(PLIST))?;
     Ok(json!({
         "services": [{
@@ -161,7 +161,7 @@ fn loaded() -> bool {
     .is_ok()
 }
 
-pub(super) fn status() -> Result<Value, RpcError> {
+pub(super) fn status() -> Result<Value, CommandError> {
     require_installed(Path::new(PLIST))?;
     let command: Vec<String> = serde_json::from_str(&query(
         "plutil",
@@ -175,7 +175,7 @@ pub(super) fn status() -> Result<Value, RpcError> {
         ],
     )?)
     .map_err(|e| {
-        RpcError::new("service", format!("{PLIST}: ProgramArguments: {e}"))
+        CommandError::new("service", format!("{PLIST}: ProgramArguments: {e}"))
     })?;
     let state = match query(
         "launchctl",
@@ -218,7 +218,7 @@ pub(super) fn status() -> Result<Value, RpcError> {
     }))
 }
 
-pub(super) fn control(action: ServiceAction) -> Result<Value, RpcError> {
+pub(super) fn control(action: ServiceAction) -> Result<Value, CommandError> {
     require_installed(Path::new(PLIST))?;
     let bootstrap = [
         "bootstrap",
@@ -271,7 +271,9 @@ pub(super) fn control(action: ServiceAction) -> Result<Value, RpcError> {
 }
 
 /// Rewrites the plist as `install` does, with `arguments` after `PROGRAM`.
-pub(super) fn set_arguments(arguments: &[String]) -> Result<Value, RpcError> {
+pub(super) fn set_arguments(
+    arguments: &[String]
+) -> Result<Value, CommandError> {
     require_installed(Path::new(PLIST))?;
     let command: Vec<&str> = std::iter::once(PROGRAM)
         .chain(arguments.iter().map(String::as_str))

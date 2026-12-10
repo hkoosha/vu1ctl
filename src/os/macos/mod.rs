@@ -22,8 +22,8 @@ use super::{
     ServiceInstaller,
     Spawned,
 };
+use crate::control::error::CommandError;
 use crate::control::os::Stop;
-use crate::control::rpc::RpcError;
 use crate::install::{
     Options,
     ServiceAction,
@@ -67,10 +67,10 @@ impl HardwareSensors for Host {
         &self,
         kind: SourceKind,
         _config: &Config,
-    ) -> Result<Box<dyn SensorBackend>, RpcError> {
+    ) -> Result<Box<dyn SensorBackend>, CommandError> {
         match kind {
             SourceKind::Smc => Ok(Box::new(smc::Smc::default())),
-            _ => Err(RpcError::new(
+            _ => Err(CommandError::new(
                 "sensor_source",
                 "macOS offers only the `smc` sensor source",
             )),
@@ -100,7 +100,7 @@ impl ServiceHost for Host {
         _stop: &Stop,
         _stop_wait: Duration,
         body: Box<dyn FnOnce() -> u8 + Send>,
-    ) -> Result<u8, RpcError> {
+    ) -> Result<u8, CommandError> {
         super::unix::run_service(body)
     }
 }
@@ -109,32 +109,32 @@ impl ServiceInstaller for Host {
     fn install(
         &self,
         options: &Options,
-    ) -> Result<Value, RpcError> {
+    ) -> Result<Value, CommandError> {
         install::install(options)
     }
-    fn uninstall(&self) -> Result<Value, RpcError> {
+    fn uninstall(&self) -> Result<Value, CommandError> {
         install::uninstall()
     }
-    fn status(&self) -> Result<Value, RpcError> {
+    fn status(&self) -> Result<Value, CommandError> {
         install::status()
     }
     fn control(
         &self,
         action: ServiceAction,
-    ) -> Result<Value, RpcError> {
+    ) -> Result<Value, CommandError> {
         install::control(action)
     }
     fn set_arguments(
         &self,
         arguments: &[String],
-    ) -> Result<Value, RpcError> {
+    ) -> Result<Value, CommandError> {
         install::set_arguments(arguments)
     }
     fn logs(
         &self,
         lines: Option<usize>,
         follow: bool,
-    ) -> Result<(), RpcError> {
+    ) -> Result<(), CommandError> {
         crate::log_file::print(
             std::path::Path::new(install::LOG),
             lines,

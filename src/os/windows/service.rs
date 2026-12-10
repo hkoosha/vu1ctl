@@ -34,8 +34,8 @@ use windows_service::service_control_handler::{
 use windows_service::service_dispatcher;
 use windows_sys::Win32::Foundation::ERROR_FAILED_SERVICE_CONTROLLER_CONNECT;
 
+use crate::control::error::CommandError;
 use crate::control::os::Stop;
-use crate::control::rpc::RpcError;
 
 /// Added to the stop wait for the SCM's stop-pending deadline.
 const STOP_MARGIN: Duration = Duration::from_secs(5);
@@ -67,7 +67,7 @@ pub(super) fn run(
     stop: &Stop,
     stop_wait: Duration,
     body: Box<dyn FnOnce() -> u8 + Send>,
-) -> Result<u8, RpcError> {
+) -> Result<u8, CommandError> {
     let (done, outcome) = mpsc::channel();
     *PENDING.lock().unwrap_or_else(PoisonError::into_inner) = Some(Pending {
         stop: stop.clone(),
@@ -86,11 +86,11 @@ pub(super) fn run(
                 if error.raw_os_error()
                     == Some(ERROR_FAILED_SERVICE_CONTROLLER_CONNECT as i32) =>
             {
-                RpcError::validation(format!(
+                CommandError::validation(format!(
                     "--service {name} runs only under the Windows service control manager; start it with Start-Service {name}, or run without --service"
                 ))
             }
-            other => RpcError::new(
+            other => CommandError::new(
                 "service",
                 format!("cannot start service {name}: {other}"),
             ),
@@ -98,9 +98,11 @@ pub(super) fn run(
     }
     match outcome.try_recv() {
         Ok(Outcome::Exited(code)) => Ok(code),
-        Ok(Outcome::Failed(message)) => Err(RpcError::new("service", message)),
+        Ok(Outcome::Failed(message)) => {
+            Err(CommandError::new("service", message))
+        }
         Ok(Outcome::Panicked(payload)) => panic::resume_unwind(payload),
-        Err(_) => Err(RpcError::new(
+        Err(_) => Err(CommandError::new(
             "service",
             format!("the service control manager never started service {name}"),
         )),

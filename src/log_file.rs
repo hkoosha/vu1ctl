@@ -18,7 +18,7 @@ use std::path::{
 use std::thread;
 use std::time::Duration;
 
-use crate::control::rpc::RpcError;
+use crate::control::error::CommandError;
 
 /// A log larger than this is renamed to `PATH.1` when it is opened.
 const ROTATE_BYTES: u64 = 10 * 1024 * 1024;
@@ -51,7 +51,7 @@ pub fn print(
     path: &Path,
     lines: Option<usize>,
     follow: bool,
-) -> Result<(), RpcError> {
+) -> Result<(), CommandError> {
     let mut out = io::stdout().lock();
     let printed = dump(path, lines, &mut out).and_then(|file| {
         if follow {
@@ -69,7 +69,7 @@ pub fn print(
     match printed {
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
         printed => printed.map_err(|e| {
-            RpcError::new("storage", format!("{}: {e}", path.display()))
+            CommandError::new("storage", format!("{}: {e}", path.display()))
         }),
     }
 }
