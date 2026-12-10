@@ -151,6 +151,36 @@ pub struct RedrawInterval(Duration);
 /// Redraw interval of a display sink that sets none, nor its dial.
 pub const DEFAULT_REDRAW_INTERVAL: Duration = Duration::from_secs(5);
 
+/// Time constant of the exponential moving average a sink shows instead of
+/// the latest reading, as `top`'s load averages: whole milliseconds, up to a
+/// day; 0 shows each reading as it comes.
+#[typekin::duration(
+    unit = millis,
+    domain = 0..=86_400_000,
+    error = AverageTimeError,
+    with = [serde, display],
+)]
+pub struct AverageTime(Duration);
+
+/// `average` moved towards `value` by an exponential moving average with time
+/// constant `tau`, `elapsed` after it last moved: `value` counts as held over
+/// that time, so how often it is fed does not change the result. After `tau`
+/// it has made 63 % of a step, after 3 `tau` 95 %.
+pub fn moving_average(
+    average: SensorValue,
+    value: SensorValue,
+    elapsed: Duration,
+    tau: Duration,
+) -> SensorValue {
+    let decay = -elapsed.as_secs_f64() / tau.as_secs_f64();
+    // A weighted mean of two finite values; only rounding at the edge of
+    // f64's range can leave it, and then the reading wins.
+    SensorValue::try_make(
+        average.raw() * decay.exp() - value.raw() * decay.exp_m1(),
+    )
+    .unwrap_or(value)
+}
+
 /// A wait of exponential backoff: whole milliseconds, 100 ms to a day.
 #[typekin::duration(
     unit = millis,
@@ -322,6 +352,9 @@ pub struct Settings {
     pub redraw_interval: Option<RedrawInterval>,
     /// Least move of the reading its sink takes; unset, any change.
     pub delta: Option<Delta>,
+    /// Time constant of the moving average its sink shows; unset or 0, the
+    /// latest reading.
+    pub average: Option<AverageTime>,
     /// Whether a failing input is read again with backoff; unset, the
     /// configuration's `backoff`.
     pub backoff: Option<bool>,
@@ -341,6 +374,7 @@ impl Settings {
             timeout: self.timeout.or(inherited.timeout),
             redraw_interval: self.redraw_interval.or(inherited.redraw_interval),
             delta: self.delta.or(inherited.delta),
+            average: self.average.or(inherited.average),
             backoff: self.backoff.or(inherited.backoff),
             backoff_initial: self.backoff_initial.or(inherited.backoff_initial),
             backoff_max: self.backoff_max.or(inherited.backoff_max),
@@ -360,6 +394,13 @@ impl Settings {
     ) -> f64 {
         self.delta.map_or(0.0, |delta| delta.threshold(scale))
     }
+    /// Time constant of the moving average the sink shows, `None` when it
+    /// shows the latest reading.
+    pub fn average(&self) -> Option<Duration> {
+        self.average
+            .map(AverageTime::get)
+            .filter(|tau| !tau.is_zero())
+    }
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
@@ -374,6 +415,75 @@ pub const ARC_GAP: Gap = gap!(3);
 pub const NUMBER_SIZE: TextSize = TextSize::Large;
 pub const NUMBER_DECIMALS: Decimals = decimals!(0);
 
+/// The range a bar or an arc spans.
+#[derive(
+    clap::ValueEnum,
+    Serialize,
+    Deserialize,
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum MarkRange {
+    /// Its source's own range.
+    #[default]
+    Own,
+    /// The needle's current range, as the face labels it: full at its end or
+    /// beyond, following it as it rescales.
+    Needle,
+}
+
+/// How a bar or an arc maps its reading's place in its range to its length.
+/// `sqrt` and `log` stretch the low end, so small readings stay visible on a
+/// wide range while its end still fills it.
+#[derive(
+    clap::ValueEnum,
+    Serialize,
+    Deserialize,
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Curve {
+    /// In proportion: 25 % of the range draws 25 %.
+    #[default]
+    Linear,
+    /// The square root: 4 % of the range draws 20 %, 25 % draws 50 %.
+    Sqrt,
+    /// Logarithmic over two decades: 1 % of the range draws 15 %, 10 % draws
+    /// 52 %, 100 % draws 100 %.
+    Log,
+}
+impl Curve {
+    /// The percentage `value` draws on `scale`, clamped to its ends; `None`
+    /// for NaN.
+    pub fn percent(
+        self,
+        scale: Scale,
+        value: SensorValue,
+    ) -> Option<Percent> {
+        let fraction = || {
+            ((value - scale.min()) / (scale.max() - scale.min()))
+                .clamp(0.0, 1.0)
+        };
+        match self {
+            Self::Linear => scale.percent(value),
+            Self::Sqrt => Percent::from_f64_clamped(fraction().sqrt() * 100.0),
+            Self::Log => Percent::from_f64_clamped(
+                (99.0 * fraction()).ln_1p() / 100f64.ln() * 100.0,
+            ),
+        }
+    }
+}
+
 /// Where a source's reading shows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Sink {
@@ -381,7 +491,11 @@ pub enum Sink {
     #[default]
     Needle,
     /// A black bar along the face's scale (see `Mark::Bar`).
-    Bar { thickness: Thickness },
+    Bar {
+        thickness: Thickness,
+        range: MarkRange,
+        curve: Curve,
+    },
     /// A progress arc inside or outside the face's scale, with a `label`
     /// following it when not empty (see `Mark::Arc`).
     Arc {
@@ -389,6 +503,8 @@ pub enum Sink {
         thickness: Thickness,
         gap: Gap,
         label: FaceText,
+        range: MarkRange,
+        curve: Curve,
     },
     /// The reading as text at a place on the display, rounded to `decimals`
     /// decimals and followed by `suffix`.
@@ -404,6 +520,21 @@ impl Sink {
     /// Whether it draws on the display, so a change redraws the picture.
     pub fn is_display(&self) -> bool {
         !matches!(self, Self::Needle)
+    }
+    /// The range a bar or an arc spans; a number has none.
+    pub fn range(&self) -> MarkRange {
+        match self {
+            Self::Bar { range, .. } | Self::Arc { range, .. } => *range,
+            Self::Needle | Self::Number { .. } => MarkRange::Own,
+        }
+    }
+    /// How a bar or an arc draws its reading along its range; a number has
+    /// no length.
+    pub fn curve(&self) -> Curve {
+        match self {
+            Self::Bar { curve, .. } | Self::Arc { curve, .. } => *curve,
+            Self::Needle | Self::Number { .. } => Curve::Linear,
+        }
     }
     /// The `sink` table's `kind`.
     pub fn kind(&self) -> &'static str {
@@ -429,20 +560,24 @@ impl Sink {
     ) -> Option<Mark> {
         match self {
             Self::Needle => None,
-            Self::Bar { thickness } => Some(Mark::Bar {
+            Self::Bar {
+                thickness, curve, ..
+            } => Some(Mark::Bar {
                 thickness: *thickness,
-                percent: scale?.percent(value)?,
+                percent: curve.percent(scale?, value)?,
             }),
             Self::Arc {
                 side,
                 thickness,
                 gap,
                 label,
+                curve,
+                ..
             } => Some(Mark::Arc {
                 side: *side,
                 thickness: *thickness,
                 gap: *gap,
-                percent: scale?.percent(value)?,
+                percent: curve.percent(scale?, value)?,
                 label: label.clone(),
             }),
             Self::Number {
@@ -468,6 +603,7 @@ impl Sink {
                 thickness,
                 gap,
                 label,
+                ..
             } => Some(Mark::Arc {
                 side: *side,
                 thickness: *thickness,
@@ -762,6 +898,17 @@ impl DialBinding {
                 "value is for a dial without a needle source".into(),
             );
         }
+        if !needle
+            && self
+                .sources
+                .iter()
+                .any(|source| source.sink.range() == MarkRange::Needle)
+        {
+            return invalid(
+                "a bar or arc on the needle's range needs a needle source"
+                    .into(),
+            );
+        }
         if self.sources.is_empty() {
             let inherited = Settings {
                 debug: None,
@@ -769,7 +916,7 @@ impl DialBinding {
             };
             if !inherited.is_empty() {
                 return invalid(
-                    "poll_interval_ms, timeout_ms, redraw_interval_ms, delta and the backoff keys need a source"
+                    "poll_interval_ms, timeout_ms, redraw_interval_ms, delta, average_ms and the backoff keys need a source"
                         .into(),
                 );
             }
@@ -806,27 +953,35 @@ impl DialBinding {
     /// What the dial shows from each source's value and scale, in the order
     /// of `sources`: the needle's percent and the scale labelling the face
     /// from the last needle source with a value, and the marks of the display
-    /// sources in order, drawn empty without a value or range.
+    /// sources in order, drawn empty without a value or range. A mark on the
+    /// needle's range uses that scale instead of its source's.
     pub fn shown(
         &self,
         values: &[(Option<SensorValue>, Option<Scale>)],
     ) -> Shown {
         let mut shown = Shown::default();
         for (source, &(value, scale)) in self.sources.iter().zip(values) {
-            match &source.sink {
-                Sink::Needle => {
-                    if let Some(value) = value {
-                        shown.needle =
-                            scale.and_then(|scale| scale.percent(value));
-                        shown.scale = scale;
-                    }
-                }
-                sink => shown.marks.extend(
-                    value
-                        .and_then(|value| sink.mark(value, scale))
-                        .or_else(|| sink.unread_mark()),
-                ),
+            if source.sink == Sink::Needle
+                && let Some(value) = value
+            {
+                shown.needle = scale.and_then(|scale| scale.percent(value));
+                shown.scale = scale;
             }
+        }
+        for (source, &(value, scale)) in self.sources.iter().zip(values) {
+            let sink = &source.sink;
+            if !sink.is_display() {
+                continue;
+            }
+            let scale = match sink.range() {
+                MarkRange::Own => scale,
+                MarkRange::Needle => shown.scale,
+            };
+            shown.marks.extend(
+                value
+                    .and_then(|value| sink.mark(value, scale))
+                    .or_else(|| sink.unread_mark()),
+            );
         }
         shown
     }

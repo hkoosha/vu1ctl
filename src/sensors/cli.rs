@@ -25,12 +25,15 @@ use serde_json::{
 use super::binding::{
     ARC_GAP,
     ARC_THICKNESS,
+    AverageTime,
     BAR_THICKNESS,
     Backlight,
     BackoffDelay,
     CommandTimeout,
+    Curve,
     Delta,
     DialBinding,
+    MarkRange,
     NUMBER_DECIMALS,
     NUMBER_SIZE,
     PollInterval,
@@ -522,6 +525,12 @@ pub struct SinkOptions {
     /// Text following an arc, on its side away from the scale, e.g. "disk" [default: none]
     #[arg(long, value_parser = parse_label)]
     label: Option<FaceText>,
+    /// Range a bar or arc spans: own (its source's min..max) or needle (the needle's current range, full beyond its end) [default: own]
+    #[arg(long, value_enum)]
+    range: Option<MarkRange>,
+    /// How a bar or arc grows along its range: linear, sqrt (4% of the range draws 20%) or log (1% draws 15%, 10% draws 52%) [default: linear]
+    #[arg(long, value_enum)]
+    curve: Option<Curve>,
 }
 impl SinkOptions {
     /// A `kind` sink with these options, the defaults filling in the rest;
@@ -539,6 +548,8 @@ impl SinkOptions {
             decimals,
             suffix,
             label,
+            range,
+            curve,
         } = self;
         let given = [
             ("--thickness", thickness.is_some()),
@@ -549,14 +560,22 @@ impl SinkOptions {
             ("--decimals", decimals.is_some()),
             ("--suffix", suffix.is_some()),
             ("--label", label.is_some()),
+            ("--range", range.is_some()),
+            ("--curve", curve.is_some()),
         ];
         let takes: &[&str] = match kind {
             SinkKind::Needle => &[],
-            SinkKind::Bar => &["--thickness"],
+            SinkKind::Bar => &[
+                "--thickness",
+                "--range",
+                "--curve",
+            ],
             SinkKind::ArcBelow | SinkKind::ArcAbove => &[
                 "--thickness",
                 "--gap",
                 "--label",
+                "--range",
+                "--curve",
             ],
             SinkKind::Number => &[
                 "--x",
@@ -575,16 +594,22 @@ impl SinkOptions {
                 kind.name()
             )));
         }
+        let range = range.unwrap_or_default();
+        let curve = curve.unwrap_or_default();
         let arc = |side| Sink::Arc {
             side,
             thickness: thickness.unwrap_or(ARC_THICKNESS),
             gap: gap.unwrap_or(ARC_GAP),
             label: label.clone().unwrap_or_default(),
+            range,
+            curve,
         };
         Ok(match kind {
             SinkKind::Needle => Sink::Needle,
             SinkKind::Bar => Sink::Bar {
                 thickness: thickness.unwrap_or(BAR_THICKNESS),
+                range,
+                curve,
             },
             SinkKind::ArcBelow => arc(Side::Inside),
             SinkKind::ArcAbove => arc(Side::Outside),
@@ -655,6 +680,9 @@ pub struct SettingArgs {
     /// Least change of the reading its sink takes: a number in the reading's unit, e.g. 2.5, or a percentage of the source's range, e.g. 5%; or inherit [default: any change]
     #[arg(long, value_name = "DELTA|inherit", value_parser = parse_delta)]
     delta: Option<Own<Delta>>,
+    /// Time constant of the moving average its sink shows instead of the latest reading, as top's load averages (1m, 5m, 15m), 0 (the latest reading) to 24h; or inherit [default: 0]
+    #[arg(long, value_name = "DURATION|inherit", value_parser = parse_average)]
+    average: Option<Own<AverageTime>>,
     /// Whether a failing input is read again only after waits that double from --backoff-initial up to --backoff-max, rather than every tick: true, false, or inherit [default: backoff in the file, else true]
     #[arg(long, value_name = "BOOL|inherit", value_parser = parse_bool)]
     backoff: Option<Own<bool>>,
@@ -684,6 +712,9 @@ impl SettingArgs {
         }
         if let Some(delta) = self.delta {
             delta.apply(&mut settings.delta);
+        }
+        if let Some(average) = self.average {
+            average.apply(&mut settings.average);
         }
         if let Some(backoff) = self.backoff {
             backoff.apply(&mut settings.backoff);
@@ -1077,6 +1108,13 @@ fn parse_redraw_interval(text: &str) -> Result<Own<RedrawInterval>, String> {
 }
 fn parse_delta(text: &str) -> Result<Own<Delta>, String> {
     inheritable(text, str::parse)
+}
+fn parse_average(text: &str) -> Result<Own<AverageTime>, String> {
+    inheritable(text, |text| {
+        AverageTime::try_make(parse_duration(text)?).map_err(|_| {
+            format!("`{text}` is not an average time from 0 to 24h")
+        })
+    })
 }
 fn parse_backoff_delay(text: &str) -> Result<Own<BackoffDelay>, String> {
     inheritable(text, |text| {
@@ -2257,6 +2295,7 @@ fn describe_settings(settings: Settings) -> Value {
         timeout,
         redraw_interval,
         delta,
+        average,
         backoff,
         backoff_initial,
         backoff_max,
@@ -2277,6 +2316,9 @@ fn describe_settings(settings: Settings) -> Value {
     if let Some(delta) = delta {
         object.insert("delta".into(), json!(delta));
     }
+    if let Some(average) = average {
+        object.insert("average_ms".into(), json!(average.count()));
+    }
     if let Some(backoff) = backoff {
         object.insert("backoff".into(), json!(backoff));
     }
@@ -2292,16 +2334,22 @@ fn describe_settings(settings: Settings) -> Value {
 fn describe_sink(sink: &Sink) -> Value {
     match sink {
         Sink::Needle => json!({"kind": sink.kind()}),
-        Sink::Bar { thickness } => {
-            json!({"kind": sink.kind(), "thickness": thickness})
+        Sink::Bar {
+            thickness,
+            range,
+            curve,
+        } => {
+            json!({"kind": sink.kind(), "thickness": thickness, "range": range, "curve": curve})
         }
         Sink::Arc {
             thickness,
             gap,
             label,
+            range,
+            curve,
             ..
         } => {
-            json!({"kind": sink.kind(), "thickness": thickness, "gap": gap, "label": label})
+            json!({"kind": sink.kind(), "thickness": thickness, "gap": gap, "label": label, "range": range, "curve": curve})
         }
         Sink::Number {
             x,

@@ -366,6 +366,7 @@ vu1ctl sensors auto-range UID --start-around 10  # start at current ± 10
 vu1ctl sensors auto-range UID --aim 80           # after a zoom, reading at 80 %
 vu1ctl sensors settings UID --poll-interval 2m  # read at most every 2 min
 vu1ctl sensors settings cpu --source 2 --delta 5% --redraw-interval 10s
+vu1ctl sensors settings cpu --average 1m       # like top's 1-minute load average
 vu1ctl sensors settings cpu --delta inherit     # inherit it again
 vu1ctl sensors preview UID --output face.png  # inspect it offline
 vu1ctl sensors show                # dry run: readings, percents and colours
@@ -432,13 +433,19 @@ from its 0 % end, on its side away from the scale) or a number
 (`{ kind = "number", x = …, y = … }`, with `size` 10x14, `decimals` 0 and no
 `suffix` by default). The needle follows the last needle source with a reading,
 on that source's range, which also labels the face and drives the backlight
-rules; bars, arcs and numbers are drawn over the face in file order.
-`sensors source add|remove|sink` edit a dial's sources, `bind --source N` and
-`preset --source N` set the Nth (one past the last adds one). Commands name a
-configured dial by its `name`, its UID or its UID pattern; `bind`, `source add`
-and `preset` create an entry for a UID or pattern that has none, named `--name`,
-else as `[uids]` names it, else (for a UID) `dial_UID`. `sensors name` renames
-an entry along with its name in `[uids]`.
+rules; bars, arcs and numbers are drawn over the face in file order. A bar or
+arc with `range = "needle"` is drawn on that needle range instead of its own,
+full when its reading is at or past the end, and follows the needle's range as
+it rescales; it needs a needle source. `curve = "sqrt"` or `curve = "log"` on a
+bar or arc stretches the low end of its range so small readings stay visible
+while its end still fills it: with `sqrt` 4 % of the range draws 20 % and 25 %
+draws 50 %; `log` spans two decades, 1 % drawing 15 % and 10 % drawing 52 %;
+`linear` is the default. `sensors source add|remove|sink` edit a dial's sources,
+`bind --source N` and `preset --source N` set the Nth (one past the last adds
+one). Commands name a configured dial by its `name`, its UID or its UID pattern;
+`bind`, `source add` and `preset` create an entry for a UID or pattern that has
+none, named `--name`, else as `[uids]` names it, else (for a UID) `dial_UID`.
+`sensors name` renames an entry along with its name in `[uids]`.
 
 A dial's own input keys (`preset`, `sensor`, `command`, `file`, `filter`,
 `interface`, `sum_interfaces`, `min`, `max`, `auto_range`) make a source as
@@ -448,13 +455,21 @@ source thus needs no table, and rewrites write a first source that drives the
 needle with no settings of its own this way.
 
 **Settings.** `debug`, `poll_interval_ms`, `timeout_ms`, `redraw_interval_ms`,
-`delta`, `backoff`, `backoff_initial_ms` and `backoff_max_ms` set on a dial
-apply to all its sources; set on a source, they override the dial's for that
-source. `redraw_interval_ms` (0 to 24 h, default 5000) is the least time between
-two redraws a bar, arc or number causes: a changed reading waits, then shows
-once the interval has passed. `delta` is the least change of a reading its sink
-takes, smaller changes being ignored: a number in the reading's unit
-(`delta = 2`) or a percentage of the source's range (`delta = "5%"`).
+`delta`, `average_ms`, `backoff`, `backoff_initial_ms` and `backoff_max_ms` set
+on a dial apply to all its sources; set on a source, they override the dial's
+for that source. `redraw_interval_ms` (0 to 24 h, default 5000) is the least
+time between two redraws a bar, arc or number causes: a changed reading waits,
+then shows once the interval has passed, or sooner when the display is redrawn
+for something else (another sink, a rescaled needle range, ERROR). `delta` is
+the least change of a reading its sink takes, smaller changes being ignored: a
+number in the reading's unit (`delta = 2`) or a percentage of the source's range
+(`delta = "5%"`). `average_ms` (0 to 24 h, default 0) makes the sink show an
+exponential moving average of the readings instead of the latest one, as `top`'s
+load averages do: it is the average's time constant, so after a step the sink
+has covered 63 % of it after `average_ms` and 95 % after three times that,
+whatever the tick or poll interval. `top`'s three load averages are 60000,
+300000 and 900000; 0 shows each reading as it comes. Auto-range and `delta` work
+on the average; failed reads leave it alone.
 `sensors settings DIAL [--source N]` sets them, `inherit` unsets one.
 
 **Presets.** `preset = "NAME"` in a source (or

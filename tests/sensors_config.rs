@@ -18,14 +18,17 @@ use vu1ctl::os::{
 use vu1ctl::sensors::binding::{
     ARC_GAP,
     ARC_THICKNESS,
+    AverageTime,
     BAR_THICKNESS,
     Backlight,
     Backoff,
     BackoffDelay,
     CommandTimeout,
+    Curve,
     Defaults,
     Delta,
     DialBinding,
+    MarkRange,
     NUMBER_DECIMALS,
     PollInterval,
     RedrawInterval,
@@ -36,6 +39,7 @@ use vu1ctl::sensors::binding::{
     Settings,
     Sink,
     SourceBinding,
+    moving_average,
 };
 use vu1ctl::sensors::config::{
     Config,
@@ -630,6 +634,8 @@ fn invalid_configurations_are_rejected() {
             "a redraw interval without a source",
             dial("redraw_interval_ms = 1000"),
         ),
+        ("an average without a source", dial("average_ms = 1000")),
+        ("an average over a day", bound("average_ms = 86400001")),
         (
             "a redraw interval over a day",
             bound("redraw_interval_ms = 86400001"),
@@ -959,6 +965,8 @@ fn backlight_rules_follow_find_threshold() {
     let bar = SourceBinding {
         sink: Sink::Bar {
             thickness: BAR_THICKNESS,
+            range: MarkRange::Own,
+            curve: Curve::Linear,
         },
         ..needle(30.0, 90.0)
     };
@@ -1045,6 +1053,8 @@ fn the_last_needle_source_with_a_reading_drives_the_needle() {
             thickness: ARC_THICKNESS,
             gap: ARC_GAP,
             label: Default::default(),
+            range: MarkRange::Own,
+            curve: Curve::Linear,
         },
         ..needle(0.0, 200.0)
     };
@@ -1100,6 +1110,143 @@ fn the_last_needle_source_with_a_reading_drives_the_needle() {
         "a failing arc stays, empty: {:?}",
         failing.marks
     );
+}
+
+#[test]
+fn a_mark_on_the_needles_range_follows_it_and_fills_beyond_it() {
+    let outgoing = SourceBinding {
+        input: Input::External(External::file("/out".into(), None).unwrap()),
+        sink: Sink::Arc {
+            side: Side::Inside,
+            thickness: ARC_THICKNESS,
+            gap: ARC_GAP,
+            label: Default::default(),
+            range: MarkRange::Needle,
+            curve: Curve::Linear,
+        },
+        ..needle(0.0, 2.0)
+    };
+    // Listed before the needle source, it still takes the needle's range.
+    let binding = DialBinding {
+        sources: vec![
+            outgoing.clone(),
+            needle(0.0, 10.0),
+        ],
+        ..entry("net", UID)
+    }
+    .checked()
+    .unwrap();
+    let arc = |out: f64, needle_scale: Scale| {
+        let shown = binding.shown(&[
+            (Some(value(out)), Some(scale(0.0, 2.0))),
+            (Some(value(5.0)), Some(needle_scale)),
+        ]);
+        match shown.marks[..] {
+            [Mark::Arc { percent, .. }] => percent,
+            _ => panic!("{:?}", shown.marks),
+        }
+    };
+    assert_eq!(
+        arc(2.0, scale(0.0, 10.0)),
+        percent(20),
+        "on 0..10, not 0..2"
+    );
+    assert_eq!(
+        arc(40.0, scale(0.0, 10.0)),
+        percent(100),
+        "full past the end"
+    );
+    assert_eq!(arc(2.0, scale(0.0, 4.0)), percent(50), "rescales with it");
+
+    let alone = DialBinding {
+        sources: vec![outgoing],
+        ..entry("net", UID)
+    }
+    .checked();
+    assert!(alone.is_err(), "the needle's range needs a needle source");
+
+    let config = Config::parse(&format!(
+        "version = 1\n[[dial]]\nname = \"net\"\nuid = \"{UID}\"\nfile = \"/in\"\nmin = 0\nmax = 10\n\
+         [[dial.source]]\nfile = \"/out\"\nmin = 0\nmax = 2\nsink = {{ kind = \"arc_below\", range = \"needle\" }}\n"
+    ))
+    .unwrap();
+    assert_eq!(config.dials[0].sources[1].sink.range(), MarkRange::Needle);
+    let text = config.to_toml().unwrap();
+    assert!(text.contains("range = \"needle\""), "{text}");
+    assert_eq!(Config::parse(&text).unwrap(), config);
+}
+
+#[test]
+fn a_curve_stretches_the_low_end_and_still_fills_at_the_top() {
+    let load = scale(0.0, 100.0);
+    let drawn = |curve: Curve, reading: f64| {
+        curve.percent(load, value(reading)).unwrap()
+    };
+    assert_eq!(
+        [
+            0.0,
+            4.0,
+            25.0,
+            100.0,
+            150.0,
+            -5.0
+        ]
+        .map(|r| drawn(Curve::Sqrt, r)),
+        [
+            0,
+            20,
+            50,
+            100,
+            100,
+            0
+        ]
+        .map(percent),
+        "square root, clamped to the range"
+    );
+    assert_eq!(
+        [
+            0.0,
+            1.0,
+            10.0,
+            100.0
+        ]
+        .map(|r| drawn(Curve::Log, r)),
+        [
+            0,
+            15,
+            52,
+            100
+        ]
+        .map(percent),
+        "two decades"
+    );
+    assert_eq!(drawn(Curve::Linear, 4.0), percent(4));
+    let inverted = scale(100.0, 0.0);
+    assert_eq!(
+        Curve::Sqrt.percent(inverted, value(96.0)),
+        Some(percent(20)),
+        "an inverted range counts from its min end"
+    );
+
+    let config = Config::parse(&format!(
+        "version = 1\n[[dial]]\nname = \"cpu\"\nuid = \"{UID}\"\nfile = \"/temp\"\nmin = 30\nmax = 90\n\
+         [[dial.source]]\nfile = \"/load\"\nmin = 0\nmax = 100\nsink = {{ kind = \"arc_below\", curve = \"sqrt\" }}\n"
+    ))
+    .unwrap();
+    let arc = &config.dials[0].sources[1];
+    assert_eq!(arc.sink.curve(), Curve::Sqrt);
+    let shown = config.dials[0].shown(&[
+        (Some(value(60.0)), Some(scale(30.0, 90.0))),
+        (Some(value(4.0)), Some(load)),
+    ]);
+    assert!(
+        matches!(shown.marks[..], [Mark::Arc { percent: p, .. }] if p == percent(20)),
+        "{:?}",
+        shown.marks
+    );
+    let text = config.to_toml().unwrap();
+    assert!(text.contains("curve = \"sqrt\""), "{text}");
+    assert_eq!(Config::parse(&text).unwrap(), config);
 }
 
 #[test]
@@ -1484,9 +1631,9 @@ fn a_timeout_bounds_its_command_beyond_the_tick() {
 fn sources_inherit_the_dials_settings_and_round_trip() {
     let config = Config::parse(&format!(
         "version = 1\nbackoff_max_ms = 30000\n[[dial]]\nname = \"credits\"\nuid = \"{UID}\"\n\
-         debug = true\npoll_interval_ms = 60000\ntimeout_ms = 5000\nredraw_interval_ms = 0\ndelta = 2\nbackoff_initial_ms = 2000\n\
+         debug = true\npoll_interval_ms = 60000\ntimeout_ms = 5000\nredraw_interval_ms = 0\ndelta = 2\naverage_ms = 60000\nbackoff_initial_ms = 2000\n\
          [[dial.source]]\ncommand = [\"x\"]\nmin = 0\nmax = 100\n\
-         [[dial.source]]\nfile = \"/x\"\nmin = 0\nmax = 200\ndebug = false\npoll_interval_ms = 1000\nredraw_interval_ms = 2500\ndelta = \"5%\"\nbackoff = false\nsink = {{ kind = \"bar\" }}\n"
+         [[dial.source]]\nfile = \"/x\"\nmin = 0\nmax = 200\ndebug = false\npoll_interval_ms = 1000\nredraw_interval_ms = 2500\ndelta = \"5%\"\naverage_ms = 0\nbackoff = false\nsink = {{ kind = \"bar\" }}\n"
     ))
     .unwrap();
     let dial = &config.dials[0];
@@ -1505,6 +1652,9 @@ fn sources_inherit_the_dials_settings_and_round_trip() {
             ),
             redraw_interval: redraw(0),
             delta: Some(Delta::Absolute(2.0)),
+            average: Some(
+                AverageTime::try_make(Duration::from_secs(60)).unwrap()
+            ),
             backoff: None,
             backoff_initial: Some(delay(2000)),
             backoff_max: None,
@@ -1518,16 +1668,20 @@ fn sources_inherit_the_dials_settings_and_round_trip() {
             own.poll_interval,
             own.timeout,
             own.redraw_interval(),
-            own.delta
+            own.delta,
+            own.average(),
+            dial.settings_of(first).average(),
         ),
         (
             false,
             poll(1000),
             dial.settings.timeout,
             Duration::from_millis(2500),
-            Some(Delta::Percent(5.0))
+            Some(Delta::Percent(5.0)),
+            None,
+            Some(Duration::from_secs(60)),
         ),
-        "a source's own values win, the rest inherited"
+        "a source's own values win, the rest inherited; average 0 is none"
     );
     let range = Some(scale(0.0, 200.0));
     assert_eq!(
@@ -1556,10 +1710,49 @@ fn sources_inherit_the_dials_settings_and_round_trip() {
 
     let text = config.to_toml().unwrap();
     assert!(
-        text.contains("delta = 2.0") && text.contains("delta = \"5%\""),
+        text.contains("delta = 2.0")
+            && text.contains("delta = \"5%\"")
+            && text.contains("average_ms = 60000")
+            && text.contains("average_ms = 0"),
         "{text}"
     );
     assert_eq!(Config::parse(&text).unwrap(), config);
+}
+
+#[test]
+fn moving_average_follows_a_step_whatever_the_feeding_rate() {
+    let value = |raw| SensorValue::try_make(raw).unwrap();
+    let tau = Duration::from_secs(1);
+    let step = |average, elapsed| {
+        moving_average(average, value(100.0), elapsed, tau).raw()
+    };
+    assert_eq!(step(value(0.0), Duration::ZERO), 0.0, "no time, no move");
+    let after_tau = step(value(0.0), tau);
+    assert!(
+        (after_tau - 100.0 * (1.0 - (-1.0f64).exp())).abs() < 1e-9,
+        "63 % of the step after one time constant: {after_tau}"
+    );
+    // Read every 100 ms or once after 2 s, the average lands in one place.
+    let fine = (0..20).fold(value(0.0), |average, _| {
+        value(step(average, Duration::from_millis(100)))
+    });
+    let coarse = step(value(0.0), Duration::from_secs(2));
+    assert!(
+        (fine.raw() - coarse).abs() < 1e-9,
+        "{} vs {coarse}",
+        fine.raw()
+    );
+    assert_eq!(
+        moving_average(
+            value(f64::MAX),
+            value(f64::MAX),
+            Duration::from_millis(1),
+            tau
+        )
+        .raw(),
+        f64::MAX,
+        "stays finite at the edge of the range"
+    );
 }
 
 fn delay(ms: u64) -> BackoffDelay {
@@ -1652,19 +1845,25 @@ fn sinks_round_trip_and_leave_their_defaults_out() {
         [
             Sink::Needle,
             Sink::Bar {
-                thickness: BAR_THICKNESS
+                thickness: BAR_THICKNESS,
+                range: MarkRange::Own,
+                curve: Curve::Linear,
             },
             Sink::Arc {
                 side: Side::Inside,
                 thickness: ARC_THICKNESS,
                 gap: ARC_GAP,
                 label: Default::default(),
+                range: MarkRange::Own,
+                curve: Curve::Linear,
             },
             Sink::Arc {
                 side: Side::Outside,
                 thickness: ARC_THICKNESS,
                 gap: ARC_GAP,
                 label: Default::default(),
+                range: MarkRange::Own,
+                curve: Curve::Linear,
             },
             Sink::Number {
                 x: Column::try_make(10).unwrap(),

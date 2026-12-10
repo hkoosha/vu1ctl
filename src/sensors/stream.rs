@@ -1,14 +1,16 @@
 //! The streaming loop: read every source's input once per tick, work out each
 //! source's range and what its sink shows, and deliver to each dial only what
 //! changed: the needle from its needle sources, the backlight from the needle,
-//! and the display from the face and the display sinks' marks. A sink takes a
-//! new reading only once it moved by the source's delta, and a display sink no
-//! sooner than its redraw interval after the last one it took. A dial none of
-//! whose sources has a usable reading shows ERROR, its needle left where it
-//! was. What a dial does not set itself comes from the defaults. Entries
-//! naming a UID pattern drive the one online dial it matches (see
-//! `Config::resolve`); online dials no entry drives go dark (see
-//! `Config::unconfigured`).
+//! and the display from the face and the display sinks' marks. A source with
+//! an average time shows, and auto-ranges on, the moving average of its
+//! readings. A sink takes a new reading only once it moved by the source's
+//! delta, and a display sink no sooner than its redraw interval after the last
+//! one it took, unless the display is redrawn anyway. A bar or arc on the
+//! needle's range is drawn on the needle's scale. A dial none of whose sources
+//! has a usable reading shows ERROR, its needle left where it was. What a dial
+//! does not set itself comes from the defaults. Entries naming a UID pattern
+//! drive the one online dial it matches (see `Config::resolve`); online dials
+//! no entry drives go dark (see `Config::unconfigured`).
 use std::collections::{
     BTreeMap,
     BTreeSet,
@@ -40,7 +42,9 @@ use super::binding::{
     Scale,
     ScaleSetting,
     SensorValue,
+    Shown,
     SourceBinding,
+    moving_average,
 };
 use super::config::{
     Config,
@@ -117,7 +121,8 @@ struct Held {
     failures: u32,
 }
 
-/// The reading a source's sink shows, and when the sink took it.
+/// A value and when it was set: the reading a source's sink shows and when the
+/// sink took it, or a source's moving average and when it last moved.
 #[derive(Clone, Copy)]
 struct Taken {
     value: SensorValue,
@@ -241,6 +246,8 @@ struct Stream<'a> {
     held: BTreeMap<SourceKey, Held>,
     /// What each source's sink shows.
     taken: BTreeMap<SourceKey, Taken>,
+    /// Moving averages of sources with an average time.
+    averages: BTreeMap<SourceKey, Taken>,
     /// Debugged sources' and dials' last logged state, so they log again only
     /// on change.
     logged_sources: BTreeMap<SourceKey, SourceLogged>,
@@ -336,6 +343,7 @@ impl Stream<'_> {
                     kept(*key, &|_, new| new.scale == ScaleSetting::Current)
                 });
                 self.taken.retain(|key, _| kept(*key, &|_, _| true));
+                self.averages.retain(|key, _| kept(*key, &|_, _| true));
                 self.logged_sources.clear();
                 self.logged_dials.clear();
                 let kind = self.source_kind();
@@ -520,6 +528,8 @@ impl Stream<'_> {
             anchors,
             held: holding,
             taken,
+            averages,
+            sent,
             logged_sources,
             logged_dials,
             report,
@@ -530,6 +540,9 @@ impl Stream<'_> {
         let mut values = Vec::with_capacity(binding.sources.len());
         let mut sources = Vec::with_capacity(binding.sources.len());
         let mut errors = Vec::new();
+        // Display sinks' readings held back only by their redraw interval, by
+        // source index: a redraw something else causes shows them too.
+        let mut waiting = Vec::new();
         // Whether some display sink has no usable reading, whether some needle
         // source has one, and whether one has none: the needle falls back to an
         // earlier source, a mark has none to fall back to.
@@ -582,7 +595,35 @@ impl Stream<'_> {
                     reading
                 }
             };
-            let value = reading.as_ref().ok().copied();
+            // Failed reads leave the average alone; the next good one catches
+            // up for the time they took.
+            let value =
+                match (reading.as_ref().ok().copied(), settings.average()) {
+                    (Some(value), Some(tau)) => {
+                        let average =
+                            averages.get(&key).map_or(value, |last| {
+                                moving_average(
+                                    last.value,
+                                    value,
+                                    now.duration_since(last.at),
+                                    tau,
+                                )
+                            });
+                        averages.insert(
+                            key,
+                            Taken {
+                                value: average,
+                                at: now,
+                            },
+                        );
+                        Some(average)
+                    }
+                    (value, None) => {
+                        averages.remove(&key);
+                        value
+                    }
+                    (None, Some(_)) => None,
+                };
             let mut scale = match source.scale {
                 ScaleSetting::Fixed(scale) => Some(scale),
                 ScaleSetting::Current => {
@@ -608,15 +649,23 @@ impl Stream<'_> {
                 scale = Some(tracker.scale());
             }
             if let Some(value) = value {
-                let take = taken.get(&key).is_none_or(|last| {
-                    let moved = (value - last.value).abs();
-                    moved > 0.0
-                        && moved >= settings.threshold(scale)
-                        && !(source.sink.is_display()
-                            && now < last.at + settings.redraw_interval())
-                });
-                if take {
-                    taken.insert(key, Taken { value, at: now });
+                match taken.get(&key) {
+                    None => {
+                        taken.insert(key, Taken { value, at: now });
+                    }
+                    Some(last) => {
+                        let moved = (value - last.value).abs();
+                        if moved > 0.0 && moved >= settings.threshold(scale) {
+                            if source.sink.is_display()
+                                && now < last.at + settings.redraw_interval()
+                            {
+                                waiting.push((number - 1, value));
+                            }
+                            else {
+                                taken.insert(key, Taken { value, at: now });
+                            }
+                        }
+                    }
                 }
             }
             let usable = match (&reading, scale) {
@@ -646,20 +695,6 @@ impl Stream<'_> {
             // to an earlier source, a mark shows empty.
             let shown =
                 taken.get(&key).filter(|_| usable).map(|taken| taken.value);
-            if settings.debug() {
-                let logged = (reading.clone(), scale, shown);
-                if logged_sources.get(&key) != Some(&logged) {
-                    tracing::info!(target: DEBUG_LOG, dial = %name, source = number,
-                        sink = source.sink.kind(),
-                        reading = ?value.map(SensorValue::raw),
-                        min = ?scale.map(|scale| scale.min().raw()),
-                        max = ?scale.map(|scale| scale.max().raw()),
-                        shown = ?shown.map(SensorValue::raw),
-                        error = ?reading.as_ref().err(),
-                        "source evaluated");
-                    logged_sources.insert(key, logged);
-                }
-            }
             values.push((shown, scale));
             sources.push(SourceOutcome {
                 input: source.input.clone(),
@@ -687,7 +722,7 @@ impl Stream<'_> {
                 _ => report.clear(&key),
             }
         }
-        let shown = binding.shown(&values);
+        let mut shown = binding.shown(&values);
         let (mut percent, color) =
             binding.evaluate(shown.needle, config.defaults);
         // A stalled needle stays at the last reading that had one.
@@ -698,25 +733,66 @@ impl Stream<'_> {
         // A dial with neither a generated face nor display sinks shows an image
         // of its own, so it gets a blank display only for ERROR, which then
         // stays after a source recovers: there is no picture to go back to.
-        let screen = (error
+        let drawn = error
             || binding.face.is_some()
             || binding
                 .sources
                 .iter()
-                .any(|source| source.sink.is_display()))
-        .then(|| Screen {
-            picture: Picture {
-                face: binding.face.clone(),
-                layout: binding
-                    .face
-                    .as_ref()
-                    .map_or(config.base_layout(), Face::layout),
-                scale: shown.scale,
-                critical: binding.critical.clone(),
-                marks: shown.marks.clone(),
-            },
-            error,
+                .any(|source| source.sink.is_display());
+        let screen_of = |shown: &Shown| {
+            drawn.then(|| Screen {
+                picture: Picture {
+                    face: binding.face.clone(),
+                    layout: binding
+                        .face
+                        .as_ref()
+                        .map_or(config.base_layout(), Face::layout),
+                    scale: shown.scale,
+                    critical: binding.critical.clone(),
+                    marks: shown.marks.clone(),
+                },
+                error,
+            })
+        };
+        let mut screen = screen_of(&shown);
+        let redrawn = screen.as_ref().is_some_and(|screen| {
+            online.contains(&uid)
+                && sent.get(&uid).and_then(|sent| sent.screen.as_ref())
+                    != Some(screen)
         });
+        if redrawn && !waiting.is_empty() {
+            for (index, value) in waiting {
+                taken.insert((uid, index), Taken { value, at: now });
+                // Only a usable reading shows (see above).
+                if values[index].0.is_some() {
+                    values[index].0 = Some(value);
+                    sources[index].shown = Some(value);
+                }
+            }
+            shown = binding.shown(&values);
+            screen = screen_of(&shown);
+        }
+        for ((index, source), outcome) in
+            binding.sources.iter().enumerate().zip(&sources)
+        {
+            if !binding.settings_of(source).debug() {
+                continue;
+            }
+            let key = (uid, index);
+            let logged =
+                (outcome.reading.clone(), outcome.scale, outcome.shown);
+            if logged_sources.get(&key) != Some(&logged) {
+                tracing::info!(target: DEBUG_LOG, dial = %name, source = index + 1,
+                    sink = source.sink.kind(),
+                    reading = ?outcome.reading.as_ref().ok().map(|value| value.raw()),
+                    min = ?outcome.scale.map(|scale| scale.min().raw()),
+                    max = ?outcome.scale.map(|scale| scale.max().raw()),
+                    shown = ?outcome.shown.map(SensorValue::raw),
+                    error = ?outcome.reading.as_ref().err(),
+                    "source evaluated");
+                logged_sources.insert(key, logged);
+            }
+        }
         if binding.debug() {
             let logged = (
                 percent,
@@ -931,6 +1007,7 @@ pub fn run(
         anchors: BTreeMap::new(),
         held: BTreeMap::new(),
         taken: BTreeMap::new(),
+        averages: BTreeMap::new(),
         logged_sources: BTreeMap::new(),
         logged_dials: BTreeMap::new(),
         report: Reporter::default(),

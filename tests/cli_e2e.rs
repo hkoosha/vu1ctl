@@ -2235,7 +2235,7 @@ fn sensors_sources_are_added_redirected_and_removed() {
         .clone();
     assert_eq!(
         arced["sources"][0]["sink"],
-        serde_json::json!({"kind": "arc_above", "thickness": 4, "gap": 0, "label": ""})
+        serde_json::json!({"kind": "arc_above", "thickness": 4, "gap": 0, "label": "", "range": "own", "curve": "linear"})
     );
     let text = std::fs::read_to_string(&config).unwrap();
     assert!(

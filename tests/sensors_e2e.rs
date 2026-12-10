@@ -3126,6 +3126,169 @@ fn redraw_interval_delays_display_sinks_but_not_the_needle() {
 }
 
 #[test]
+fn average_moves_the_needle_gradually_and_zero_shows_each_reading() {
+    let hub = Hub::new();
+    let directory = TempDir::new();
+    let value = directory.0.join("value");
+    put(&value, "0");
+    let config = directory.0.join("vu1.toml");
+    std::fs::write(&config, format!(
+        "version = 1\ninterval_ms = 200\n\n[[dial]]\nname = \"load\"\nuid = \"{UID}\"\naverage_ms = 1000\n\n[[dial.source]]\nfile = {value:?}\nmin = 0\nmax = 100\n"
+    )).unwrap();
+    let mut running = run_direct(&hub, &config);
+    let needles = || {
+        hub.writes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(command, _)| *command == PERCENT)
+            .map(|(_, payload)| payload[1])
+            .collect::<Vec<_>>()
+    };
+
+    wait_for(
+        &hub,
+        PERCENT,
+        &[
+            0,
+            0,
+        ],
+        1,
+    );
+    let before = writes(&hub, PERCENT);
+    put(&value, "100");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while needles().last().is_none_or(|last| *last < 90) {
+        assert!(Instant::now() < deadline, "{:?}", needles());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // A time constant of 1 s over 200 ms ticks climbs in steps, never back.
+    let rise = needles()[before..].to_vec();
+    assert!(
+        rise.is_sorted()
+            && rise.iter().filter(|p| (1..90).contains(*p)).count() >= 2,
+        "{rise:?}"
+    );
+
+    let set = json(&[
+        "--json",
+        "sensors",
+        "--config",
+        config.to_str().unwrap(),
+        "settings",
+        "load",
+        "--average",
+        "0",
+    ]);
+    assert_eq!(set["binding"]["settings"]["average_ms"], 0);
+    // Reloaded within a tick, the needle goes straight to the reading.
+    wait_for(
+        &hub,
+        PERCENT,
+        &[
+            0,
+            100,
+        ],
+        1,
+    );
+    let before = writes(&hub, PERCENT);
+    put(&value, "0");
+    wait_for(
+        &hub,
+        PERCENT,
+        &[
+            0,
+            0,
+        ],
+        count(
+            &hub,
+            PERCENT,
+            &[
+                0,
+                0,
+            ],
+        ) + 1,
+    );
+    let fall = needles()[before..].to_vec();
+    assert!(!fall.iter().any(|p| (1..100).contains(p)), "{fall:?}");
+    terminate(running.0.take().unwrap());
+}
+
+#[test]
+fn a_waiting_display_sink_shows_when_another_redraws_the_display() {
+    use std::io::{
+        BufRead,
+        BufReader,
+    };
+    use std::sync::{
+        Arc,
+        Mutex,
+    };
+
+    let hub = Hub::new();
+    let directory = TempDir::new();
+    let (trigger, arc) = (directory.0.join("trigger"), directory.0.join("arc"));
+    put(&trigger, "1");
+    put(&arc, "10");
+    let config = directory.0.join("vu1.toml");
+    std::fs::write(&config, format!(
+        "version = 1\ninterval_ms = 200\n\n[[dial]]\nname = \"panel\"\nuid = \"{UID}\"\ndebug = true\n\n[[dial.source]]\nfile = {trigger:?}\nmin = 0\nmax = 100\nredraw_interval_ms = 0\nsink = {{ kind = \"number\", x = 10, y = 100 }}\n\n[[dial.source]]\nfile = {arc:?}\nmin = 0\nmax = 100\nredraw_interval_ms = 60000\nsink = {{ kind = \"arc_below\" }}\n"
+    )).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_vu1ctl"))
+        .args([
+            "-t",
+            hub.path.to_str().unwrap(),
+            "sensors",
+            "--config",
+            config.to_str().unwrap(),
+            "run",
+        ])
+        .env("RUST_LOG", "off")
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let reader = {
+        let lines = Arc::clone(&lines);
+        let stderr = child.stderr.take().unwrap();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines() {
+                lines.lock().unwrap().push(line.unwrap());
+            }
+        })
+    };
+    let arc_shows = |reading: &str| {
+        lines.lock().unwrap().iter().any(|line| {
+            line.contains("source evaluated")
+                && line.contains("source=2")
+                && line.contains(&format!("shown=Some({reading})"))
+        })
+    };
+
+    wait_for(&hub, SHOW, &[0], 1);
+    // The arc's new reading waits out its minute: no redraw of its own.
+    put(&arc, "50");
+    std::thread::sleep(Duration::from_millis(800));
+    assert_eq!(count(&hub, SHOW, &[0]), 1, "the arc redrew on its own");
+    assert!(!arc_shows("50.0"), "{:?}", lines.lock().unwrap());
+    // The number redraws at once, and the arc's reading rides along.
+    put(&trigger, "2");
+    wait_for(&hub, SHOW, &[0], 2);
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(arc_shows("50.0"), "{:?}", lines.lock().unwrap());
+    assert_eq!(
+        count(&hub, SHOW, &[0]),
+        2,
+        "the arc needed a redraw of its own"
+    );
+    terminate(child);
+    reader.join().unwrap();
+}
+
+#[test]
 fn a_dial_with_only_display_sinks_gets_a_picture_and_its_own_value() {
     let hub = Hub::new();
     let directory = TempDir::new();

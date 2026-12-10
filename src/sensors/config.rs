@@ -25,15 +25,18 @@ use serde::{
 use super::binding::{
     ARC_GAP,
     ARC_THICKNESS,
+    AverageTime,
     BAR_THICKNESS,
     Backlight,
     Backoff,
     BackoffDelay,
     CommandTimeout,
     CriticalRange,
+    Curve,
     Defaults,
     Delta,
     DialBinding,
+    MarkRange,
     NUMBER_DECIMALS,
     NUMBER_SIZE,
     PollInterval,
@@ -933,6 +936,10 @@ struct DialFile {
     redraw_interval_ms: Option<RedrawInterval>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delta: Option<Delta>,
+    /// Milliseconds of the moving average sinks show; unset or 0, the latest
+    /// reading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    average_ms: Option<AverageTime>,
     /// false reads a failing input every tick; unset, the global `backoff`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     backoff: Option<bool>,
@@ -998,6 +1005,8 @@ struct SourceFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delta: Option<Delta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    average_ms: Option<AverageTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     backoff: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     backoff_initial_ms: Option<BackoffDelay>,
@@ -1018,6 +1027,10 @@ enum SinkFile {
     Bar {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thickness: Option<Thickness>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        range: Option<MarkRange>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        curve: Option<Curve>,
     },
     ArcBelow {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1026,6 +1039,10 @@ enum SinkFile {
         gap: Option<Gap>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<FaceText>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        range: Option<MarkRange>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        curve: Option<Curve>,
     },
     ArcAbove {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1034,6 +1051,10 @@ enum SinkFile {
         gap: Option<Gap>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<FaceText>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        range: Option<MarkRange>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        curve: Option<Curve>,
     },
     Number {
         x: Column,
@@ -1055,16 +1076,21 @@ impl SinkFile {
                 Some(label.clone()).filter(|own| !own.is_empty()),
             )
         };
+        let range = Some(sink.range()).filter(|own| *own != MarkRange::Own);
+        let curve = Some(sink.curve()).filter(|own| *own != Curve::Linear);
         match sink {
             Sink::Needle => Self::Needle {},
-            Sink::Bar { thickness } => Self::Bar {
+            Sink::Bar { thickness, .. } => Self::Bar {
                 thickness: Some(*thickness).filter(|own| *own != BAR_THICKNESS),
+                range,
+                curve,
             },
             Sink::Arc {
                 side,
                 thickness,
                 gap,
                 label,
+                ..
             } => {
                 let (thickness, gap, label) = arc(*thickness, *gap, label);
                 match side {
@@ -1072,11 +1098,15 @@ impl SinkFile {
                         thickness,
                         gap,
                         label,
+                        range,
+                        curve,
                     },
                     Side::Outside => Self::ArcAbove {
                         thickness,
                         gap,
                         label,
+                        range,
+                        curve,
                     },
                 }
             }
@@ -1098,28 +1128,42 @@ impl SinkFile {
     fn into_sink(self) -> Sink {
         match self {
             Self::Needle {} => Sink::Needle,
-            Self::Bar { thickness } => Sink::Bar {
+            Self::Bar {
+                thickness,
+                range,
+                curve,
+            } => Sink::Bar {
                 thickness: thickness.unwrap_or(BAR_THICKNESS),
+                range: range.unwrap_or_default(),
+                curve: curve.unwrap_or_default(),
             },
             Self::ArcBelow {
                 thickness,
                 gap,
                 label,
+                range,
+                curve,
             } => Sink::Arc {
                 side: Side::Inside,
                 thickness: thickness.unwrap_or(ARC_THICKNESS),
                 gap: gap.unwrap_or(ARC_GAP),
                 label: label.unwrap_or_default(),
+                range: range.unwrap_or_default(),
+                curve: curve.unwrap_or_default(),
             },
             Self::ArcAbove {
                 thickness,
                 gap,
                 label,
+                range,
+                curve,
             } => Sink::Arc {
                 side: Side::Outside,
                 thickness: thickness.unwrap_or(ARC_THICKNESS),
                 gap: gap.unwrap_or(ARC_GAP),
                 label: label.unwrap_or_default(),
+                range: range.unwrap_or_default(),
+                curve: curve.unwrap_or_default(),
             },
             Self::Number {
                 x,
@@ -1463,6 +1507,7 @@ impl DialFile {
             timeout,
             redraw_interval,
             delta,
+            average,
             backoff,
             backoff_initial,
             backoff_max,
@@ -1485,6 +1530,7 @@ impl DialFile {
             timeout_ms: timeout,
             redraw_interval_ms: redraw_interval,
             delta,
+            average_ms: average,
             backoff,
             backoff_initial_ms: backoff_initial,
             backoff_max_ms: backoff_max,
@@ -1536,6 +1582,7 @@ impl DialFile {
             timeout_ms: None,
             redraw_interval_ms: None,
             delta: None,
+            average_ms: None,
             backoff: None,
             backoff_initial_ms: None,
             backoff_max_ms: None,
@@ -1642,6 +1689,7 @@ impl DialFile {
                 timeout: self.timeout_ms,
                 redraw_interval: self.redraw_interval_ms,
                 delta: self.delta,
+                average: self.average_ms,
                 backoff: self.backoff,
                 backoff_initial: self.backoff_initial_ms,
                 backoff_max: self.backoff_max_ms,
@@ -1668,6 +1716,7 @@ impl SourceFile {
             && self.timeout_ms.is_none()
             && self.redraw_interval_ms.is_none()
             && self.delta.is_none()
+            && self.average_ms.is_none()
             && self.backoff.is_none()
             && self.backoff_initial_ms.is_none()
             && self.backoff_max_ms.is_none()
@@ -1764,6 +1813,7 @@ impl SourceFile {
             timeout,
             redraw_interval,
             delta,
+            average,
             backoff,
             backoff_initial,
             backoff_max,
@@ -1785,6 +1835,7 @@ impl SourceFile {
             timeout_ms: timeout,
             redraw_interval_ms: redraw_interval,
             delta,
+            average_ms: average,
             backoff,
             backoff_initial_ms: backoff_initial,
             backoff_max_ms: backoff_max,
@@ -1902,6 +1953,7 @@ impl SourceFile {
                 timeout: self.timeout_ms,
                 redraw_interval: self.redraw_interval_ms,
                 delta: self.delta,
+                average: self.average_ms,
                 backoff: self.backoff,
                 backoff_initial: self.backoff_initial_ms,
                 backoff_max: self.backoff_max_ms,

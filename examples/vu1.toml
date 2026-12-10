@@ -225,10 +225,17 @@ face = { title = "CREDITS", unit = "%" }
 #   the tick for every dial; poll_interval_ms keeps that rare.
 # redraw_interval_ms: least time between two redraws a bar, arc or number
 #   causes (0..=86400000, 0 for no limit; default 5000); a changed reading
-#   waits and is drawn once the interval has passed.
+#   waits and is drawn once the interval has passed, or sooner when the display
+#   is redrawn for something else.
 # delta: least change of a reading its sink takes, smaller ones are ignored: a
 #   number in the reading's unit, or "N%" of the source's min..max span
 #   (default: any change).
+# average_ms: show an exponential moving average of the readings instead of
+#   the latest one, as top's load averages: the average's time constant
+#   (0..=86400000; 60000, 300000 and 900000 are top's three); after a step the
+#   sink has covered 63 % of it after average_ms, 95 % after three times that.
+#   Auto-range and delta work on the average. 0 (the default) shows each
+#   reading as it comes.
 # backoff, backoff_initial_ms, backoff_max_ms: the file's backoff for this
 #   dial's sources, each value inherited unless set (`backoff = false` turns it
 #   off).
@@ -260,7 +267,12 @@ sink = { kind = "bar", thickness = 6 }
 # Progress arcs inside (arc_below) or outside (arc_above) the scale, gap pixels
 # from it: thickness 1..=40 (default 4), gap 0..=40 (default 3). label
 # (optional) follows the arc in 5x7 capitals from its 0 % end, below an arc_below and
-# above an arc_above.
+# above an arc_above. A bar or arc with range = "needle" is drawn on the
+# needle's current range instead of its own min..max (full at or past its end)
+# and follows it as it rescales; range = "own" is the default. curve = "sqrt"
+# or "log" stretches the low end so small readings stay visible (sqrt: 4 % of
+# the range draws 20 %; log: 1 % draws 15 %, 10 % draws 52 %); "linear" is the
+# default.
 [[dial.source]]
 file = "/run/user/1000/budget"
 min = 0
