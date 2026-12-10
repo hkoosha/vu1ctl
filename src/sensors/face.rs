@@ -1180,7 +1180,7 @@ fn tick_rows(
     step: u32,
 ) -> impl Iterator<Item = (i32, Range<i32>)> {
     let radius = layout.radius();
-    let (length, width) = if step % 5 == 0 {
+    let (length, width) = if step.is_multiple_of(5) {
         (layout.major_tick_length.into_f32(), MAJOR_WIDTH)
     }
     else {
